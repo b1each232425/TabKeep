@@ -18,19 +18,42 @@
 import { groupTabsByDomain } from "./utils/tabUtils"
 import { saveToIDB } from "./utils/indexedDB"
 import type { TabData, TabGroupColor, TabGroupStyleOptions } from "./types"
-import { apiFetch, captureWithDesktop, ensureApiToken, ocrWithDesktop } from "./config/api"
+import {
+  apiFetch,
+  captureWithDesktop,
+  ensureApiToken,
+  ocrWithDesktop,
+  translateBatchWithDesktop,
+} from "./config/api"
 import {
   activateTabGroupArchiveBridge,
   markTabKeepManagedGroup,
   registerTabGroupArchiveBridge,
 } from "./services/tabGroupArchive"
 import {
-  disableBrowserHistorySync,
   enableBrowserHistorySync,
   getBrowserHistorySyncStatus,
   restoreBrowserHistorySyncAlarm,
   runBrowserHistorySync,
 } from "./services/browserHistorySync"
+import {
+  getTKtranslatorStatusInTab,
+  getTKtranslatorVideoStatusInTab,
+  selectTKtranslatorVideoTrackInTab,
+  startTKtranslatorInTab,
+  startTKtranslatorVideoInTab,
+  stopTKtranslatorInTab,
+  stopTKtranslatorVideoInTab,
+} from "./services/tktranslator"
+import type { SummaryTemplateOptions } from "./services/clipSummaryTemplate"
+import {
+  loadClipSummaryTemplate,
+  toSummaryTemplateOptions,
+} from "./services/clipSummaryTemplate"
+import {
+  FLOATING_SAVE_REQUEST_KEY,
+  type FloatingSaveRequest,
+} from "./services/floatingActions"
 
 
 // ─────────────────────────────────────────────────────────────
@@ -43,6 +66,32 @@ const DEFAULT_STYLE: TabGroupStyleOptions = {
   collapsedByDefault: false
 }
 const SYNC_INTERVAL_MINUTES = 1
+const videoTranslationRequests = new Map<
+  string,
+  {
+    tabId: number
+    sessionId: string
+    requestId: string
+    controller: AbortController
+  }
+>()
+
+function cancelVideoTranslationRequests(
+  tabId: number,
+  sessionId?: string,
+  requestId?: string
+): void {
+  for (const [key, request] of videoTranslationRequests) {
+    if (
+      request.tabId === tabId &&
+      (!sessionId || request.sessionId === sessionId) &&
+      (!requestId || request.requestId === requestId)
+    ) {
+      request.controller.abort()
+      videoTranslationRequests.delete(key)
+    }
+  }
+}
 // 全文 / 摘录时前端能接受的最大字符数(超长截断)
 const MAX_CONTENT_CHARS = 200_000
 
@@ -312,24 +361,174 @@ async function createTabGroups(style: Partial<TabGroupStyleOptions> = {}) {
 //    - async handler → return true + .then(sendResponse)(保持通道)
 // ─────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.type === "GET_BROWSER_HISTORY_SYNC_STATUS") {
+  if (msg.type === "TKTRANSLATOR_VIDEO_TRANSLATE_BATCH") {
+    const tabId = _sender.tab?.id
+    const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : ""
+    const requestId = typeof msg.requestId === "string" ? msg.requestId : ""
+    if (tabId === undefined || !sessionId || !requestId) {
+      sendResponse({ ok: false, error: "字幕翻译请求信息不完整" })
+      return false
+    }
+    const key = `${tabId}:${sessionId}:${requestId}`
+    const controller = new AbortController()
+    videoTranslationRequests.set(key, {
+      tabId,
+      sessionId,
+      requestId,
+      controller
+    })
+    translateBatchWithDesktop({
+      items: Array.isArray(msg.items) ? msg.items : [],
+      sourceLang: typeof msg.sourceLang === "string" ? msg.sourceLang : "auto",
+      targetLang: typeof msg.targetLang === "string" ? msg.targetLang : "简体中文",
+      context: typeof msg.context === "string" ? msg.context : undefined,
+    }, controller.signal)
+      .then(sendResponse)
+      .catch((error: unknown) => sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      .finally(() => videoTranslationRequests.delete(key))
+    return true
+  } else if (msg.type === "TKTRANSLATOR_VIDEO_CANCEL_TRANSLATIONS") {
+    const tabId = _sender.tab?.id
+    if (tabId !== undefined && typeof msg.sessionId === "string") {
+      cancelVideoTranslationRequests(
+        tabId,
+        msg.sessionId,
+        typeof msg.requestId === "string" ? msg.requestId : undefined
+      )
+    }
+    sendResponse({ ok: true })
+    return false
+  } else if (msg.type === "TKTRANSLATOR_VIDEO_PROGRESS") {
+    const tabId = _sender.tab?.id
+    if (tabId !== undefined) {
+      void chrome.tabs.sendMessage(tabId, msg).catch(() => undefined)
+    }
+    sendResponse({ ok: true })
+    return false
+  } else if (msg.type === "TKTRANSLATOR_TRANSLATE_BATCH") {
+    translateBatchWithDesktop({
+      items: Array.isArray(msg.items) ? msg.items : [],
+      sourceLang: typeof msg.sourceLang === "string" ? msg.sourceLang : "auto",
+      targetLang: typeof msg.targetLang === "string" ? msg.targetLang : "简体中文",
+    })
+      .then(sendResponse)
+      .catch((error: unknown) => sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    return true
+  } else if (msg.type === "TKTRANSLATOR_PROGRESS") {
+    sendResponse({ ok: true })
+    return false
+  } else if (
+    msg.type === "START_TKTRANSLATOR" ||
+    msg.type === "STOP_TKTRANSLATOR" ||
+    msg.type === "GET_TKTRANSLATOR_STATUS" ||
+    msg.type === "START_TKTRANSLATOR_VIDEO" ||
+    msg.type === "STOP_TKTRANSLATOR_VIDEO" ||
+    msg.type === "GET_TKTRANSLATOR_VIDEO_STATUS" ||
+    msg.type === "SELECT_TKTRANSLATOR_VIDEO_TRACK"
+  ) {
+    const resolveTabId = async (): Promise<number> => {
+      if (typeof msg.tabId === "number") return msg.tabId
+      if (_sender.tab?.id !== undefined) return _sender.tab.id
+      const [activeTab] = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      })
+      if (activeTab?.id === undefined) {
+        throw new Error("找不到当前标签页")
+      }
+      return activeTab.id
+    }
+
+    resolveTabId()
+      .then(async (tabId): Promise<unknown> => {
+        if (msg.type === "START_TKTRANSLATOR") {
+          return await startTKtranslatorInTab(tabId)
+        }
+        if (msg.type === "START_TKTRANSLATOR_VIDEO") {
+          return await startTKtranslatorVideoInTab(tabId)
+        }
+        if (msg.type === "STOP_TKTRANSLATOR") {
+          return await stopTKtranslatorInTab(tabId)
+        }
+        if (msg.type === "STOP_TKTRANSLATOR_VIDEO") {
+          return await stopTKtranslatorVideoInTab(tabId)
+        }
+        if (msg.type === "SELECT_TKTRANSLATOR_VIDEO_TRACK") {
+          return await selectTKtranslatorVideoTrackInTab(tabId, String(msg.trackId ?? ""))
+        }
+        if (msg.type === "GET_TKTRANSLATOR_VIDEO_STATUS") {
+          return await getTKtranslatorVideoStatusInTab(tabId)
+        }
+        return await getTKtranslatorStatusInTab(tabId)
+      })
+      .then(sendResponse)
+      .catch((error: unknown) => {
+        sendResponse({
+          ok: false,
+          name: msg.type.includes("VIDEO") ? "TKtranslatorVideo" : "TKtranslator",
+          status: "error",
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
+    return true
+  } else if (msg.type === "GET_BROWSER_HISTORY_SYNC_STATUS") {
     getBrowserHistorySyncStatus().then(sendResponse)
     return true
-  } else if (msg.type === "ENABLE_BROWSER_HISTORY_SYNC") {
-    enableBrowserHistorySync()
-      .then((status) => sendResponse({ ok: true, status }))
-      .catch((error) => sendResponse({
-        ok: false,
-        error: error instanceof Error ? error.message : "启用浏览历史同步失败",
-      }))
-    return true
-  } else if (msg.type === "DISABLE_BROWSER_HISTORY_SYNC") {
-    disableBrowserHistorySync()
-      .then((status) => sendResponse({ ok: true, status }))
-      .catch((error) => sendResponse({
-        ok: false,
-        error: error instanceof Error ? error.message : "停止浏览历史同步失败",
-      }))
+  } else if (msg.type === "OPEN_TABKEEP_SAVE") {
+    const tab = _sender.tab
+    if (
+      !tab ||
+      tab.id === undefined ||
+      (msg.mode !== "full" && msg.mode !== "summary")
+    ) {
+      sendResponse({ ok: false, error: "无法获取当前页面" })
+      return false
+    }
+
+    const request: FloatingSaveRequest = {
+      mode: msg.mode,
+      tab: {
+        id: tab.id,
+        title: tab.title ?? "",
+        url: tab.url ?? "",
+        favIconUrl: tab.favIconUrl,
+        active: true,
+        pinned: tab.pinned ?? false,
+      },
+      createdAt: Date.now(),
+    }
+
+    chrome.storage.local
+      .set({ [FLOATING_SAVE_REQUEST_KEY]: request })
+      .then(async () => {
+        const action = chrome.action as typeof chrome.action & {
+          openPopup?: (options?: { windowId?: number }) => Promise<void>
+        }
+        if (typeof action.openPopup === "function") {
+          try {
+            await action.openPopup({ windowId: tab.windowId })
+            sendResponse({ ok: true })
+            return
+          } catch (error) {
+            console.warn("[TabKeep] 无法打开扩展弹窗，改为新标签页:", error)
+          }
+        }
+
+        await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })
+        sendResponse({ ok: true })
+      })
+      .catch((error: unknown) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : "无法打开收藏流程",
+        })
+      })
     return true
   } else if (msg.type === "CREATE_TAB_GROUPS") {
     createTabGroups(msg.style)
@@ -349,8 +548,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   } else if (msg.type === "EXTRACT_CONTENT_FOR_PICKER") {
     extractContentForPicker(msg.tab).then(sendResponse)
     return true
+  } else if (msg.type === "INITIALIZE_SUMMARY_TEMPLATE") {
+    initializeSummaryTemplateFromLegacyStorage()
+      .then(() => sendResponse({ ok: true }))
+      .catch((error: unknown) =>
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      )
+    return true
   } else if (msg.type === "SUMMARIZE_CONTENT") {
-    summarizeContent(msg.tab, msg.content).then(sendResponse)
+    const prepareTemplate = msg.template
+      ? Promise.resolve()
+      : initializeSummaryTemplateFromLegacyStorage()
+    prepareTemplate
+      .then(() => summarizeContent(msg.tab, msg.content, msg.template))
+      .then(sendResponse)
+      .catch((error: unknown) =>
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      )
     return true
   } else if (msg.type === "SUMMARIZE_AND_SAVE") {
     summarizeAndSave(msg.tab, msg.content, msg.notebookId, msg.targetDoc).then(sendResponse)
@@ -447,7 +667,8 @@ const startDesktopOcr = async (
  */
 const summarizeContent = async (
   tab: TabData,
-  content: string
+  content: string,
+  template?: SummaryTemplateOptions,
 ): Promise<{ ok: boolean; summary_markdown?: string; error?: string }> => {
   console.log(
     `[TabKeep] summarize 开始 tab=${tab.id} title=${tab.title} content_len=${content.length}`
@@ -462,7 +683,8 @@ const summarizeContent = async (
       body: JSON.stringify({
         title: tab.title ?? "",
         url: tab.url ?? "",
-        content
+        content,
+        template,
       })
     })
     const data = await res.json()
@@ -478,6 +700,34 @@ const summarizeContent = async (
   } catch (e) {
     console.error("[TabKeep] summarize 异常:", e)
     return { ok: false, error: String(e) }
+  }
+}
+
+/**
+ * Migrate the old extension-local template once. New settings are saved by the desktop app.
+ */
+const initializeSummaryTemplateFromLegacyStorage = async (): Promise<void> => {
+  const currentResponse = await apiFetch("/notes/summary-template")
+  const current = (await currentResponse.json()) as {
+    configured?: boolean
+    detail?: string
+  }
+  if (!currentResponse.ok) {
+    throw new Error(current.detail ?? `读取摘要模板失败（HTTP ${currentResponse.status}）`)
+  }
+  if (current.configured) return
+
+  const legacyTemplate = toSummaryTemplateOptions(await loadClipSummaryTemplate())
+  const saveResponse = await apiFetch("/notes/summary-template", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(legacyTemplate),
+  })
+  if (!saveResponse.ok) {
+    const result = (await saveResponse.json().catch(() => ({}))) as {
+      detail?: string
+    }
+    throw new Error(result.detail ?? `迁移摘要模板失败（HTTP ${saveResponse.status}）`)
   }
 }
 
@@ -817,14 +1067,28 @@ async function classifyAndGroupCurrentWindowTabs(
 // ─────────────────────────────────────────────────────────────
 // tab 增删改都同步到后端 + 写 IDB
 chrome.tabs.onCreated.addListener(() => { saveTabsData(); syncToBackend() })
-chrome.tabs.onRemoved.addListener(() => { saveTabsData(); syncToBackend() })
-chrome.tabs.onUpdated.addListener(() => { saveTabsData(); syncToBackend() })
+chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelVideoTranslationRequests(tabId)
+  saveTabsData()
+  syncToBackend()
+})
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading") cancelVideoTranslationRequests(tabId)
+  saveTabsData()
+  syncToBackend()
+})
 
 // 定时同步(防止 popup 一直不开,事件触发有遗漏)
 chrome.alarms.create("syncTabs", { periodInMinutes: SYNC_INTERVAL_MINUTES })
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "syncTabs") syncToBackend()
   if (alarm.name === "syncBrowserHistory") void runBrowserHistorySync()
+})
+
+chrome.runtime.onInstalled.addListener(() => {
+  void enableBrowserHistorySync().catch((error) => {
+    console.error("[TabKeep] 默认启用浏览历史同步失败:", error)
+  })
 })
 
 chrome.runtime.onStartup.addListener(() => {

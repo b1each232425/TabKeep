@@ -52,6 +52,16 @@
     "host_permissions": [
       "<all_urls>"
     ],
+    "web_accessible_resources": [
+      {
+        "resources": [
+          "assets/icon.png"
+        ],
+        "matches": [
+          "<all_urls>"
+        ]
+      }
+    ],
     "permissions": [
       "storage",
       "tabs",
@@ -59,9 +69,7 @@
       "alarms",
       "activeTab",
       "scripting",
-      "notifications"
-    ],
-    "optional_permissions": [
+      "notifications",
       "history"
     ],
     "background": {

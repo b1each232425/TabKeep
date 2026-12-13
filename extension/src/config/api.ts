@@ -42,6 +42,34 @@ export interface DesktopTranslateResponse {
   detail?: string
 }
 
+export interface DesktopTranslateBatchItem {
+  id: string
+  text: string
+}
+
+export interface DesktopTranslateBatchPayload {
+  items: DesktopTranslateBatchItem[]
+  sourceLang?: string
+  targetLang?: string
+  context?: string
+}
+
+export interface DesktopTranslateBatchResult {
+  id: string
+  translatedText?: string
+  error?: string
+}
+
+export interface DesktopTranslateBatchResponse {
+  ok: boolean
+  results?: DesktopTranslateBatchResult[]
+  sourceLang?: string
+  targetLang?: string
+  model?: string
+  error?: string
+  detail?: string
+}
+
 export type DesktopOcrProvider = "windows_ocr" | "paddleocr_json"
 
 export interface DesktopOcrPayload {
@@ -152,6 +180,26 @@ export async function translateWithDesktop(
       ...data,
       ok: false,
       error: data.error || data.detail || `桌面端翻译失败: HTTP ${res.status}`,
+    }
+  }
+  return data
+}
+
+export async function translateBatchWithDesktop(
+  payload: DesktopTranslateBatchPayload,
+  signal?: AbortSignal,
+): Promise<DesktopTranslateBatchResponse> {
+  const res = await desktopFetch("/translate/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    signal,
+  })
+  const data = (await res.json()) as DesktopTranslateBatchResponse
+  if (!res.ok || !data.ok) {
+    return {
+      ...data,
+      ok: false,
+      error: data.error || data.detail || `桌面端批量翻译失败: HTTP ${res.status}`,
     }
   }
   return data
