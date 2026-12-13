@@ -110,6 +110,14 @@ export async function runRegionTranslate(): Promise<OcrFlowResult> {
   return invoke<OcrFlowResult>("run_region_translate")
 }
 
+export async function runRegionMonitorOcr(): Promise<OcrFlowResult> {
+  return invoke<OcrFlowResult>("run_region_monitor_ocr")
+}
+
+export async function translateRegionLiveText(text: string): Promise<OcrFlowResult> {
+  return invoke<OcrFlowResult>("translate_region_live_text", { text })
+}
+
 function mergeRegionError(prefix: string, httpErr: unknown, ipcErr: unknown): BackendRequestError {
   return new BackendRequestError(
     `${prefix}: HTTP ${formatUnknownError(httpErr)}; Tauri IPC ${formatUnknownError(ipcErr)}`,

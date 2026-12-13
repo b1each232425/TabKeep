@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import type { MouseEvent } from "react"
-import { listen } from "@tauri-apps/api/event"
+import { emit, listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { BookOpen, Clipboard, Copy, Keyboard, Languages, MousePointer2, Move, X } from "lucide-react"
 
@@ -13,10 +13,12 @@ import {
   getLatestSelectionTranslateResult,
   getOcrConfig,
   getRegionBoxConfig,
+  runRegionMonitorOcr,
   runRegionTranslate,
   setOcrConfig,
   setRegionBoxConfig,
   setRegionBoxPassthrough,
+  translateRegionLiveText,
 } from "../api"
 import type {
   ComicTextRegion,
@@ -481,14 +483,27 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max)
 }
 
+function normalizeLiveCaption(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase()
+}
+
 export function RegionPanelWindow() {
   const [result, setResult] = useState<OcrFlowResult | null>(null)
   const [config, setConfig] = useState<RegionBoxConfig>(DEFAULT_REGION_BOX_CONFIG)
   const [mangaMode, setMangaMode] = useState(false)
   const [busy, setBusy] = useState<"translate" | null>(null)
+  const [liveMonitoring, setLiveMonitoring] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const configRef = useRef(config)
   const ocrConfigRef = useRef<OcrConfig | null>(null)
+  const liveMonitoringRef = useRef(false)
+  const liveGenerationRef = useRef(0)
+  const previousPassThroughRef = useRef<boolean | null>(null)
+  const lastObservedCaptionRef = useRef("")
+  const lastObservedTextRef = useRef("")
+  const lastRequestedCaptionRef = useRef("")
+  const emptySamplesRef = useRef(0)
+  const translationInFlightRef = useRef(false)
   const languageOptions = ["auto", "简体中文", "English", "日本語", "한국어", "Français", "Deutsch"]
 
   useEffect(() => {
@@ -605,6 +620,9 @@ export function RegionPanelWindow() {
   }
 
   const close = async () => {
+    liveMonitoringRef.current = false
+    liveGenerationRef.current += 1
+    setLiveMonitoring(false)
     try {
       await closeRegionBox()
     } catch (err) {
@@ -651,6 +669,7 @@ export function RegionPanelWindow() {
   }
 
   const runTranslate = async () => {
+    if (liveMonitoringRef.current) return
     setBusy("translate")
     setNotice("正在识别并翻译区域...")
     try {
@@ -663,6 +682,185 @@ export function RegionPanelWindow() {
       setBusy(null)
     }
   }
+
+  const stopLiveMonitoring = async () => {
+    liveMonitoringRef.current = false
+    liveGenerationRef.current += 1
+    setLiveMonitoring(false)
+    const previousPassThrough = previousPassThroughRef.current
+    previousPassThroughRef.current = null
+    if (previousPassThrough !== null) {
+      try {
+        const next = await setRegionBoxPassthrough(previousPassThrough)
+        configRef.current = next
+        setConfig(next)
+      } catch (err) {
+        setNotice(`实时监测已停止，但无法恢复区域控制状态：${errorMessage(err)}`)
+        return
+      }
+    }
+    setNotice("实时字幕监测已停止")
+  }
+
+  const toggleLiveMonitoring = async () => {
+    if (liveMonitoringRef.current) {
+      await stopLiveMonitoring()
+      return
+    }
+    try {
+      const currentConfig = await getRegionBoxConfig()
+      configRef.current = currentConfig
+      setConfig(currentConfig)
+      const previousPassThrough = currentConfig.passThrough
+      const next = await setRegionBoxPassthrough(true)
+      configRef.current = next
+      setConfig(next)
+      previousPassThroughRef.current = previousPassThrough
+      if (result?.translatedText) {
+        const clearedResult: OcrFlowResult = {
+          ...result,
+          translatedText: null,
+          translatedRegions: [],
+          model: null,
+          phase: "ocr",
+          message: "实时监测已开启",
+        }
+        setResult(clearedResult)
+        try {
+          await emit("region-result-updated", clearedResult)
+        } catch {
+          // 实时识别仍可运行，结果框更新失败不会影响采样。
+        }
+      }
+      lastObservedCaptionRef.current = ""
+      lastObservedTextRef.current = ""
+      lastRequestedCaptionRef.current = ""
+      emptySamplesRef.current = 0
+      liveGenerationRef.current += 1
+      liveMonitoringRef.current = true
+      setLiveMonitoring(true)
+      setNotice("实时字幕监测已开启，检测到文字变化后会自动翻译")
+    } catch (err) {
+      setNotice(errorMessage(err))
+    }
+  }
+
+  useEffect(() => {
+    if (!liveMonitoring) return
+    let active = true
+    let timer: number | undefined
+    const generation = liveGenerationRef.current
+
+    const translateCaption = (fingerprint: string) => {
+      if (
+        !active ||
+        generation !== liveGenerationRef.current ||
+        lastObservedCaptionRef.current !== fingerprint ||
+        lastRequestedCaptionRef.current === fingerprint ||
+        translationInFlightRef.current
+      ) {
+        return
+      }
+
+      const sourceText = lastObservedTextRef.current
+      if (!sourceText) return
+      lastRequestedCaptionRef.current = fingerprint
+      translationInFlightRef.current = true
+      setNotice("正在翻译字幕…")
+      void translateRegionLiveText(sourceText)
+        .then(async (translated) => {
+          if (
+            !active ||
+            generation !== liveGenerationRef.current ||
+            lastObservedCaptionRef.current !== fingerprint
+          ) {
+            return
+          }
+          lastRequestedCaptionRef.current = fingerprint
+          await emit("region-result-updated", translated)
+          setResult(translated)
+          setNotice("字幕翻译完成")
+        })
+        .catch((err) => {
+          if (active && generation === liveGenerationRef.current) {
+            setNotice(`字幕翻译失败：${errorMessage(err)}`)
+          }
+        })
+        .finally(() => {
+          translationInFlightRef.current = false
+          const latestCaption = lastObservedCaptionRef.current
+          if (
+            active &&
+            generation === liveGenerationRef.current &&
+            latestCaption &&
+            latestCaption !== lastRequestedCaptionRef.current
+          ) {
+            translateCaption(latestCaption)
+          }
+        })
+    }
+
+    const poll = async () => {
+      let nextDelay = 200
+      try {
+        const value = await runRegionMonitorOcr()
+        if (!active || generation !== liveGenerationRef.current) return
+
+        const caption = value.text.trim()
+        const fingerprint = normalizeLiveCaption(caption)
+        if (!fingerprint) {
+          emptySamplesRef.current += 1
+          if (lastObservedCaptionRef.current && emptySamplesRef.current >= 2) {
+            lastObservedCaptionRef.current = ""
+            lastObservedTextRef.current = ""
+            lastRequestedCaptionRef.current = ""
+            const clearedResult: OcrFlowResult = {
+              ...value,
+              translatedText: null,
+              model: null,
+              phase: "ocr",
+              message: "正在监测字幕",
+            }
+            setResult(clearedResult)
+            setNotice("正在监测字幕…")
+            await emit("region-result-updated", clearedResult)
+          }
+        } else {
+          emptySamplesRef.current = 0
+          if (fingerprint !== lastObservedCaptionRef.current) {
+            lastObservedCaptionRef.current = fingerprint
+            lastObservedTextRef.current = caption
+            const pendingResult: OcrFlowResult = {
+              ...value,
+              translatedText: null,
+              model: null,
+              phase: "ocr",
+              message: "检测到字幕文字变化，正在翻译",
+            }
+            setResult(pendingResult)
+            setNotice(pendingResult.message ?? "检测到新字幕")
+            await emit("region-result-updated", pendingResult)
+            translateCaption(fingerprint)
+          }
+        }
+      } catch (err) {
+        if (active && generation === liveGenerationRef.current) {
+          setNotice(`实时监测暂不可用：${errorMessage(err)}`)
+          nextDelay = 1500
+        }
+      } finally {
+        if (active && generation === liveGenerationRef.current) {
+          timer = window.setTimeout(() => void poll(), nextDelay)
+        }
+      }
+    }
+
+    void poll()
+    return () => {
+      active = false
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [liveMonitoring])
 
   const startPanelDrag = async (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
@@ -770,16 +968,34 @@ export function RegionPanelWindow() {
           className="h-8"
           variant={mangaMode ? "primary" : "ghost"}
           onClick={toggleMangaMode}
+          disabled={liveMonitoring}
           aria-pressed={mangaMode}
           title={mangaMode ? "关闭漫画模式" : "开启漫画模式"}>
           <BookOpen className="h-4 w-4" />
           漫画
         </Button>
-        <Button className="h-8" onClick={runTranslate} disabled={busy !== null}>
+        <Button
+          className="h-8"
+          onClick={runTranslate}
+          disabled={busy !== null || liveMonitoring}>
           <Languages className={`h-4 w-4 ${busy === "translate" ? "animate-pulse" : ""}`} />
           {busy === "translate" ? "翻译中" : "翻译"}
         </Button>
-        <Button className="h-8" variant="ghost" onClick={togglePassthrough}>
+        <Button
+          className="h-8"
+          variant={liveMonitoring ? "primary" : "ghost"}
+          onClick={toggleLiveMonitoring}
+          disabled={busy !== null}
+          aria-pressed={liveMonitoring}
+          title="开启后，字幕文字变化时自动触发翻译">
+          <Languages className={`h-4 w-4 ${liveMonitoring ? "animate-pulse" : ""}`} />
+          {liveMonitoring ? "停止监测" : "实时字幕"}
+        </Button>
+        <Button
+          className="h-8"
+          variant="ghost"
+          onClick={togglePassthrough}
+          disabled={liveMonitoring}>
           <MousePointer2 className="h-4 w-4" />
           {config.passThrough ? "编辑" : "穿透"}
         </Button>
