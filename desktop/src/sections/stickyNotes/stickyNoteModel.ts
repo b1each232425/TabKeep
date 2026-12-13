@@ -1,6 +1,6 @@
 import type { StickyNote, StickyNoteDraft } from "../../types"
 
-export const DEFAULT_STICKY_NOTE_COLOR = "#ffd6e8"
+export const DEFAULT_STICKY_NOTE_COLOR = "#eaf4ff"
 
 export function stickyNoteTitle(note: Pick<StickyNote, "title" | "content">): string {
   const title = note.title.trim()

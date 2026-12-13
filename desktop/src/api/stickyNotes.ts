@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core"
 
-import type { StickyNote, StickyNoteDraft, StickyShortcutConfig } from "../types"
+import type {
+  StickyNote,
+  StickyNoteDraft,
+  StickyNoteSurfaceMode,
+  StickyShortcutConfig,
+} from "../types"
 
 export interface StickyNoteAsset {
   fileName: string
@@ -33,6 +38,37 @@ export async function loadStickyNoteImage(id: string, fileName: string): Promise
 
 export async function openStickyNoteWindow(id: string): Promise<string> {
   return invoke<string>("open_sticky_note_window", { id })
+}
+
+export async function toggleStickyNoteTile(id: string): Promise<boolean> {
+  return invoke<boolean>("toggle_sticky_note_tile", { id })
+}
+
+export async function closeStickyNoteTile(id: string): Promise<void> {
+  await invoke("close_sticky_note_tile", { id })
+}
+
+export async function listStickyNoteTiles(): Promise<string[]> {
+  return invoke<string[]>("list_sticky_note_tiles")
+}
+
+export async function setStickyNoteSurfaceMode(
+  id: string,
+  mode: StickyNoteSurfaceMode,
+): Promise<void> {
+  await invoke("set_sticky_note_surface_mode", { id, mode })
+}
+
+export async function cancelStickyNoteSurfaceModeRequest(id: string): Promise<void> {
+  await invoke("cancel_sticky_note_surface_mode_request", { id })
+}
+
+export async function startStickyNoteDragWithOffset(
+  id: string,
+  offsetX: number,
+  offsetY: number,
+): Promise<void> {
+  await invoke("start_sticky_note_drag_with_offset", { id, offsetX, offsetY })
 }
 
 export async function createStickyNoteWindow(): Promise<StickyNote> {

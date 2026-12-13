@@ -2,20 +2,40 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { MouseEvent } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { Minus, X } from "lucide-react"
+import { Minus, StickyNote as StickyNoteIcon, X } from "lucide-react"
 
-import { deleteStickyNote, getStickyNote, listStickyNoteCategories } from "../../api/stickyNotes"
-import type { StickyNote } from "../../types"
+import {
+  cancelStickyNoteSurfaceModeRequest,
+  closeStickyNoteTile,
+  deleteStickyNote,
+  getStickyNote,
+  listStickyNoteCategories,
+  setStickyNoteSurfaceMode,
+} from "../../api/stickyNotes"
+import { FeedbackLog } from "../../components/primitives"
+import type { StickyNote, StickyNoteSurfaceMode } from "../../types"
 import { DEFAULT_STICKY_NOTE_COLOR } from "./stickyNoteModel"
 import { StickyNoteEditor } from "./StickyNoteEditor"
+import { StickyNoteTileSurface } from "./StickyNoteTileSurface"
 
 type StickyNotesChangedPayload = {
   action?: string
   noteId?: string | null
 }
 
-export function StickyNoteWindow() {
+interface StickyNoteWindowProps {
+  initialSurfaceMode?: StickyNoteSurfaceMode
+}
+
+export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWindowProps) {
   const noteId = getStickyNoteId()
+  const [surfaceMode, setSurfaceMode] = useState<StickyNoteSurfaceMode>(() => {
+    const queryMode = new URLSearchParams(window.location.search).get("surface")
+    return queryMode === "tile" ? "tile" : initialSurfaceMode
+  })
+  const surfaceModeRef = useRef(surfaceMode)
+  surfaceModeRef.current = surfaceMode
+  const switchingSurface = useRef(false)
   const [note, setNote] = useState<StickyNote | null>(null)
   const [categories, setCategories] = useState<string[]>([])
   const [error, setError] = useState("")
@@ -58,6 +78,37 @@ export function StickyNoteWindow() {
     }
   }, [])
 
+  const switchSurfaceMode = useCallback(async (
+    mode: StickyNoteSurfaceMode,
+    flushEditor: boolean,
+  ) => {
+    if (!noteId) throw new Error("便签编号缺失，无法切换显示模式")
+    if (switchingSurface.current) throw new Error("便签显示模式正在切换，请稍后重试")
+    if (surfaceModeRef.current === mode) {
+      if (flushEditor) await setStickyNoteSurfaceMode(noteId, mode)
+      return
+    }
+
+    switchingSurface.current = true
+    try {
+      if (flushEditor && surfaceModeRef.current === "editor") {
+        const saved = await requestStickyEditorFlush()
+        if (!saved) throw new Error("便签未能保存，暂时无法切换显示模式")
+        setNote(saved)
+      }
+      await setStickyNoteSurfaceMode(noteId, mode)
+      surfaceModeRef.current = mode
+      setSurfaceMode(mode)
+      setError("")
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      throw err
+    } finally {
+      switchingSurface.current = false
+    }
+  }, [noteId])
+
   useEffect(() => {
     const root = document.getElementById("root")
     document.documentElement.classList.add("tk-sticky-window-page")
@@ -83,17 +134,75 @@ export function StickyNoteWindow() {
   }, [])
 
   useEffect(() => {
+    const root = document.getElementById("root")
+    const pageElements = [document.documentElement, document.body, root].filter(Boolean)
+    for (const element of pageElements) {
+      element?.classList.toggle("tk-sticky-tile-page", surfaceMode === "tile")
+    }
+    return () => {
+      for (const element of pageElements) element?.classList.remove("tk-sticky-tile-page")
+    }
+  }, [surfaceMode])
+
+  useEffect(() => {
     void loadNote()
   }, [loadNote])
 
   useEffect(() => {
-    void loadCategories()
-  }, [loadCategories])
+    if (surfaceMode === "editor") void loadCategories()
+  }, [loadCategories, surfaceMode])
+
+  useEffect(() => {
+    let disposed = false
+    const unlisteners: Array<() => void> = []
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((unlisten) => {
+        if (disposed) unlisten()
+        else unlisteners.push(unlisten)
+      }).catch(() => undefined)
+    }
+
+    register(
+      listen<{ noteId?: string; mode?: StickyNoteSurfaceMode }>(
+        "sticky-note-surface-mode",
+        (event) => {
+          const payload = event.payload
+          if (
+            payload.noteId !== noteId ||
+            (payload.mode !== "editor" && payload.mode !== "tile")
+          ) return
+          surfaceModeRef.current = payload.mode
+          setSurfaceMode(payload.mode)
+        },
+      ),
+    )
+    register(
+      listen<{ noteId?: string; mode?: StickyNoteSurfaceMode }>(
+        "sticky-note-surface-mode-request",
+        (event) => {
+          const payload = event.payload
+          if (
+            payload.noteId !== noteId ||
+            (payload.mode !== "editor" && payload.mode !== "tile")
+          ) return
+          void switchSurfaceMode(payload.mode, true).catch(() => {
+            void cancelStickyNoteSurfaceModeRequest(noteId).catch(() => undefined)
+          })
+        },
+      ),
+    )
+
+    return () => {
+      disposed = true
+      for (const unlisten of unlisteners) unlisten()
+    }
+  }, [noteId, switchSurfaceMode])
 
   useEffect(() => {
     if (!note) return
-    void getCurrentWindow().setTitle(`TabKeep 便签 - ${stickyWindowTitle(note)}`)
-  }, [note])
+    const surfaceTitle = surfaceMode === "tile" ? "磁贴" : "便签"
+    void getCurrentWindow().setTitle(`TabKeep ${surfaceTitle} - ${stickyWindowTitle(note)}`)
+  }, [note, surfaceMode])
 
   const flushAndDestroyWindow = useCallback(async () => {
     if (closing.current) return
@@ -103,17 +212,38 @@ export function StickyNoteWindow() {
         await getCurrentWindow().destroy()
         return
       }
-      const activeElement = document.activeElement
-      if (activeElement instanceof HTMLElement) {
-        activeElement.blur()
-      }
-      await requestStickyEditorFlush()
+      const saved = await requestStickyEditorFlush()
+      if (!saved) throw new Error("便签未能保存，窗口保持打开")
+      setNote(saved)
       await getCurrentWindow().destroy()
     } catch (err) {
       closing.current = false
       setError(err instanceof Error ? err.message : String(err))
     }
   }, [note])
+
+  const destroyWindow = useCallback(async () => {
+    if (closing.current) return
+    closing.current = true
+    try {
+      await getCurrentWindow().destroy()
+    } catch (err) {
+      closing.current = false
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+
+  const closeTile = useCallback(async () => {
+    if (!noteId) {
+      await destroyWindow()
+      return
+    }
+    try {
+      await closeStickyNoteTile(noteId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [destroyWindow, noteId])
 
   useEffect(() => {
     let disposed = false
@@ -122,7 +252,8 @@ export function StickyNoteWindow() {
     getCurrentWindow().onCloseRequested((event) => {
       if (closing.current) return
       event.preventDefault()
-      void flushAndDestroyWindow()
+      if (surfaceModeRef.current === "tile") void destroyWindow()
+      else void flushAndDestroyWindow()
     }).then((value) => {
       if (disposed) {
         value()
@@ -137,7 +268,7 @@ export function StickyNoteWindow() {
       disposed = true
       unlisten?.()
     }
-  }, [flushAndDestroyWindow])
+  }, [destroyWindow, flushAndDestroyWindow])
 
   useEffect(() => {
     let disposed = false
@@ -185,6 +316,14 @@ export function StickyNoteWindow() {
     }
   }
 
+  const toggleTile = async (_target: StickyNote) => {
+    try {
+      await switchSurfaceMode("tile", false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const startDrag = async (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0 || event.detail > 1) return
     try {
@@ -199,7 +338,8 @@ export function StickyNoteWindow() {
   }
 
   const closeWindow = () => {
-    void flushAndDestroyWindow()
+    if (surfaceModeRef.current === "tile") void destroyWindow()
+    else void flushAndDestroyWindow()
   }
 
   const minimizeWindow = () => {
@@ -210,42 +350,52 @@ export function StickyNoteWindow() {
     <div
       className="tk-sticky-window-shell tk-sticky-window-shell-note"
       style={{ ["--sticky-note-color" as string]: DEFAULT_STICKY_NOTE_COLOR }}>
-      <div className="tk-sticky-window-titlebar" onMouseDown={startDrag}>
-        <div className="tk-sticky-window-title">
-          <span className="tk-sticky-window-title-mark" />
-          <span>便签</span>
-          {note && <span className="tk-sticky-window-title-name">{note.title.trim() || "未命名"}</span>}
-        </div>
-        <div className="tk-sticky-window-controls">
-          <button
-            type="button"
-            title="最小化"
-            aria-label="最小化便签窗口"
-            onMouseDown={stopControlDrag}
-            onClick={minimizeWindow}>
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title="关闭"
-            aria-label="关闭便签窗口"
-            onMouseDown={stopControlDrag}
-            onClick={closeWindow}>
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
       {note ? (
-        <>
-          <StickyNoteEditor
+        surfaceMode === "tile" ? (
+          <StickyNoteTileSurface
             note={note}
-            compact
-            categories={categories}
-            onSaved={setNote}
-            onDelete={note.systemKind === "dailyPoetry" ? undefined : deleteNote}
+            error={error}
+            onEdit={() => switchSurfaceMode("editor", false)}
+            onClose={closeTile}
           />
-          {error && <p className="tk-sticky-error px-3 pb-2" role="alert">{error}</p>}
-        </>
+        ) : (
+          <>
+            <div className="tk-sticky-window-titlebar" onMouseDown={startDrag}>
+              <div className="tk-sticky-window-title">
+                <StickyNoteIcon className="tk-sticky-window-title-mark" aria-hidden="true" />
+                <span>便签</span>
+              </div>
+              <div className="tk-sticky-window-controls">
+                <button
+                  type="button"
+                  title="最小化"
+                  aria-label="最小化便签窗口"
+                  onMouseDown={stopControlDrag}
+                  onClick={minimizeWindow}>
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="关闭"
+                  aria-label="关闭便签窗口"
+                  onMouseDown={stopControlDrag}
+                  onClick={closeWindow}>
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <StickyNoteEditor
+              note={note}
+              compact
+              categories={categories}
+              onSaved={setNote}
+              onToggleTile={toggleTile}
+              tileOpen={false}
+              onDelete={note.systemKind === "dailyPoetry" ? undefined : deleteNote}
+            />
+            {error && <FeedbackLog className="mx-3 mb-2" tone="error">{error}</FeedbackLog>}
+          </>
+        )
       ) : (
         <div className="tk-sticky-window-loading">{error || "正在加载便签..."}</div>
       )}
@@ -298,15 +448,15 @@ async function postStickyWindowDebugResult(payload: unknown) {
   }
 }
 
-function requestStickyEditorFlush(): Promise<void> {
+function requestStickyEditorFlush(): Promise<StickyNote | null> {
   return new Promise((resolve) => {
     let resolved = false
-    const done = () => {
+    const done = (saved: StickyNote | null) => {
       if (resolved) return
       resolved = true
-      resolve()
+      resolve(saved)
     }
     window.dispatchEvent(new CustomEvent("tk-sticky-request-flush", { detail: { done } }))
-    window.setTimeout(done, 2500)
+    window.setTimeout(() => done(null), 2500)
   })
 }

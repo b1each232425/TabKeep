@@ -7,7 +7,6 @@ import {
   FileDown,
   FileUp,
   FolderPlus,
-  Maximize2,
   Pencil,
   Plus,
   Quote,
@@ -32,7 +31,8 @@ import {
   refreshDailyPoetryStickyNote,
   renameStickyNoteCategory,
 } from "../api"
-import { Button, ConfirmDialog, Notice } from "../components/primitives"
+import { listStickyNoteTiles, toggleStickyNoteTile } from "../api/stickyNotes"
+import { Button, Notice } from "../components/primitives"
 import type { StickyNote } from "../types"
 import { StickyNoteEditor } from "./stickyNotes/StickyNoteEditor"
 import {
@@ -59,8 +59,8 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   const [editingCategoryName, setEditingCategoryName] = useState("")
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState("")
-  const [deleteCandidate, setDeleteCandidate] = useState<StickyNote | null>(null)
   const [poetryRefreshing, setPoetryRefreshing] = useState(false)
+  const [openTileIds, setOpenTileIds] = useState<Set<string>>(() => new Set())
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -88,6 +88,41 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   useEffect(() => {
     if (reminderFocusKey > 0) setActiveCategory(REMINDER_FILTER)
   }, [reminderFocusKey])
+
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+
+    listen<{ noteId?: string; open?: boolean }>("sticky-note-tile-state", (event) => {
+      const noteId = event.payload?.noteId
+      if (!noteId) return
+      setOpenTileIds((current) => {
+        const next = new Set(current)
+        if (event.payload?.open) next.add(noteId)
+        else next.delete(noteId)
+        return next
+      })
+    }).then((value) => {
+      if (disposed) value()
+      else {
+        unlisten = value
+        void listStickyNoteTiles()
+          .then((ids) => {
+            if (!disposed) setOpenTileIds(new Set(ids))
+          })
+          .catch((err) => {
+            setStatus(err instanceof Error ? err.message : String(err))
+          })
+      }
+    }).catch((err) => {
+      setStatus(err instanceof Error ? err.message : String(err))
+    })
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
 
   useEffect(() => {
     let disposed = false
@@ -229,6 +264,21 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
     try {
       await openStickyNoteWindow(note.id)
       setStatus("已打开便签小窗")
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const toggleTile = async (note: StickyNote) => {
+    try {
+      const isOpen = await toggleStickyNoteTile(note.id)
+      setOpenTileIds((current) => {
+        const next = new Set(current)
+        if (isOpen) next.add(note.id)
+        else next.delete(note.id)
+        return next
+      })
+      setStatus(isOpen ? "便签已钉为磁贴" : "便签磁贴已取消")
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
     }
@@ -454,50 +504,28 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
         <main className="tk-sticky-main-panel">
           {selectedNote ? (
             <>
-              <div className="tk-sticky-main-header">
-                <div>
+              {selectedNote.systemKind === "dailyPoetry" && (
+                <div className="tk-sticky-main-header">
                   <h2 className="tk-panel-title">{stickyNoteTitle(selectedNote)}</h2>
-                  {selectedNote.systemKind !== "dailyPoetry" && (
-                    <select
-                      className="tk-sticky-main-category-select"
-                      value={selectedNote.category}
-                      onChange={(event) => moveSelectedCategory(selectedNote, event.target.value)}>
-                      <option value="">未分类</option>
-                      {categories.map((category) => (
-                        <option key={category} value={category}>
-                          {category}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-                <div className="tk-sticky-main-actions">
-                  {selectedNote.systemKind === "dailyPoetry" && (
+                  <div className="tk-sticky-main-actions">
                     <Button variant="secondary" onClick={refreshPoetry} disabled={poetryRefreshing}>
                       <RefreshCw className={`h-4 w-4 ${poetryRefreshing ? "animate-spin" : ""}`} />
                       {poetryRefreshing ? "正在寻诗" : "换一句"}
                     </Button>
-                  )}
-                  <Button variant="secondary" onClick={() => openNoteWindow(selectedNote)}>
-                    <Maximize2 className="h-4 w-4" />
-                    小窗
-                  </Button>
-                  {selectedNote.systemKind !== "dailyPoetry" && (
-                    <Button variant="ghost" onClick={() => setDeleteCandidate(selectedNote)}>
-                      <Trash2 className="h-4 w-4" />
-                      删除
-                    </Button>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
               <StickyNoteEditor
                 note={selectedNote}
                 categories={categories}
                 onSaved={updateNote}
+                onCategoryChange={moveSelectedCategory}
                 onDelete={selectedNote.systemKind === "dailyPoetry"
                   ? undefined
                   : (note) => deleteNote(note, { rethrow: true })}
                 onOpenWindow={openNoteWindow}
+                onToggleTile={toggleTile}
+                tileOpen={openTileIds.has(selectedNote.id)}
               />
             </>
           ) : (
@@ -512,22 +540,6 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
           )}
         </main>
       </section>
-      <ConfirmDialog
-        open={Boolean(deleteCandidate)}
-        title="删除便签？"
-        description={
-          <>
-            「{deleteCandidate ? stickyNoteTitle(deleteCandidate) : ""}」删除后无法恢复，请确认是否继续。
-          </>
-        }
-        confirmLabel="删除"
-        onCancel={() => setDeleteCandidate(null)}
-        onConfirm={() => {
-          const note = deleteCandidate
-          setDeleteCandidate(null)
-          if (note) void deleteNote(note)
-        }}
-      />
     </div>
   )
 }

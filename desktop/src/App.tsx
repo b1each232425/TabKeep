@@ -89,6 +89,7 @@ function App() {
   if (view === "region-panel") return <RegionPanelWindow />
   if (view === "selection-panel") return <SelectionPanelWindow />
   if (view === "sticky-note") return <StickyNoteWindow />
+  if (view === "sticky-note-tile") return <StickyNoteWindow initialSurfaceMode="tile" />
   return <DesktopApp />
 }
 
