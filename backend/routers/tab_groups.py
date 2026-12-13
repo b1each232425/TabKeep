@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from schemas.tab_group import (
     TabGroupArchiveList,
     TabGroupCommandResponse,
+    TabGroupCommandStatus,
     TabGroupDeleteResponse,
     TabGroupRestoreRequest,
     TabGroupSnapshotRequest,
@@ -47,7 +48,22 @@ async def list_tab_groups() -> TabGroupArchiveList:
         )
         for archive in tab_groups.list_archives()
     ]
-    return TabGroupArchiveList(items=items)
+    return TabGroupArchiveList(
+        items=items,
+        browsers=tab_groups.list_browser_statuses(complete_instances),
+    )
+
+
+@router.get(
+    "/commands/{command_id}",
+    response_model=TabGroupCommandStatus,
+    dependencies=[Depends(require_api_token)],
+)
+async def get_tab_group_command_status(command_id: str) -> TabGroupCommandStatus:
+    status = tab_groups.get_command_status(command_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="标签组命令不存在")
+    return TabGroupCommandStatus(**status)
 
 
 @router.post(

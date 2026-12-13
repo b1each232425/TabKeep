@@ -66,8 +66,16 @@ class TabGroupArchive(BaseModel):
     updatedAt: str
 
 
+class TabGroupBrowserStatus(BaseModel):
+    browser: Literal["chrome", "edge"]
+    online: bool
+    ready: bool
+    lastSeenAt: str | None = None
+
+
 class TabGroupArchiveList(BaseModel):
     items: list[TabGroupArchive]
+    browsers: list[TabGroupBrowserStatus] = Field(default_factory=list)
 
 
 class TabGroupRestoreRequest(BaseModel):
@@ -77,6 +85,12 @@ class TabGroupRestoreRequest(BaseModel):
 class TabGroupCommandResponse(BaseModel):
     commandId: str
     status: Literal["queued"]
+
+
+class TabGroupCommandStatus(BaseModel):
+    commandId: str
+    status: Literal["queued", "sent", "completed", "cancelled"]
+    error: str | None = None
 
 
 class TabGroupDeleteResponse(BaseModel):

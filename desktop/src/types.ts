@@ -68,6 +68,14 @@ export interface TabGroupArchive {
 
 export interface TabGroupArchiveList {
   items: TabGroupArchive[]
+  browsers: TabGroupBrowserStatus[]
+}
+
+export interface TabGroupBrowserStatus {
+  browser: "chrome" | "edge"
+  online: boolean
+  ready: boolean
+  lastSeenAt: string | null
 }
 
 export type TabGroupRestoreTarget = "current" | "new"
@@ -75,6 +83,12 @@ export type TabGroupRestoreTarget = "current" | "new"
 export interface TabGroupCommandResponse {
   commandId: string
   status: "queued"
+}
+
+export interface TabGroupCommandStatus {
+  commandId: string
+  status: "queued" | "sent" | "completed" | "cancelled"
+  error: string | null
 }
 
 export interface TabGroupDeleteResponse {
@@ -157,6 +171,7 @@ export interface StickyNote {
   createdAt: string
   updatedAt: string
   windowBounds?: StickyWindowBounds | null
+  tileBounds?: StickyWindowBounds | null
 }
 
 export interface StickyReminder {
@@ -188,6 +203,7 @@ export interface StickyWindowBounds {
 }
 
 export type StickyNoteViewMode = "edit" | "preview"
+export type StickyNoteSurfaceMode = "editor" | "tile"
 
 export interface StickyShortcutConfig {
   newNoteHotkey: string
@@ -1195,7 +1211,7 @@ export interface NewsSource {
   url: string
   title: string
   iconUrl?: string | null
-  sourceType: "rss" | "tieba" | "xiaoheihe"
+  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai"
   xiaoheiheSection?: "news" | "discount" | "topic" | null
   xiaoheihePlatform?: "pc" | "switch" | "psn" | "xbox" | null
   xiaoheiheTopicId?: string | null
@@ -1212,17 +1228,45 @@ export interface NewsItem {
   sourceId: string
   sourceTitle: string
   title: string
+  translatedTitle?: string | null
+  agentSummary?: string | null
+  agentHighlights?: string[]
+  agentStatus?: "pending" | "waiting_model" | "processing" | "retry" | "completed" | "failed" | "superseded" | "skipped" | null
   url?: string | null
   content: string
+  translatedContent?: string | null
   imageUrl?: string | null
   sourceIconUrl?: string | null
   author?: string | null
   publishedAt?: string | null
   fetchedAt: string
+  isHistorical?: boolean
   recommendationReason?: string | null
   lastOpenedAt?: string | null
   openCount?: number
   userFeedback?: "like" | "not_interested" | null
+  githubActivityDay?: string | null
+  githubActivityRepositoryDigest?: boolean
+  githubActivityEventCount?: number
+}
+
+export interface GitHubActivityEvent {
+  eventKey: string
+  eventType: string
+  title: string
+  body: string
+  url?: string | null
+  actor?: string | null
+  occurredAt: string
+}
+
+export interface GitHubActivityEventListResponse {
+  sourceId: string
+  day?: string | null
+  items: GitHubActivityEvent[]
+  total: number
+  limit: number
+  offset: number
 }
 
 export interface NewsSourceListResponse {
@@ -1249,6 +1293,7 @@ export interface NewsReadingHistoryResponse {
 export interface NewsSourceMutationResponse {
   source: NewsSource
   newItems: number
+  historicalItems?: number
   notModified: boolean
 }
 
@@ -1256,6 +1301,7 @@ export interface NewsSourceRefreshResult {
   sourceId: string
   sourceTitle: string
   newItems: number
+  historicalItems?: number
   notModified: boolean
   error?: string | null
 }
@@ -1263,6 +1309,7 @@ export interface NewsSourceRefreshResult {
 export interface NewsRefreshAllResponse {
   items: NewsSourceRefreshResult[]
   newItems: number
+  historicalItems?: number
 }
 
 export interface NewsSourceDeleteResponse {

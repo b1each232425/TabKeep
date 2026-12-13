@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useState } from "react"
 import { Archive, CircleHelp, ExternalLink, Monitor, RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 
-import { deleteTabGroupArchive, listTabGroupArchives, restoreTabGroupArchive } from "../api"
+import {
+  deleteTabGroupArchive,
+  getTabGroupCommandStatus,
+  listTabGroupArchives,
+  restoreTabGroupArchive,
+} from "../api"
 import { Button, ConfirmDialog, Notice } from "../components/primitives"
-import type { TabGroupArchive, TabGroupColor, TabGroupRestoreTarget } from "../types"
+import type {
+  TabGroupArchive,
+  TabGroupBrowserStatus,
+  TabGroupColor,
+  TabGroupRestoreTarget,
+} from "../types"
+
+const RESTORE_STATUS_POLL_INTERVAL_MS = 500
+const RESTORE_STATUS_TIMEOUT_MS = 20_000
 
 const COLOR_CLASS: Record<TabGroupColor, string> = {
   grey: "bg-slate-400",
@@ -19,6 +32,7 @@ const COLOR_CLASS: Record<TabGroupColor, string> = {
 
 export function TabGroupArchivesSection() {
   const [archives, setArchives] = useState<TabGroupArchive[]>([])
+  const [browsers, setBrowsers] = useState<TabGroupBrowserStatus[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [busyId, setBusyId] = useState("")
@@ -32,6 +46,7 @@ export function TabGroupArchivesSection() {
     try {
       const result = await listTabGroupArchives()
       setArchives(result.items)
+      setBrowsers(result.browsers ?? [])
       setError("")
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -52,9 +67,14 @@ export function TabGroupArchivesSection() {
     setStatus("")
     setError("")
     try {
-      await restoreTabGroupArchive(archive.id, target)
-      setStatus(`“${archive.title}”的恢复命令已发送，浏览器正在打开标签组。`)
-      window.setTimeout(() => void refresh(), 1000)
+      const { commandId } = await restoreTabGroupArchive(archive.id, target)
+      const result = await waitForRestoreCommand(commandId)
+      if (result === "completed") {
+        setStatus(`“${archive.title}”已恢复到浏览器。`)
+      } else {
+        setStatus(`“${archive.title}”的恢复仍在等待浏览器确认；稍后刷新可查看状态。`)
+      }
+      window.setTimeout(() => void refresh(), 500)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -122,7 +142,7 @@ export function TabGroupArchivesSection() {
               <div>
                 <p className="text-sm font-medium text-foreground">还没有标签归档</p>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  安装并连接 TabKeep 浏览器扩展后，Chrome 或 Edge 中的原生标签组会自动保存到这里。
+                  {emptyArchiveMessage(browsers)}
                 </p>
               </div>
             </div>
@@ -157,6 +177,39 @@ export function TabGroupArchivesSection() {
       />
     </div>
   )
+}
+
+async function waitForRestoreCommand(commandId: string): Promise<"completed" | "pending"> {
+  const deadline = Date.now() + RESTORE_STATUS_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const result = await getTabGroupCommandStatus(commandId)
+    if (result.status === "completed") return "completed"
+    if (result.status === "cancelled") throw new Error("恢复命令已取消。")
+    if (result.error) throw new Error(`浏览器恢复失败：${result.error}`)
+    await new Promise((resolve) => window.setTimeout(resolve, RESTORE_STATUS_POLL_INTERVAL_MS))
+  }
+  return "pending"
+}
+
+function emptyArchiveMessage(browsers: TabGroupBrowserStatus[]): string {
+  const online = browsers.filter((browser) => browser.online)
+  const ready = online.filter((browser) => browser.ready)
+  const labels = [...new Set(browsers.map(browserLabel))].join("、")
+
+  if (ready.length > 0) {
+    return `${[...new Set(ready.map(browserLabel))].join("、")} 已连接。包含普通网页的原生标签组会自动保存，包括 TabKeep 自动整理的分组。`
+  }
+  if (online.length > 0) {
+    return `${[...new Set(online.map(browserLabel))].join("、")} 已连接，正在读取标签组。`
+  }
+  if (browsers.length > 0) {
+    return `最近连接的 ${labels} 当前离线。打开对应浏览器并启动 TabKeep 扩展后会继续同步。`
+  }
+  return "尚未检测到浏览器连接。打开 Chrome 或 Edge 并启动 TabKeep 扩展后，包含普通网页的原生标签组（包括 TabKeep 自动整理的分组）会自动保存。"
+}
+
+function browserLabel(browser: TabGroupBrowserStatus): string {
+  return browser.browser === "edge" ? "Edge" : "Chrome"
 }
 
 function ArchiveCard({

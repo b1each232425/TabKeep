@@ -421,7 +421,6 @@ def sync_snapshot(req: TabGroupSnapshotRequest) -> list[dict[str, object]]:
                         """
                         SELECT * FROM tab_group_archives
                         WHERE browser_instance_id = ? AND fingerprint = ?
-                          AND source_session_id != ?
                           AND (
                               is_open = 1
                               OR EXISTS (
@@ -433,7 +432,7 @@ def sync_snapshot(req: TabGroupSnapshotRequest) -> list[dict[str, object]]:
                           )
                         ORDER BY updated_at DESC
                         """,
-                        (req.browserInstanceId, fingerprint, req.browserSessionId),
+                        (req.browserInstanceId, fingerprint),
                     ).fetchall()
                     unused = [
                         candidate for candidate in candidates
@@ -574,6 +573,47 @@ def list_archives() -> list[TabGroupArchive]:
             )
         )
     return result
+
+
+def list_browser_statuses(ready_instance_ids: set[str]) -> list[dict[str, object]]:
+    init_db()
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT browser_instance_id, browser, is_online,
+                   inventory_complete, last_seen_at
+            FROM tab_group_instances
+            ORDER BY browser, last_seen_at DESC
+            """
+        ).fetchall()
+
+    now = datetime.now(timezone.utc)
+    statuses: dict[str, dict[str, object]] = {}
+    for row in rows:
+        browser = str(row["browser"])
+        last_seen = str(row["last_seen_at"])
+        online = False
+        try:
+            online = bool(row["is_online"]) and (
+                now - datetime.fromisoformat(last_seen)
+            ).total_seconds() <= 65
+        except ValueError:
+            pass
+
+        status = statuses.setdefault(
+            browser,
+            {"browser": browser, "online": False, "ready": False, "lastSeenAt": last_seen},
+        )
+        if last_seen > str(status["lastSeenAt"]):
+            status["lastSeenAt"] = last_seen
+        status["online"] = bool(status["online"]) or online
+        status["ready"] = bool(status["ready"]) or (
+            online
+            and bool(row["inventory_complete"])
+            and str(row["browser_instance_id"]) in ready_instance_ids
+        )
+
+    return list(statuses.values())
 
 
 def get_archive(archive_id: str) -> dict[str, object] | None:
@@ -795,7 +835,7 @@ def pending_commands(
                 continue
             commands.append((row, payload))
         conn.executemany(
-            "UPDATE tab_group_commands SET status = 'sent' WHERE id = ?",
+            "UPDATE tab_group_commands SET status = 'sent', last_error = NULL WHERE id = ?",
             [(row["id"],) for row, _payload in commands],
         )
     return [
@@ -845,6 +885,22 @@ def complete_command(
             ((error or "命令执行失败")[:500], command_id),
         )
         return True
+
+
+def get_command_status(command_id: str) -> dict[str, object] | None:
+    init_db()
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT status, last_error FROM tab_group_commands WHERE id = ?",
+            (command_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "commandId": command_id,
+        "status": str(row["status"]),
+        "error": row["last_error"],
+    }
 
 
 def browser_for_archive(archive_id: str) -> str | None:

@@ -2,6 +2,7 @@ import type {
   TabGroupArchiveList,
   TabGroupArchive,
   TabGroupCommandResponse,
+  TabGroupCommandStatus,
   TabGroupDeleteResponse,
   TabGroupRestoreTarget,
 } from "../types"
@@ -19,6 +20,13 @@ export async function restoreTabGroupArchive(
     "POST",
     `/tab-groups/${encodeURIComponent(archiveId)}/restore`,
     { target },
+  )
+}
+
+export async function getTabGroupCommandStatus(commandId: string): Promise<TabGroupCommandStatus> {
+  return backendRequest<TabGroupCommandStatus>(
+    "GET",
+    `/tab-groups/commands/${encodeURIComponent(commandId)}`,
   )
 }
 

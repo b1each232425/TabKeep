@@ -1,7 +1,7 @@
 import { apiFetch, ensureApiToken, FASTAPI_URL } from "../config/api"
 
 type BrowserName = "chrome" | "edge"
-type GroupColor = chrome.tabGroups.Color
+type GroupColor = chrome.tabGroups.ColorEnum
 type RestoreTarget = "current" | "new"
 
 interface ArchiveTab {
@@ -347,6 +347,7 @@ async function collectGroups(sessionId: string): Promise<ArchiveGroup[]> {
       currentSignatureCounts.get(signature) === 1 && historySignatureCounts.get(signature) === 1
     ))
     if (wasManaged) {
+      // Keep the marker for identity tracking, but include managed groups in the archive snapshot below.
       managedIds[markerKey] = true
       if (signature) {
         for (const [key, value] of Object.entries(knownFingerprints)) {
@@ -357,7 +358,6 @@ async function collectGroups(sessionId: string): Promise<ArchiveGroup[]> {
         delete knownFingerprints[markerKey]
       }
       managedChanged = true
-      continue
     }
     result.push({
       nativeGroupId: group.id,

@@ -324,6 +324,37 @@ class TabGroupsApiTestCase(unittest.TestCase):
         response = self.client.post("/tab-groups/snapshot", json=self.snapshot_payload())
         self.assertEqual(response.status_code, 401)
 
+    def test_empty_archive_list_reports_connected_browser_status(self) -> None:
+        with self.client.websocket_connect("/tab-groups/bridge?browserInstanceId=chrome-profile-a") as ws:
+            ws.send_json(
+                {
+                    "type": "authenticate",
+                    "token": self.token,
+                    "browserInstanceId": "chrome-profile-a",
+                    "browser": "chrome",
+                    "browserSessionId": "session-a",
+                }
+            )
+            self.assertEqual(ws.receive_json()["type"], "connected")
+            ws.send_json({"type": "ready", "complete": True})
+            ws.send_json({"type": "heartbeat"})
+            self.assertEqual(ws.receive_json()["type"], "heartbeat_ack")
+
+            listing = self.client.get("/tab-groups", headers=self.headers)
+            self.assertEqual(listing.status_code, 200, listing.text)
+            self.assertEqual(listing.json()["items"], [])
+            self.assertEqual(
+                listing.json()["browsers"],
+                [
+                    {
+                        "browser": "chrome",
+                        "online": True,
+                        "ready": True,
+                        "lastSeenAt": listing.json()["browsers"][0]["lastSeenAt"],
+                    }
+                ],
+            )
+
     def test_restore_is_rejected_when_source_browser_is_offline(self) -> None:
         saved = self.client.post(
             "/tab-groups/snapshot",
@@ -381,6 +412,68 @@ class TabGroupsApiTestCase(unittest.TestCase):
                 }
             )
             self.assertEqual(ws.receive_json()["type"], "command_ack")
+            status = self.client.get(
+                f"/tab-groups/commands/{command['id']}",
+                headers=self.headers,
+            )
+            self.assertEqual(status.status_code, 200, status.text)
+            self.assertEqual(status.json()["status"], "completed")
+            self.assertIsNone(status.json()["error"])
+
+    def test_command_status_exposes_extension_failure_and_clears_error_on_retry(self) -> None:
+        saved = self.client.post(
+            "/tab-groups/snapshot",
+            json=self.snapshot_payload(),
+            headers=self.headers,
+        )
+        archive_id = saved.json()["assignments"][0]["archiveId"]
+
+        with self.client.websocket_connect("/tab-groups/bridge?browserInstanceId=chrome-profile-a") as ws:
+            ws.send_json(
+                {
+                    "type": "authenticate",
+                    "token": self.token,
+                    "browserInstanceId": "chrome-profile-a",
+                    "browser": "chrome",
+                    "browserSessionId": "session-a",
+                }
+            )
+            self.assertEqual(ws.receive_json()["type"], "connected")
+            ws.send_json({"type": "ready"})
+
+            restore = self.client.post(
+                f"/tab-groups/{archive_id}/restore",
+                json={"target": "current"},
+                headers=self.headers,
+            )
+            self.assertEqual(restore.status_code, 202, restore.text)
+            command = ws.receive_json()["command"]
+            ws.send_json(
+                {
+                    "type": "command_result",
+                    "commandId": command["id"],
+                    "ok": False,
+                    "error": "无法打开标签页",
+                }
+            )
+            self.assertEqual(ws.receive_json()["type"], "command_ack")
+
+            status = self.client.get(
+                f"/tab-groups/commands/{command['id']}",
+                headers=self.headers,
+            )
+            self.assertEqual(status.status_code, 200, status.text)
+            self.assertEqual(status.json()["status"], "queued")
+            self.assertEqual(status.json()["error"], "无法打开标签页")
+
+            tab_groups.pending_commands("chrome-profile-a")
+            retried = self.client.get(
+                f"/tab-groups/commands/{command['id']}",
+                headers=self.headers,
+            )
+            self.assertEqual(retried.status_code, 200, retried.text)
+            self.assertEqual(retried.json()["status"], "sent")
+            self.assertIsNone(retried.json()["error"])
 
     def test_restarted_group_keeps_archive_link_for_pending_restore(self) -> None:
         saved = self.client.post(
