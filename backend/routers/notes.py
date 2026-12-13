@@ -15,16 +15,22 @@
 """
 from typing import Any
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException
 
 from logger import logger
 from schemas.config import NoteAdapterConfig
+from schemas.summary import (
+    SummarizeRequest,
+    SummarizeResponse,
+    SummaryTemplateConfigResponse,
+    SummaryTemplateOptions,
+)
 from services import storage
 from services.auth import require_api_token
 from services.knowledge.service import index_saved_note
 from services.note import build_note_adapter
 from services.note.base import DocNode, NotebookInfo, SaveRequest, SaveResult
+from services.summary_template import validate_summary_template
 
 router = APIRouter(prefix="/notes", tags=["笔记集成"], dependencies=[Depends(require_api_token)])
 
@@ -148,16 +154,25 @@ async def save_tab(req: SaveRequest) -> SaveResult:
 # ─────────────────────────────────────────────────────────────
 # 3. summarize: LLM 摘录
 # ─────────────────────────────────────────────────────────────
-class SummarizeRequest(BaseModel):
-    title: str
-    url: str
-    content: str                       # markdown 全文(由前端 content script 提取后传来)
+@router.get("/summary-template", response_model=SummaryTemplateConfigResponse, summary="获取网页摘要模板")
+def get_summary_template() -> SummaryTemplateConfigResponse:
+    template = storage.get_summary_template()
+    return SummaryTemplateConfigResponse(
+        template=template or SummaryTemplateOptions(
+            include_sections=["key_excerpts", "reusable_points", "limitations"]
+        ),
+        configured=template is not None,
+    )
 
 
-class SummarizeResponse(BaseModel):
-    ok: bool
-    summary_markdown: str | None = None  # 清洗后的纯 markdown,可直接进笔记
-    error: str | None = None
+@router.post("/summary-template", response_model=SummaryTemplateConfigResponse, summary="保存网页摘要模板")
+def save_summary_template(template: SummaryTemplateOptions) -> SummaryTemplateConfigResponse:
+    try:
+        validate_summary_template(template.output_template)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    storage.set_summary_template(template)
+    return SummaryTemplateConfigResponse(template=template, configured=True)
 
 
 @router.post("/summarize", response_model=SummarizeResponse, summary="用 LLM 把网页正文总结成 markdown 摘录")
@@ -179,7 +194,9 @@ async def summarize(req: SummarizeRequest) -> SummarizeResponse:
         logger.warning("/notes/summarize: content 为空")
         return SummarizeResponse(ok=False, error="content 为空,无法摘录")
     try:
-        md, _ = await summarize_content(cfg, req.title, req.url, req.content)
+        template = req.template or storage.get_summary_template() or SummaryTemplateOptions()
+        validate_summary_template(template.output_template)
+        md, _ = await summarize_content(cfg, req.title, req.url, req.content, template)
         return SummarizeResponse(ok=True, summary_markdown=md)
     except Exception as e:
         logger.exception(f"/notes/summarize 失败: {e}")

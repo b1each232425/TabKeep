@@ -19,6 +19,7 @@ from pathlib import Path
 from logger import logger
 from schemas.config import ModelConfig, NoteAdapterConfig, SyncConfigRequest, TabCategory
 from schemas.knowledge import KnowledgeConfig
+from schemas.summary import SummaryTemplateOptions
 
 # ─────────────────────────────────────────────────────────────
 # 路径常量
@@ -43,6 +44,7 @@ _state: dict = {
     "tabCategories": [],
     "noteAdapter": None,
     "knowledgeConfig": None,
+    "summaryTemplate": None,
     "apiToken": None,
     "newsSearchPreferences": {
         "tieba": False,
@@ -75,6 +77,7 @@ def init() -> None:
         _state["tabCategories"] = data.get("tabCategories", [])
         _state["noteAdapter"] = data.get("noteAdapter")
         _state["knowledgeConfig"] = data.get("knowledgeConfig")
+        _state["summaryTemplate"] = data.get("summaryTemplate")
         _state["apiToken"] = data.get("apiToken")
         preferences = data.get("newsSearchPreferences")
         _state["newsSearchPreferences"] = {
@@ -91,6 +94,7 @@ def init() -> None:
         _state["tabCategories"] = []
         _state["noteAdapter"] = None
         _state["knowledgeConfig"] = None
+        _state["summaryTemplate"] = None
         _state["apiToken"] = None
         _state["newsSearchPreferences"] = {
             "tieba": False,
@@ -175,6 +179,19 @@ def get_knowledge_config() -> KnowledgeConfig:
     """返回知识库配置。未配置时返回默认值。"""
     data = _state.get("knowledgeConfig")
     return KnowledgeConfig(**data) if data else KnowledgeConfig()
+
+
+def get_summary_template() -> SummaryTemplateOptions | None:
+    """返回网页摘要模板配置；未配置时由调用方决定默认值。"""
+    data = _state.get("summaryTemplate")
+    return SummaryTemplateOptions(**data) if data else None
+
+
+def set_summary_template(template: SummaryTemplateOptions) -> None:
+    """保存网页摘要模板，供桌面端和浏览器扩展共用。"""
+    with _lock:
+        _state["summaryTemplate"] = template.model_dump()
+        _persist()
 
 
 def set_knowledge_config(config: KnowledgeConfig) -> None:
