@@ -105,6 +105,44 @@ class XiaoheiheCredentials:
 class WindowsCredentialVault:
     """通过 Windows Credential Manager 保存受当前 Windows 用户保护的凭据。"""
 
+    _PROVIDER_SECRET_TARGETS = {
+        "github": "TabKeep/NewsProvider/GitHubToken",
+        "civitai": "TabKeep/NewsProvider/CivitaiApiKey",
+        "huggingface": "TabKeep/NewsProvider/HuggingFaceToken",
+    }
+
+    def save_provider_secret(self, provider: str, secret: str) -> None:
+        """保存体积较小的资讯服务密钥，明文只短暂经过进程内存。"""
+        target = self._provider_secret_target(provider)
+        _require_windows()
+        payload = secret.encode("utf-8")
+        if not payload or len(payload) > 2048:
+            raise ValueError("资讯服务密钥格式无效")
+        self._write_blob(target, payload)
+
+    def load_provider_secret(self, provider: str) -> str | None:
+        target = self._provider_secret_target(provider)
+        _require_windows()
+        payload = self._read_blob(target)
+        if payload is None:
+            return None
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("资讯服务密钥格式无效") from error
+
+    def delete_provider_secret(self, provider: str) -> bool:
+        target = self._provider_secret_target(provider)
+        _require_windows()
+        return self._delete_blob(target)
+
+    @classmethod
+    def _provider_secret_target(cls, provider: str) -> str:
+        try:
+            return cls._PROVIDER_SECRET_TARGETS[provider]
+        except KeyError as error:
+            raise ValueError("不支持的资讯服务凭据") from error
+
     def save(self, credentials: XiaoheiheCredentials) -> None:
         _require_windows()
         payload = json.dumps(credentials.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")

@@ -976,6 +976,7 @@ def keyword_recommended_items(
     source_id: str | None,
     limit: int,
     offset: int,
+    source_types: list[str] | None = None,
 ) -> dict[str, object]:
     """仅用关键词排序，供评估样本抽取和语义不可用时回退。"""
     profile = current_profile()
@@ -985,14 +986,14 @@ def keyword_recommended_items(
         if float(topic["score"]) > 0 and topic.get("keywords")
     ]
     if not positive_topics:
-        rows, total = db.list_items(source_id, limit, offset)
+        rows, total = db.list_items(source_id, limit, offset, source_types=source_types)
         return {
             "items": rows,
             "total": total,
             "recommendation_state": "warming_up",
         }
 
-    all_candidates = db.list_recommendation_candidates()
+    all_candidates = db.list_recommendation_candidates(source_id, source_types)
     now = _now()
     profile_events = db.list_interest_events(
         str(profile["windowStart"]), str(profile["windowEnd"])
@@ -1055,6 +1056,7 @@ async def recommended_items(
     source_id: str | None,
     limit: int,
     offset: int,
+    source_types: list[str] | None = None,
 ) -> dict[str, object]:
     """正式推荐：关键词榜与正文语义榜用 RRF 融合，语义不可用时回退关键词。"""
     profile = await asyncio.to_thread(current_profile)
@@ -1064,9 +1066,13 @@ async def recommended_items(
         if float(topic["score"]) > 0 and topic.get("keywords")
     ]
     if not positive_topics:
-        return await asyncio.to_thread(keyword_recommended_items, source_id, limit, offset)
+        return await asyncio.to_thread(
+            keyword_recommended_items, source_id, limit, offset, source_types
+        )
 
-    all_candidates = await asyncio.to_thread(db.list_recommendation_candidates)
+    all_candidates = await asyncio.to_thread(
+        db.list_recommendation_candidates, source_id, source_types
+    )
     now = _now()
     profile_events = await asyncio.to_thread(
         db.list_interest_events, str(profile["windowStart"]), str(profile["windowEnd"])

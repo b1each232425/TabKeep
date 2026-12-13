@@ -1,5 +1,6 @@
 """资讯订阅 API 的请求与响应模型。"""
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -36,7 +37,7 @@ class NewsSource(BaseModel):
     url: str
     title: str
     iconUrl: str | None = None
-    sourceType: Literal["rss", "tieba", "xiaoheihe"] = "rss"
+    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai"] = "rss"
     xiaoheiheSection: Literal["news", "discount", "topic"] | None = None
     xiaoheihePlatform: Literal["pc", "switch", "psn", "xbox"] | None = None
     xiaoheiheTopicId: str | None = None
@@ -53,20 +54,163 @@ class NewsSourceListResponse(BaseModel):
     totalItemCount: int = 0
 
 
+class GitHubWatchedRepository(BaseModel):
+    fullName: str
+    description: str | None = None
+    url: str
+    isPrivate: bool
+    isArchived: bool
+    isSubscribed: bool = False
+
+
+class GitHubWatchImportRequest(BaseModel):
+    token: str | None = None
+
+
+class GitHubWatchImportResponse(BaseModel):
+    viewerLogin: str
+    items: list[GitHubWatchedRepository]
+    truncated: bool = False
+    credentialSaved: bool = False
+
+
+class GitHubCredentialStatusResponse(BaseModel):
+    saved: bool
+
+
+class GitHubCredentialDeleteResponse(BaseModel):
+    deleted: bool
+
+
+class GitHubWatchSubscribeRequest(BaseModel):
+    repositories: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator("repositories")
+    @classmethod
+    def normalize_repositories(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9_.-]{1,100}$")
+        for value in values:
+            full_name = value.strip()
+            owner, separator, repository = full_name.partition("/")
+            if (
+                not separator
+                or not pattern.fullmatch(full_name)
+                or owner in {".", ".."}
+                or repository in {".", ".."}
+            ):
+                raise ValueError("GitHub 仓库标识格式无效")
+            normalized.append(full_name.lower())
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("仓库列表中不能包含重复项目")
+        return normalized
+
+
+class GitHubWatchSubscribeResponse(BaseModel):
+    sources: list[NewsSource]
+    newItems: int = 0
+    historicalItems: int = 0
+    alreadySubscribed: int = 0
+    failedSources: int = 0
+
+
+class CivitaiFavoriteModel(BaseModel):
+    id: int
+    name: str
+    type: str
+    creator: str | None = None
+    description: str | None = None
+    url: str
+    previewImage: str | None = None
+    latestVersionId: int | None = None
+    latestPublishedAt: str | None = None
+    isAvailable: bool = True
+    isSubscribed: bool = False
+
+
+class CivitaiFavoriteImportRequest(BaseModel):
+    token: str | None = None
+
+
+class CivitaiCredentialStatusResponse(BaseModel):
+    saved: bool
+
+
+class CivitaiCredentialDeleteResponse(BaseModel):
+    deleted: bool
+
+
+class CivitaiFavoriteImportResponse(BaseModel):
+    username: str
+    items: list[CivitaiFavoriteModel]
+    truncated: bool = False
+    credentialSaved: bool = False
+
+
+class CivitaiFavoriteSubscribeRequest(BaseModel):
+    modelIds: list[int] = Field(min_length=1, max_length=100)
+
+    @field_validator("modelIds")
+    @classmethod
+    def validate_model_ids(cls, values: list[int]) -> list[int]:
+        if any(model_id <= 0 for model_id in values):
+            raise ValueError("Civitai 模型 ID 必须为正整数")
+        if len(set(values)) != len(values):
+            raise ValueError("模型列表中不能包含重复项目")
+        return values
+
+
+class CivitaiFavoriteSubscribeResponse(BaseModel):
+    sources: list[NewsSource]
+    newItems: int = 0
+    historicalItems: int = 0
+    alreadySubscribed: int = 0
+
+
 class NewsItem(BaseModel):
     id: str
     sourceId: str
     sourceTitle: str
     title: str
+    translatedTitle: str | None = None
+    agentSummary: str | None = None
+    agentHighlights: list[str] = Field(default_factory=list)
+    agentStatus: Literal[
+        "pending", "waiting_model", "processing", "retry", "completed", "failed", "superseded", "skipped"
+    ] | None = None
     url: str | None = None
     content: str = ""
+    translatedContent: str | None = None
     imageUrl: str | None = None
     sourceIconUrl: str | None = None
     author: str | None = None
     publishedAt: str | None = None
     fetchedAt: str
+    isHistorical: bool = False
     recommendationReason: str | None = None
     userFeedback: Literal["like", "not_interested"] | None = None
+    githubActivityDay: str | None = None
+    githubActivityRepositoryDigest: bool = False
+    githubActivityEventCount: int = 0
+
+
+class GitHubActivityEvent(BaseModel):
+    eventKey: str
+    eventType: str
+    title: str
+    body: str = ""
+    url: str | None = None
+    actor: str | None = None
+    occurredAt: str
+
+
+class GitHubActivityEventListResponse(BaseModel):
+    sourceId: str
+    day: str | None = None
+    items: list[GitHubActivityEvent]
+    total: int
+    limit: int
+    offset: int
 
 
 class NewsItemListResponse(BaseModel):
@@ -239,6 +383,7 @@ class NewsSourceRefreshResult(BaseModel):
     sourceId: str
     sourceTitle: str
     newItems: int = 0
+    historicalItems: int = 0
     notModified: bool = False
     error: str | None = None
 
@@ -246,12 +391,14 @@ class NewsSourceRefreshResult(BaseModel):
 class NewsSourceMutationResponse(BaseModel):
     source: NewsSource
     newItems: int = 0
+    historicalItems: int = 0
     notModified: bool = False
 
 
 class NewsRefreshAllResponse(BaseModel):
     items: list[NewsSourceRefreshResult]
     newItems: int = 0
+    historicalItems: int = 0
 
 
 class NewsSourceDeleteResponse(BaseModel):

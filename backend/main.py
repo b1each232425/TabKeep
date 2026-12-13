@@ -31,6 +31,7 @@ from routers.news import router as news_router  # /news —— 本地资讯订�
 # 跨域 + 启动钩子
 from services import storage
 from services.news import collector as news_collector
+from services.news import agent as news_agent
 from services.news import db as news_db
 from services.news import topic_search, web_sessions, xiaoheihe_auth
 
@@ -43,11 +44,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # 启动:从 data/config.json 把 modelConfig / tabCategories / noteAdapter 读进内存
     storage.init()
     news_db.init_db()
+    agent_task = asyncio.create_task(news_agent.run_worker(), name="tabkeep-news-agent")
     news_task = asyncio.create_task(news_collector.run_scheduler(), name="tabkeep-news-poller")
     yield  # 应用运行中
     news_task.cancel()
+    agent_task.cancel()
     with suppress(asyncio.CancelledError):
         await news_task
+    with suppress(asyncio.CancelledError):
+        await agent_task
     news_collector.clear_source_locks()
     web_sessions.clear_sessions()
     await topic_search.close()

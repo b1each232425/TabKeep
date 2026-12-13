@@ -6,6 +6,7 @@ import type {
   NewsSourceMutationResponse,
   NewsSourceDeleteResponse,
   NewsSource,
+  GitHubActivityEventListResponse,
 } from "../../src/types"
 
 export class NewsApiError extends Error {
@@ -47,6 +48,74 @@ export interface XiaoheiheTopic {
 export interface XiaoheiheSubscribeResult {
   sources: NewsSource[]
   newItems: number
+}
+
+export interface GitHubWatchedRepository {
+  fullName: string
+  description: string | null
+  url: string
+  isPrivate: boolean
+  isArchived: boolean
+  isSubscribed: boolean
+}
+
+export interface GitHubWatchImportResult {
+  viewerLogin: string
+  items: GitHubWatchedRepository[]
+  truncated: boolean
+  credentialSaved: boolean
+}
+
+export interface GitHubCredentialStatus {
+  saved: boolean
+}
+
+export interface GitHubCredentialDeleteResult {
+  deleted: boolean
+}
+
+export interface GitHubWatchSubscribeResult {
+  sources: NewsSource[]
+  newItems: number
+  historicalItems: number
+  alreadySubscribed: number
+  failedSources: number
+}
+
+export interface CivitaiFavoriteModel {
+  id: number
+  name: string
+  type: string
+  creator: string | null
+  description: string | null
+  url: string
+  previewImage: string | null
+  latestVersionId: number | null
+  latestPublishedAt: string | null
+  isAvailable: boolean
+  isSubscribed: boolean
+}
+
+export interface CivitaiFavoriteImportResult {
+  username: string
+  items: CivitaiFavoriteModel[]
+  truncated: boolean
+  credentialSaved: boolean
+}
+
+export interface CivitaiCredentialStatus {
+  saved: boolean
+}
+
+export interface CivitaiCredentialDeleteResult {
+  deleted: boolean
+}
+
+export interface CivitaiFavoriteSubscribeResult {
+  sources: NewsSource[]
+  newItems: number
+  historicalItems: number
+  alreadySubscribed: number
 }
 
 export interface InterestEventsResponse {
@@ -191,6 +260,53 @@ export function addNewsSource(
   return request("POST", "/news/sources", { url, xiaoheiheSection, xiaoheihePlatform })
 }
 
+export function importGitHubWatchList(token?: string): Promise<GitHubWatchImportResult> {
+  return request("POST", "/news/github/watch-list", { token })
+}
+
+export function getGitHubCredentialStatus(): Promise<GitHubCredentialStatus> {
+  return request("GET", "/news/github/credentials")
+}
+
+export function deleteGitHubCredential(): Promise<GitHubCredentialDeleteResult> {
+  return request("DELETE", "/news/github/credentials")
+}
+
+export function subscribeGitHubRepositories(repositories: string[]): Promise<GitHubWatchSubscribeResult> {
+  return request("POST", "/news/github/watch-list/subscribe", { repositories })
+}
+
+export function listGitHubActivityEvents(
+  sourceId: string,
+  day?: string | null,
+  options: { limit?: number; offset?: number } = {},
+): Promise<GitHubActivityEventListResponse> {
+  const params = new URLSearchParams({
+    limit: String(options.limit ?? 100),
+    offset: String(options.offset ?? 0),
+  })
+  const path = day
+    ? `/news/github/activity/${encodeURIComponent(sourceId)}/${encodeURIComponent(day)}`
+    : `/news/github/activity/${encodeURIComponent(sourceId)}`
+  return request("GET", `${path}?${params.toString()}`)
+}
+
+export function importCivitaiFavorites(token?: string): Promise<CivitaiFavoriteImportResult> {
+  return request("POST", "/news/civitai/favorites", { token })
+}
+
+export function getCivitaiCredentialStatus(): Promise<CivitaiCredentialStatus> {
+  return request("GET", "/news/civitai/credentials")
+}
+
+export function deleteCivitaiCredential(): Promise<CivitaiCredentialDeleteResult> {
+  return request("DELETE", "/news/civitai/credentials")
+}
+
+export function subscribeCivitaiModels(modelIds: number[]): Promise<CivitaiFavoriteSubscribeResult> {
+  return request("POST", "/news/civitai/favorites/subscribe", { modelIds })
+}
+
 export function deleteNewsSource(sourceId: string): Promise<NewsSourceDeleteResponse> {
   return request("DELETE", `/news/sources/${encodeURIComponent(sourceId)}`)
 }
@@ -203,8 +319,16 @@ export function refreshAllNewsSources(): Promise<NewsRefreshAllResponse> {
   return request("POST", "/news/refresh")
 }
 
+export function refreshTrackedAiNewsSources(): Promise<NewsRefreshAllResponse> {
+  const params = new URLSearchParams()
+  params.append("sourceType", "github")
+  params.append("sourceType", "civitai")
+  return request("POST", `/news/refresh?${params.toString()}`)
+}
+
 export function listNewsItems(options: {
   sourceId?: string | null
+  sourceTypes?: NewsSource["sourceType"][]
   view?: "latest" | "recommended"
   limit?: number
   offset?: number
@@ -214,7 +338,13 @@ export function listNewsItems(options: {
     offset: String(options.offset ?? 0),
     view: options.view ?? "latest",
   })
-  if (options.sourceId) params.set("sourceId", options.sourceId)
+  if (options.sourceId) {
+    params.set("sourceId", options.sourceId)
+  } else {
+    for (const sourceType of options.sourceTypes ?? []) {
+      params.append("sourceType", sourceType)
+    }
+  }
   return request("GET", `/news/items?${params.toString()}`)
 }
 

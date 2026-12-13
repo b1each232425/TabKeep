@@ -25,6 +25,22 @@ from schemas.news import (
     NewsSourceMutationResponse,
     NewsSourceRefreshResult,
     NewsSourceDeleteResponse,
+    GitHubWatchImportRequest,
+    GitHubWatchImportResponse,
+    GitHubWatchSubscribeRequest,
+    GitHubWatchSubscribeResponse,
+    GitHubWatchedRepository,
+    GitHubActivityEvent,
+    GitHubActivityEventListResponse,
+    GitHubCredentialStatusResponse,
+    GitHubCredentialDeleteResponse,
+    CivitaiFavoriteImportRequest,
+    CivitaiFavoriteImportResponse,
+    CivitaiFavoriteModel,
+    CivitaiFavoriteSubscribeRequest,
+    CivitaiFavoriteSubscribeResponse,
+    CivitaiCredentialStatusResponse,
+    CivitaiCredentialDeleteResponse,
     BrowserHistoryImportRequest,
     BrowserHistoryImportResponse,
     BrowserHistoryProfilesResponse,
@@ -56,7 +72,7 @@ from schemas.news import (
 )
 from services import storage
 from services.auth import require_api_token
-from services.news import browser_history, collector, db, images, interest, topic_search, xiaoheihe, xiaoheihe_auth
+from services.news import browser_history, civitai as civitai_watch, collector, db, github as github_watch, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
 from services.news.tieba import parse_forum_name
 from services.news.web_auth import NEWS_SESSION_COOKIE, is_valid_session_exchange_origin, require_news_access
 from services.news import web_sessions
@@ -334,6 +350,458 @@ def list_sources() -> NewsSourceListResponse:
     return NewsSourceListResponse(
         items=[_source_model(row) for row in db.list_sources()],
         totalItemCount=db.count_items(),
+    )
+
+
+@router.post(
+    "/github/watch-list",
+    response_model=GitHubWatchImportResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取当前 GitHub 账号的 Watch 仓库",
+)
+async def import_github_watch_list(
+    request: GitHubWatchImportRequest,
+    response: Response,
+) -> GitHubWatchImportResponse:
+    _no_store(response)
+    token = (request.token or "").strip()
+    if not token:
+        try:
+            token = provider_credentials.get_provider_secret("github") or ""
+        except (OSError, RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=503, detail="无法读取本机安全凭据存储") from error
+    if not token:
+        raise HTTPException(status_code=422, detail="请粘贴 GitHub Token；验证成功后会保存在本机安全凭据库")
+
+    try:
+        viewer_login, repositories, truncated = await github_watch.list_watched_repositories(token)
+    except github_watch.GitHubWatchError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    credential_saved = request.token is None or not request.token.strip()
+    if request.token and request.token.strip():
+        try:
+            provider_credentials.save_provider_secret("github", token)
+            credential_saved = True
+        except (OSError, RuntimeError, ValueError):
+            credential_saved = False
+
+    active_source_urls = {
+        str(source["url"]).casefold()
+        for source in await asyncio.to_thread(db.list_sources)
+        if bool(source.get("is_active"))
+    }
+    items = [
+        GitHubWatchedRepository(
+            **repository,
+            isSubscribed=f"https://github.com/{repository['fullName']}/releases.atom".casefold() in active_source_urls,
+        )
+        for repository in repositories
+    ]
+    return GitHubWatchImportResponse(
+        viewerLogin=viewer_login,
+        items=items,
+        truncated=truncated,
+        credentialSaved=credential_saved,
+    )
+
+
+@router.get(
+    "/github/credentials",
+    response_model=GitHubCredentialStatusResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取 GitHub Token 的本机保存状态",
+)
+def get_github_credential_status(response: Response) -> GitHubCredentialStatusResponse:
+    _no_store(response)
+    try:
+        saved = provider_credentials.provider_secret_is_saved("github")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="无法读取本机安全凭据存储") from error
+    return GitHubCredentialStatusResponse(saved=saved)
+
+
+@router.delete(
+    "/github/credentials",
+    response_model=GitHubCredentialDeleteResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="移除本机保存的 GitHub Token",
+)
+def delete_github_credential(response: Response) -> GitHubCredentialDeleteResponse:
+    _no_store(response)
+    try:
+        deleted = provider_credentials.delete_provider_secret("github")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="无法清除本机安全凭据") from error
+    return GitHubCredentialDeleteResponse(deleted=deleted)
+
+
+@router.post(
+    "/github/watch-list/subscribe",
+    response_model=GitHubWatchSubscribeResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="订阅所选 GitHub 仓库的 Releases",
+)
+async def subscribe_github_watched_repositories(
+    request: GitHubWatchSubscribeRequest,
+    response: Response,
+) -> GitHubWatchSubscribeResponse:
+    _no_store(response)
+    selected_source_ids: list[str] = []
+    already_subscribed = 0
+
+    for full_name in request.repositories:
+        source_url = f"https://github.com/{full_name}/releases.atom"
+        existing = await asyncio.to_thread(db.get_source_by_url, source_url)
+        if existing:
+            source_id = str(existing["id"])
+            await asyncio.to_thread(db.set_source_type, source_id, "github")
+            if bool(existing.get("is_active")) and not bool(existing.get("is_deleted")):
+                already_subscribed += 1
+                continue
+            await asyncio.to_thread(db.restore_source_subscription, source_id)
+        else:
+            source_id = uuid.uuid4().hex
+            await asyncio.to_thread(
+                db.create_source,
+                source_id,
+                source_url,
+                full_name,
+                _timestamp(),
+                "github",
+            )
+        await asyncio.to_thread(interest.record_subscription_added, source_id)
+        selected_source_ids.append(source_id)
+
+    refresh_results = await collector.refresh_sources(selected_source_ids)
+    sources: list[NewsSource] = []
+    new_items = 0
+    historical_items = 0
+    failed_sources = 0
+    for result in refresh_results:
+        new_items += int(result.get("newItems", 0))
+        historical_items += int(result.get("historicalItems", 0))
+        if result.get("error"):
+            failed_sources += 1
+        source = await asyncio.to_thread(db.get_source, str(result["sourceId"]))
+        if source is not None:
+            sources.append(_source_model(source))
+
+    return GitHubWatchSubscribeResponse(
+        sources=sources,
+        newItems=new_items,
+        historicalItems=historical_items,
+        alreadySubscribed=already_subscribed,
+        failedSources=failed_sources,
+    )
+
+
+@router.get(
+    "/github/activity/{source_id}",
+    response_model=GitHubActivityEventListResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="分页读取仓库累计摘要对应的原始动态",
+)
+async def list_github_repository_activity_events(
+    source_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> GitHubActivityEventListResponse:
+    source = await asyncio.to_thread(db.get_source, source_id)
+    if source is None or source.get("source_type") != "github":
+        raise HTTPException(status_code=404, detail="GitHub 订阅源不存在")
+    rows, total = await asyncio.to_thread(
+        db.list_github_repository_activity_events,
+        source_id,
+        limit,
+        offset,
+    )
+    return GitHubActivityEventListResponse(
+        sourceId=source_id,
+        items=[
+            GitHubActivityEvent(
+                eventKey=str(row["event_key"]),
+                eventType=str(row["event_type"]),
+                title=str(row["title"]),
+                body=str(row.get("body") or ""),
+                url=str(row["url"]) if row.get("url") else None,
+                actor=str(row["actor"]) if row.get("actor") else None,
+                occurredAt=str(row["occurred_at"]),
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/github/activity/{source_id}/{local_day}",
+    response_model=GitHubActivityEventListResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取 GitHub 每日摘要对应的原始动态",
+)
+async def list_github_activity_events(
+    source_id: str,
+    local_day: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> GitHubActivityEventListResponse:
+    try:
+        parsed_day = datetime.strptime(local_day, "%Y-%m-%d")
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD") from error
+    if parsed_day.strftime("%Y-%m-%d") != local_day:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD")
+
+    source = await asyncio.to_thread(db.get_source, source_id)
+    if source is None or source.get("source_type") != "github":
+        raise HTTPException(status_code=404, detail="GitHub 订阅源不存在")
+    fingerprint = await asyncio.to_thread(db.get_github_activity_digest_fingerprint, source_id, local_day)
+    if fingerprint is None:
+        raise HTTPException(status_code=404, detail="该日期的 GitHub 动态摘要不存在")
+
+    rows, total = await asyncio.to_thread(
+        db.list_github_activity_events,
+        source_id,
+        local_day,
+        limit,
+        offset,
+    )
+    return GitHubActivityEventListResponse(
+        sourceId=source_id,
+        day=local_day,
+        items=[
+            GitHubActivityEvent(
+                eventKey=str(row["event_key"]),
+                eventType=str(row["event_type"]),
+                title=str(row["title"]),
+                body=str(row.get("body") or ""),
+                url=str(row["url"]) if row.get("url") else None,
+                actor=str(row["actor"]) if row.get("actor") else None,
+                occurredAt=str(row["occurred_at"]),
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/civitai/favorites",
+    response_model=CivitaiFavoriteImportResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取当前 Civitai 账号收藏的模型",
+)
+async def import_civitai_favorites(
+    request: CivitaiFavoriteImportRequest,
+    response: Response,
+) -> CivitaiFavoriteImportResponse:
+    _no_store(response)
+    token = (request.token or "").strip()
+    if not token:
+        try:
+            token = provider_credentials.get_provider_secret("civitai") or ""
+        except (OSError, RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=503, detail="无法读取本机安全凭据存储") from error
+    if not token:
+        raise HTTPException(status_code=422, detail="请粘贴 Civitai API Key；验证成功后会保存在本机安全凭据库")
+
+    try:
+        username, models, truncated = await civitai_watch.list_favorite_models(token)
+    except civitai_watch.CivitaiError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    credential_saved = request.token is None or not request.token.strip()
+    if request.token and request.token.strip():
+        try:
+            provider_credentials.save_provider_secret("civitai", token)
+            credential_saved = True
+        except (OSError, RuntimeError, ValueError):
+            credential_saved = False
+
+    active_urls = {
+        str(source["url"]).casefold()
+        for source in await asyncio.to_thread(db.list_sources)
+        if str(source.get("source_type") or "") == "civitai" and bool(source.get("is_active"))
+    }
+    items = [
+        CivitaiFavoriteModel(
+            **model,
+            isSubscribed=model["url"].casefold() in active_urls,
+        )
+        for model in models
+    ]
+    return CivitaiFavoriteImportResponse(
+        username=username,
+        items=items,
+        truncated=truncated,
+        credentialSaved=credential_saved,
+    )
+
+
+@router.get(
+    "/civitai/credentials",
+    response_model=CivitaiCredentialStatusResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取 Civitai API Key 的本机保存状态",
+)
+def get_civitai_credential_status(response: Response) -> CivitaiCredentialStatusResponse:
+    _no_store(response)
+    try:
+        saved = provider_credentials.provider_secret_is_saved("civitai")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="无法读取本机安全凭据存储") from error
+    return CivitaiCredentialStatusResponse(saved=saved)
+
+
+@router.delete(
+    "/civitai/credentials",
+    response_model=CivitaiCredentialDeleteResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="移除本机保存的 Civitai API Key",
+)
+def delete_civitai_credential(response: Response) -> CivitaiCredentialDeleteResponse:
+    _no_store(response)
+    try:
+        deleted = provider_credentials.delete_provider_secret("civitai")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="无法清除本机安全凭据") from error
+    return CivitaiCredentialDeleteResponse(deleted=deleted)
+
+
+@router.post(
+    "/civitai/favorites/subscribe",
+    response_model=CivitaiFavoriteSubscribeResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="订阅所选 Civitai 模型的新版本",
+)
+async def subscribe_civitai_favorite_models(
+    request: CivitaiFavoriteSubscribeRequest,
+    response: Response,
+) -> CivitaiFavoriteSubscribeResponse:
+    _no_store(response)
+    try:
+        models = await civitai_watch.get_models_by_ids(request.modelIds)
+    except civitai_watch.CivitaiError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    model_by_id = {model["id"]: model for model in models}
+    if any(model_id not in model_by_id for model_id in request.modelIds):
+        raise HTTPException(status_code=422, detail="部分 Civitai 模型已不可访问，请重新导入收藏列表")
+    selected_models = [model_by_id[model_id] for model_id in request.modelIds]
+    if any(not model["isAvailable"] for model in selected_models):
+        raise HTTPException(status_code=422, detail="部分 Civitai 模型已归档或下架，请取消选择后重试")
+
+    sources_by_id: dict[str, NewsSource] = {}
+    already_subscribed = 0
+    models_to_seed: list[tuple[str, civitai_watch.Model]] = []
+    for model in selected_models:
+        source_url = model["url"]
+        existing = await asyncio.to_thread(db.get_source_by_url, source_url)
+        if (
+            existing
+            and str(existing.get("source_type") or "") == "civitai"
+            and bool(existing.get("is_active"))
+            and not bool(existing.get("is_deleted"))
+        ):
+            already_subscribed += 1
+            source_id = str(existing["id"])
+            subscription = await asyncio.to_thread(db.get_civitai_subscription, source_id)
+            if subscription is None:
+                subscribed_at = str(existing.get("created_at") or _timestamp())
+                latest_published_at, latest_version_id = civitai_watch.latest_version_mark(model)
+                await asyncio.to_thread(
+                    db.save_civitai_subscription,
+                    source_id,
+                    model["id"],
+                    subscribed_at,
+                    latest_published_at or subscribed_at,
+                    latest_version_id,
+                )
+                await asyncio.to_thread(
+                    db.complete_fetch,
+                    source_id,
+                    model["name"],
+                    None,
+                    None,
+                    _timestamp(),
+                    [],
+                    (latest_published_at or subscribed_at, latest_version_id),
+                )
+                models_to_seed.append((source_id, model))
+            elif not bool(subscription.get("history_loaded")):
+                models_to_seed.append((source_id, model))
+            row = await asyncio.to_thread(db.get_source, source_id)
+            if row is not None:
+                sources_by_id[source_id] = _source_model(row)
+            continue
+
+        source_id = str(existing["id"]) if existing else uuid.uuid4().hex
+        subscribed_at = _timestamp()
+        latest_published_at, latest_version_id = civitai_watch.latest_version_mark(model)
+        watermark = latest_published_at or subscribed_at
+        if existing:
+            await asyncio.to_thread(db.set_source_type, source_id, "civitai")
+            if bool(existing.get("is_deleted")) or not bool(existing.get("is_active")):
+                await asyncio.to_thread(db.restore_source_subscription, source_id)
+        else:
+            await asyncio.to_thread(
+                db.create_source,
+                source_id,
+                source_url,
+                model["name"],
+                subscribed_at,
+                "civitai",
+            )
+        await asyncio.to_thread(
+            db.save_civitai_subscription,
+            source_id,
+            model["id"],
+            subscribed_at,
+            watermark,
+            latest_version_id,
+        )
+        await asyncio.to_thread(
+            db.complete_fetch,
+            source_id,
+            model["name"],
+            None,
+            None,
+            subscribed_at,
+            [],
+            (watermark, latest_version_id),
+        )
+        await asyncio.to_thread(interest.record_subscription_added, source_id)
+        models_to_seed.append((source_id, model))
+        row = await asyncio.to_thread(db.get_source, source_id)
+        if row is not None:
+            sources_by_id[source_id] = _source_model(row)
+
+    seed_semaphore = asyncio.Semaphore(4)
+
+    async def seed_history(source_id: str, model: civitai_watch.Model) -> collector.RefreshResult:
+        async with seed_semaphore:
+            return await collector.seed_civitai_history(source_id, model)
+
+    seed_results = await asyncio.gather(
+        *(seed_history(source_id, model) for source_id, model in models_to_seed)
+    )
+    historical_items = sum(int(result.get("historicalItems", 0)) for result in seed_results)
+    new_items = sum(int(result.get("newItems", 0)) for result in seed_results)
+    for source_id, _ in models_to_seed:
+        row = await asyncio.to_thread(db.get_source, source_id)
+        if row is not None:
+            sources_by_id[source_id] = _source_model(row)
+
+    return CivitaiFavoriteSubscribeResponse(
+        sources=list(sources_by_id.values()),
+        newItems=new_items,
+        alreadySubscribed=already_subscribed,
+        historicalItems=historical_items,
     )
 
 
@@ -695,6 +1163,7 @@ async def create_source(request: NewsSourceCreateRequest) -> NewsSourceMutationR
     return NewsSourceMutationResponse(
         source=_source_model(source),
         newItems=result["newItems"],
+        historicalItems=int(result.get("historicalItems", 0)),
         notModified=result["notModified"],
     )
 
@@ -732,6 +1201,7 @@ async def refresh_source(source_id: str) -> NewsSourceMutationResponse:
     return NewsSourceMutationResponse(
         source=_source_model(updated_source),
         newItems=result["newItems"],
+        historicalItems=int(result.get("historicalItems", 0)),
         notModified=result["notModified"],
     )
 
@@ -742,13 +1212,22 @@ async def refresh_source(source_id: str) -> NewsSourceMutationResponse:
     dependencies=[Depends(require_news_access)],
     summary="立即刷新所有启用的订阅源",
 )
-async def refresh_all_sources() -> NewsRefreshAllResponse:
+async def refresh_all_sources(
+    source_types: list[Literal["github", "civitai"]] | None = Query(default=None, alias="sourceType"),
+) -> NewsRefreshAllResponse:
     sources = await asyncio.to_thread(db.list_sources)
-    source_ids = [str(row["id"]) for row in sources if bool(row["is_active"])]
+    selected_types = set(source_types) if source_types is not None else None
+    source_ids = [
+        str(row["id"])
+        for row in sources
+        if bool(row["is_active"])
+        and (selected_types is None or str(row.get("source_type") or "rss") in selected_types)
+    ]
     results = await collector.refresh_sources(source_ids)
     return NewsRefreshAllResponse(
         items=[_refresh_model(result) for result in results],
         newItems=sum(result["newItems"] for result in results),
+        historicalItems=sum(int(result.get("historicalItems", 0)) for result in results),
     )
 
 
@@ -760,17 +1239,26 @@ async def refresh_all_sources() -> NewsRefreshAllResponse:
 )
 async def list_items(
     source_id: str | None = Query(default=None, alias="sourceId"),
+    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai"]] | None = Query(
+        default=None,
+        alias="sourceType",
+    ),
     view: str = Query(default="latest", pattern="^(latest|recommended)$"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> NewsItemListResponse:
+    selected_source_types = list(dict.fromkeys(source_types or [])) or None
     if view == "recommended":
-        result = await interest.recommended_items(source_id, limit, offset)
+        result = await interest.recommended_items(
+            source_id, limit, offset, selected_source_types
+        )
         rows = result["items"]
         total = int(result["total"])
         recommendation_state = str(result["recommendation_state"])
     else:
-        rows, total = db.list_items(source_id, limit, offset)
+        rows, total = db.list_items(
+            source_id, limit, offset, source_types=selected_source_types
+        )
         recommendation_state = "not_applicable"
     items = [
         NewsItem(
@@ -778,8 +1266,30 @@ async def list_items(
             sourceId=str(row["source_id"]),
             sourceTitle=str(row["source_title"]),
             title=str(row["title"]),
+            translatedTitle=(
+                str(row["translated_title"]) if row.get("translated_title") else None
+            ),
+            agentSummary=(
+                str(row["agent_summary"]) if row.get("agent_summary") else None
+            ),
+            agentHighlights=(
+                [str(value) for value in row.get("agent_highlights", [])]
+                if isinstance(row.get("agent_highlights"), list)
+                else []
+            ),
+            agentStatus=(
+                str(row["agent_status"])
+                if row.get("agent_status") in {
+                    "pending", "waiting_model", "processing", "retry", "completed",
+                    "failed", "superseded", "skipped",
+                }
+                else None
+            ),
             url=str(row["url"]) if row.get("url") else None,
             content=str(row["content"]),
+            translatedContent=(
+                str(row["translated_content"]) if row.get("translated_content") is not None else None
+            ),
             imageUrl=images.asset_url(str(row["image_asset"])) if row.get("image_asset") else None,
             sourceIconUrl=(
                 images.asset_url(str(row["source_icon_asset"]))
@@ -789,11 +1299,17 @@ async def list_items(
             author=str(row["author"]) if row.get("author") else None,
             publishedAt=str(row["published_at"]) if row.get("published_at") else None,
             fetchedAt=str(row["fetched_at"]),
+            isHistorical=bool(row.get("is_historical")),
             recommendationReason=(
                 str(row["recommendation_reason"])
                 if row.get("recommendation_reason")
                 else None
             ),
+            githubActivityDay=(
+                str(row["github_activity_day"]) if row.get("github_activity_day") else None
+            ),
+            githubActivityRepositoryDigest=bool(row.get("github_activity_repository_digest")),
+            githubActivityEventCount=int(row.get("github_activity_event_count") or 0),
             userFeedback=(
                 str(row["user_feedback"])
                 if row.get("user_feedback") in {"like", "not_interested"}
@@ -831,8 +1347,30 @@ def list_reading_history(
             sourceId=str(row["source_id"]),
             sourceTitle=str(row["source_title"]),
             title=str(row["title"]),
+            translatedTitle=(
+                str(row["translated_title"]) if row.get("translated_title") else None
+            ),
+            agentSummary=(
+                str(row["agent_summary"]) if row.get("agent_summary") else None
+            ),
+            agentHighlights=(
+                [str(value) for value in row.get("agent_highlights", [])]
+                if isinstance(row.get("agent_highlights"), list)
+                else []
+            ),
+            agentStatus=(
+                str(row["agent_status"])
+                if row.get("agent_status") in {
+                    "pending", "waiting_model", "processing", "retry", "completed",
+                    "failed", "superseded", "skipped",
+                }
+                else None
+            ),
             url=str(row["url"]) if row.get("url") else None,
             content=str(row["content"]),
+            translatedContent=(
+                str(row["translated_content"]) if row.get("translated_content") is not None else None
+            ),
             imageUrl=images.asset_url(str(row["image_asset"])) if row.get("image_asset") else None,
             sourceIconUrl=(
                 images.asset_url(str(row["source_icon_asset"]))
@@ -842,6 +1380,12 @@ def list_reading_history(
             author=str(row["author"]) if row.get("author") else None,
             publishedAt=str(row["published_at"]) if row.get("published_at") else None,
             fetchedAt=str(row["fetched_at"]),
+            isHistorical=bool(row.get("is_historical")),
+            githubActivityDay=(
+                str(row["github_activity_day"]) if row.get("github_activity_day") else None
+            ),
+            githubActivityRepositoryDigest=bool(row.get("github_activity_repository_digest")),
+            githubActivityEventCount=int(row.get("github_activity_event_count") or 0),
             userFeedback=(
                 str(row["user_feedback"])
                 if row.get("user_feedback") in {"like", "not_interested"}

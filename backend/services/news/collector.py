@@ -8,22 +8,44 @@ import uuid
 import weakref
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import feedparser
 import httpx
 
-from services.news import db
+from services.news import agent, civitai, db, github_activity
 from services.news import images
 from services.news import tieba, xiaoheihe, xiaoheihe_auth
 from logger import logger
 
 POLL_INTERVAL_SECONDS = 60 * 60
+DAILY_PROVIDER_POLL_INTERVAL_SECONDS = 24 * 60 * 60
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 MAX_CONCURRENT_FETCHES = 4
+CIVITAI_HISTORY_LIMIT = 3
+GITHUB_RELEASE_HISTORY_LIMIT = 3
+
+
+async def _refresh_github_activity(
+    source_id: str,
+    source_url: str,
+) -> tuple[int, int, str | None]:
+    """动态采集失败时保留旧游标，便于下一轮重试。"""
+    try:
+        return await github_activity.collect_github_activity_with_history(source_id, source_url) + (None,)
+    except github_activity.GitHubActivityError as error:
+        message = str(error)
+    except Exception as error:
+        message = "GitHub 动态同步失败，将在下次轮询时重试。"
+        logger.warning(
+            "GitHub 动态同步失败 "
+            f"source_id={source_id} error={type(error).__name__}"
+        )
+    await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+    return 0, 0, message
 
 
 class NormalizedEntry(TypedDict):
@@ -44,6 +66,7 @@ class RefreshResult(TypedDict):
     newItems: int
     notModified: bool
     error: str | None
+    historicalItems: NotRequired[int]
 
 
 class _DownloadedResponse(TypedDict):
@@ -193,6 +216,19 @@ def _get_fetch_semaphore() -> asyncio.Semaphore:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_utc_datetime(value: str | None) -> datetime | None:
+    """将 feed 时间转换为 UTC，格式异常时返回 None。"""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _plain_text(value: str) -> str:
@@ -456,6 +492,10 @@ async def _cache_source_icon(
 
 
 def _error_message(error: Exception, source_type: str = "rss") -> str:
+    if isinstance(error, github_activity.GitHubActivityError):
+        return str(error)
+    if isinstance(error, civitai.CivitaiError):
+        return str(error)
     if isinstance(error, xiaoheihe_auth.XiaoheiheCredentialsExpiredError):
         return "小黑盒登录已失效，请从左侧平台入口重新扫码"
     if isinstance(error, xiaoheihe_auth.XiaoheiheAuthError):
@@ -559,7 +599,168 @@ async def _refresh_xiaoheihe_source(
     }
 
 
-async def refresh_source(source_id: str) -> RefreshResult:
+def _civitai_version_entry(
+    model: civitai.Model,
+    version: dict[str, object],
+) -> NormalizedEntry | None:
+    """把 Civitai 已发布版本转换为一条可去重的资讯。"""
+    published_at, version_id = civitai.version_mark(version)
+    if version_id is None or not published_at:
+        return None
+
+    version_name = str(version.get("name") or f"版本 {version_id}").strip()
+    title = f"{model['name']} · {version_name}"
+    url = f"{model['url']}?modelVersionId={version_id}"
+    parts = [f"模型类型：{model['type']}", f"版本：{version_name}"]
+    base_model = str(version.get("baseModel") or "").strip()
+    if base_model:
+        parts.append(f"底模：{base_model}")
+    trained_words = version.get("trainedWords")
+    if isinstance(trained_words, list):
+        words = [str(word).strip() for word in trained_words if str(word).strip()]
+        if words:
+            parts.append(f"触发词：{', '.join(words[:30])}")
+    files = version.get("files")
+    if isinstance(files, list):
+        file_names = [
+            str(file.get("name") or "").strip()
+            for file in files
+            if isinstance(file, dict) and str(file.get("name") or "").strip()
+        ]
+        if file_names:
+            parts.append(f"文件：{', '.join(file_names[:5])}")
+    description = _plain_text(str(version.get("description") or "")).strip()
+    if description:
+        parts.append(f"更新说明：\n{description}")
+    else:
+        parts.append("此版本没有附带更新说明。")
+
+    image_url: str | None = None
+    version_images = version.get("images")
+    if isinstance(version_images, list):
+        for image_value in version_images:
+            if not isinstance(image_value, dict):
+                continue
+            candidate = image_value.get("url")
+            image_url = images.normalize_image_url(str(candidate) if candidate else None)
+            if image_url:
+                break
+
+    return {
+        "id": uuid.uuid4().hex,
+        "dedupe_key": f"civitai-version:{version_id}",
+        "title": title,
+        "url": url,
+        "content": "\n\n".join(parts),
+        "image_url": image_url,
+        "image_asset": None,
+        "author": model["creator"],
+        "published_at": published_at,
+    }
+
+
+async def _refresh_civitai_source(
+    source_id: str,
+    source: dict[str, object],
+    source_title: str,
+    model_override: civitai.Model | None = None,
+) -> RefreshResult:
+    """检查单个模型的新公开版本，并按版本 ID 写入资讯。"""
+    subscription = await asyncio.to_thread(db.get_civitai_subscription, source_id)
+    if subscription is None:
+        raise ValueError("Civitai 订阅信息缺失，请取消订阅后重新添加")
+    model_id = int(subscription["model_id"])
+    model = model_override or await civitai.get_model(model_id)
+    if not model["isAvailable"]:
+        raise civitai.CivitaiError("该 Civitai 模型已归档或下架。", 404)
+    history_loaded = bool(subscription.get("history_loaded"))
+
+    baseline_published_at = str(
+        subscription.get("last_seen_published_at") or subscription.get("subscribed_at") or ""
+    )
+    try:
+        baseline_version_id = int(subscription.get("last_seen_version_id") or 0)
+    except (TypeError, ValueError):
+        baseline_version_id = 0
+    baseline_key = civitai.version_sort_key(
+        {"publishedAt": baseline_published_at, "id": baseline_version_id}
+    )
+
+    versions = [
+        version
+        for version in model["modelVersions"]
+        if civitai.is_public_version(version)
+    ]
+    versions.sort(key=civitai.version_sort_key)
+    entries: list[NormalizedEntry] = []
+    historical_keys: set[str] = set()
+    if not history_loaded:
+        historical_versions = [
+            version for version in versions
+            if civitai.version_sort_key(version) <= baseline_key
+        ][-CIVITAI_HISTORY_LIMIT:]
+        for version in historical_versions:
+            entry = _civitai_version_entry(model, version)
+            if entry is not None:
+                historical_keys.add(entry["dedupe_key"])
+                entries.append(entry)
+    for version in versions:
+        if civitai.version_sort_key(version) <= baseline_key:
+            continue
+        entry = _civitai_version_entry(model, version)
+        if entry is not None:
+            entries.append(entry)
+
+    watermark: tuple[str | None, int | None] | None = None
+    if versions:
+        watermark = civitai.version_mark(versions[-1])
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False) as client:
+        await _cache_entry_images(client, entries)
+    timestamp = _now_iso()
+    existing_historical_keys = await asyncio.to_thread(
+        db.existing_news_item_dedupe_keys,
+        source_id,
+        historical_keys,
+    )
+    new_items = await asyncio.to_thread(
+        db.complete_fetch,
+        source_id,
+        model["name"],
+        None,
+        None,
+        timestamp,
+        entries,
+        watermark,
+        historical_keys,
+        True,
+    )
+    return {
+        "sourceId": source_id,
+        "sourceTitle": model["name"] or source_title,
+        "newItems": new_items,
+        "notModified": False,
+        "error": None,
+        "historicalItems": len(historical_keys - existing_historical_keys),
+    }
+
+
+async def seed_civitai_history(source_id: str, model: civitai.Model) -> RefreshResult:
+    """用订阅时已经取得的模型详情回填历史，避免再次请求模型详情 API。"""
+    source = await asyncio.to_thread(db.get_source, source_id)
+    if source is None:
+        return {
+            "sourceId": source_id,
+            "sourceTitle": model["name"],
+            "newItems": 0,
+            "notModified": False,
+            "error": "订阅源不存在",
+        }
+    async with _get_source_lock(source_id):
+        return await _refresh_civitai_source(source_id, source, str(source["title"]), model)
+
+
+async def _refresh_source(source_id: str) -> RefreshResult:
     """刷新单个订阅源；请求失败时保留既有条目并记录可见错误。"""
     async with _get_source_lock(source_id):
         source = await asyncio.to_thread(db.get_source, source_id)
@@ -590,6 +791,9 @@ async def refresh_source(source_id: str) -> RefreshResult:
             }
 
         source_type = str(source.get("source_type") or "rss")
+        initial_github_history = (
+            source_type == "github" and not bool(source.get("initial_history_loaded"))
+        )
         if source_type == "tieba":
             try:
                 async with _get_fetch_semaphore():
@@ -618,6 +822,20 @@ async def refresh_source(source_id: str) -> RefreshResult:
                     "notModified": False,
                     "error": message,
                 }
+        if source_type == "civitai":
+            try:
+                async with _get_fetch_semaphore():
+                    return await _refresh_civitai_source(source_id, source, source_title)
+            except Exception as error:
+                message = _error_message(error, source_type)
+                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+                return {
+                    "sourceId": source_id,
+                    "sourceTitle": source_title,
+                    "newItems": 0,
+                    "notModified": False,
+                    "error": message,
+                }
 
         headers: dict[str, str] = {
             "User-Agent": "TabKeep/1.0 (+local RSS reader)",
@@ -625,10 +843,11 @@ async def refresh_source(source_id: str) -> RefreshResult:
         }
         cached_feed_url = str(source["feed_url"]) if source.get("feed_url") else None
         request_headers = headers.copy()
-        if source.get("etag"):
-            request_headers["If-None-Match"] = str(source["etag"])
-        if source.get("last_modified"):
-            request_headers["If-Modified-Since"] = str(source["last_modified"])
+        if not initial_github_history:
+            if source.get("etag"):
+                request_headers["If-None-Match"] = str(source["etag"])
+            if source.get("last_modified"):
+                request_headers["If-Modified-Since"] = str(source["last_modified"])
 
         try:
             async with _get_fetch_semaphore():
@@ -656,12 +875,21 @@ async def refresh_source(source_id: str) -> RefreshResult:
                             _now_iso(),
                         )
                         await _cache_source_icon(client, source_id, source)
+                        activity_items = 0
+                        historical_items = 0
+                        activity_error: str | None = None
+                        if source_type == "github":
+                            activity_items, historical_items, activity_error = await _refresh_github_activity(
+                                source_id,
+                                str(source["url"]),
+                            )
                         return {
                             "sourceId": source_id,
                             "sourceTitle": source_title,
-                            "newItems": 0,
+                            "newItems": activity_items,
                             "notModified": True,
-                            "error": None,
+                            "error": activity_error,
+                            "historicalItems": historical_items,
                         }
 
                     try:
@@ -728,6 +956,33 @@ async def refresh_source(source_id: str) -> RefreshResult:
                             ) from initial_error
                         downloaded, feed_title, feed_icon_url, homepage_url, entries = discovered
 
+                    historical_keys: set[str] = set()
+                    if source_type == "github":
+                        cutoff = _parse_utc_datetime(str(source.get("created_at") or ""))
+                        if cutoff is None:
+                            cutoff = datetime.now(timezone.utc)
+                        old_entries = [
+                            entry for entry in entries
+                            if (published_at := _parse_utc_datetime(entry.get("published_at"))) is None
+                            or published_at <= cutoff
+                        ]
+                        old_entries.sort(
+                            key=lambda entry: (
+                                _parse_utc_datetime(entry.get("published_at"))
+                                or datetime.min.replace(tzinfo=timezone.utc)
+                            ),
+                            reverse=True,
+                        )
+                        historical_keys = {
+                            entry["dedupe_key"]
+                            for entry in old_entries[:GITHUB_RELEASE_HISTORY_LIMIT]
+                        }
+                        entries = [
+                            entry for entry in entries
+                            if entry["dedupe_key"] in historical_keys
+                            or entry not in old_entries
+                        ]
+
                     await asyncio.to_thread(
                         db.set_source_feed_url,
                         source_id,
@@ -741,6 +996,11 @@ async def refresh_source(source_id: str) -> RefreshResult:
                         feed_icon_url,
                         homepage_url,
                     )
+                    existing_historical_keys = await asyncio.to_thread(
+                        db.existing_news_item_dedupe_keys,
+                        source_id,
+                        historical_keys,
+                    )
                     new_items = await asyncio.to_thread(
                         db.complete_fetch,
                         source_id,
@@ -749,13 +1009,27 @@ async def refresh_source(source_id: str) -> RefreshResult:
                         downloaded["last_modified"],
                         _now_iso(),
                         entries,
+                        historical_dedupe_keys=historical_keys,
+                        github_history_loaded=initial_github_history,
                     )
+                    activity_items = 0
+                    historical_activity_items = 0
+                    activity_error: str | None = None
+                    if source_type == "github":
+                        activity_items, historical_activity_items, activity_error = await _refresh_github_activity(
+                            source_id,
+                            str(source["url"]),
+                        )
                     return {
                         "sourceId": source_id,
                         "sourceTitle": feed_title or source_title,
-                        "newItems": new_items,
+                        "newItems": new_items + activity_items,
                         "notModified": False,
-                        "error": None,
+                        "error": activity_error,
+                        "historicalItems": (
+                            len(historical_keys - existing_historical_keys)
+                            + historical_activity_items
+                        ),
                     }
         except Exception as error:
             message = _error_message(error)
@@ -769,21 +1043,45 @@ async def refresh_source(source_id: str) -> RefreshResult:
             }
 
 
+async def refresh_source(source_id: str) -> RefreshResult:
+    """刷新单个来源；完成抓取后再统一交给资讯 Agent。"""
+    results = await refresh_sources([source_id])
+    return results[0]
+
+
 async def refresh_sources(source_ids: list[str]) -> list[RefreshResult]:
-    """并发刷新多个订阅源，并隔离单源错误。"""
-    return list(await asyncio.gather(*(refresh_source(source_id) for source_id in source_ids)))
+    """先并发完成整批来源采集，再统一为 Agent 建立处理任务。"""
+    unique_source_ids = list(dict.fromkeys(source_ids))
+    if not unique_source_ids:
+        return []
+    batch_started_at = _now_iso()
+    results = list(
+        await asyncio.gather(*(_refresh_source(source_id) for source_id in unique_source_ids))
+    )
+    try:
+        await agent.enqueue_completed_collection(unique_source_ids, batch_started_at)
+    except Exception as error:
+        logger.warning(f"资讯 Agent 入队失败，将在后续采集中重试 error={type(error).__name__}")
+    return results
 
 
 async def refresh_due_sources() -> list[RefreshResult]:
-    """刷新超过固定轮询周期的启用源。"""
-    cutoff = (datetime.now(timezone.utc).timestamp() - POLL_INTERVAL_SECONDS)
-    cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    source_ids = await asyncio.to_thread(db.list_due_source_ids, cutoff_iso)
+    """普通订阅源每小时检查；GitHub 和 Civitai 每天检查。"""
+    now = datetime.now(timezone.utc).timestamp()
+    cutoff_iso = datetime.fromtimestamp(
+        now - POLL_INTERVAL_SECONDS,
+        timezone.utc,
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
+    daily_cutoff_iso = datetime.fromtimestamp(
+        now - DAILY_PROVIDER_POLL_INTERVAL_SECONDS,
+        timezone.utc,
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
+    source_ids = await asyncio.to_thread(db.list_due_source_ids, cutoff_iso, daily_cutoff_iso)
     return await refresh_sources(source_ids)
 
 
 async def run_scheduler() -> None:
-    """启动时补抓到期源，之后每 60 分钟轮询一次。"""
+    """启动时采集到期源，之后每小时检查到期状态。"""
     while True:
         try:
             await refresh_due_sources()
