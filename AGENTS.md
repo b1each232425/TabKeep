@@ -55,8 +55,8 @@ Tauri 是当前桌面框架，不使用 Electron。可以参考 Pot Desktop 的�
 
 根目录 <code>pnpm dev:*</code> 命令调用 <code>scripts/dev.ps1</code>，由 Windows PowerShell 启动，并为后端激活名为 <code>tabkeep</code> 的 Conda 环境。可按需使用：
 
-- <code>pnpm dev:app</code>：启动后端、扩展和桌面端，不启动评估页面。
-- <code>pnpm dev</code>：启动以上服务并启动 RAG 评估页面。
+- <code>pnpm dev</code>、<code>pnpm dev:app</code>：启动后端、扩展和桌面端，不启动评估页面。
+- <code>pnpm dev:eval</code>：需要时启动 RAG 评估页面。
 - <code>pnpm dev:backend</code>、<code>pnpm dev:extension</code>、<code>pnpm dev:desktop</code>、<code>pnpm dev:eval</code>：单独启动相应部分。
 - 后端单独启动：在 <code>backend/</code> 下运行 <code>python main.py</code>，或运行 <code>uvicorn main:app --host 127.0.0.1 --port 38471</code>。
 - 前端构建：分别在 <code>desktop/</code> 和 <code>extension/</code> 下运行 <code>pnpm build</code>。
