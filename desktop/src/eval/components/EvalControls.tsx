@@ -1,24 +1,7 @@
 import type { ButtonHTMLAttributes } from "react"
+import { FeedbackLog } from "../../components/primitives"
 
-export function Notice({
-  children,
-  tone = "neutral",
-}: {
-  children: string
-  tone?: "success" | "warning" | "neutral"
-}) {
-  const className =
-    tone === "success"
-      ? "border-green-100 bg-green-50 text-green-700 before:bg-green-500"
-      : tone === "warning"
-        ? "border-amber-100 bg-amber-50 text-amber-800 before:bg-amber-500"
-        : "border-blue-100 bg-blue-50 text-blue-800 before:bg-blue-500"
-  return (
-    <div className={`relative overflow-hidden rounded-md border px-3 py-2 pl-4 text-sm leading-6 before:absolute before:inset-y-0 before:left-0 before:w-1 before:content-[''] ${className}`}>
-      {children}
-    </div>
-  )
-}
+export { FeedbackLog as Notice }
 
 export function Button({
   variant = "primary",

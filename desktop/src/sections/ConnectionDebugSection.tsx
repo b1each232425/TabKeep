@@ -22,16 +22,16 @@ export function ConnectionDebugSection({
   onClearToken: () => Promise<void>
 }) {
   const [pending, setPending] = useState(false)
-  const [notice, setNotice] = useState("")
+  const [notice, setNotice] = useState<{ message: string; tone: "success" | "error" } | null>(null)
 
   const run = async (action: () => Promise<void>, successMessage: string) => {
     setPending(true)
-    setNotice("")
+    setNotice(null)
     try {
       await action()
-      setNotice(successMessage)
+      setNotice({ message: successMessage, tone: "success" })
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err))
+      setNotice({ message: err instanceof Error ? err.message : String(err), tone: "error" })
     } finally {
       setPending(false)
     }
@@ -62,7 +62,7 @@ export function ConnectionDebugSection({
       </section>
 
       {connectionError && <Notice tone="warning">{connectionError}</Notice>}
-      {notice && <Notice>{notice}</Notice>}
+      {notice && <Notice tone={notice.tone}>{notice.message}</Notice>}
 
       <section className="tk-panel">
         <div className="tk-panel-header">

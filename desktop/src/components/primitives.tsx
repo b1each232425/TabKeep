@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { AlertTriangle } from "lucide-react"
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, MessageCircle } from "lucide-react"
 
 export function StatusCard({
   title,
@@ -44,25 +44,49 @@ export function StatusCard({
   )
 }
 
-export function Notice({
+type FeedbackTone = "success" | "error" | "warning" | "info" | "neutral"
+
+const feedbackToneIcons: Record<FeedbackTone, typeof CheckCircle2> = {
+  success: CheckCircle2,
+  error: AlertCircle,
+  warning: AlertTriangle,
+  info: Info,
+  neutral: MessageCircle,
+}
+
+export function FeedbackLog({
   children,
   tone = "neutral",
+  title,
+  action,
+  className = "",
 }: {
   children: ReactNode
-  tone?: "success" | "warning" | "neutral"
+  tone?: FeedbackTone
+  title?: string
+  action?: ReactNode
+  className?: string
 }) {
-  const className =
-    tone === "success"
-      ? "border-green-100 bg-green-50 text-green-700 before:bg-green-500"
-      : tone === "warning"
-        ? "border-amber-100 bg-amber-50 text-amber-800 before:bg-amber-500"
-        : "border-blue-100 bg-blue-50 text-blue-800 before:bg-blue-500"
+  const Icon = feedbackToneIcons[tone]
+  const isError = tone === "error"
+
   return (
-    <div className={`relative overflow-hidden rounded-md border px-3 py-2 pl-4 text-sm leading-6 before:absolute before:inset-y-0 before:left-0 before:w-1 before:content-[''] ${className}`}>
-      {children}
+    <div
+      className={`tk-feedback-log tk-feedback-log-${tone} ${className}`}
+      role={isError && !action ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      aria-atomic="true">
+      <Icon className="tk-feedback-log-icon" aria-hidden="true" />
+      <div className="tk-feedback-log-content">
+        {title && <p className="tk-feedback-log-title">{title}</p>}
+        <div className={title ? "mt-0.5" : ""}>{children}</div>
+      </div>
+      {action && <div className="tk-feedback-log-action">{action}</div>}
     </div>
   )
 }
+
+export const Notice = FeedbackLog
 
 export function Button({
   variant = "primary",

@@ -186,17 +186,13 @@ export function TopicMapPanel({
                 topicResult.topics.map((topic) => (
                   <button
                     key={topic.id}
-                    className={`group relative overflow-hidden rounded-md border bg-white px-3 py-3 text-left transition-colors ${
+                    className={`rounded-md border bg-white px-3 py-3 text-left transition-colors ${
                       selectedTopicId === topic.id
                         ? "border-blue-300 bg-blue-50/70 ring-2 ring-blue-100"
                         : "border-white/70 ring-1 ring-slate-900/5 hover:border-blue-200/80 hover:bg-blue-50/50"
                     }`}
+                    aria-pressed={selectedTopicId === topic.id}
                     onClick={() => selectTopic(topic)}>
-                    <span
-                      className={`absolute inset-y-0 left-0 w-1 ${
-                        selectedTopicId === topic.id ? "bg-blue-500" : "bg-transparent group-hover:bg-blue-200"
-                      }`}
-                    />
                     <div className="flex items-start justify-between gap-2">
                       <span className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
                         {topic.title}
