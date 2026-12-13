@@ -14,7 +14,7 @@ use uuid::Uuid;
 const STICKY_NOTES_FILE: &str = "sticky-notes.json";
 const STICKY_NOTES_CONFLICT_PREFIX: &str = "STICKY_NOTE_CONFLICT:";
 const STICKY_ASSETS_DIR: &str = "sticky-note-assets";
-const DEFAULT_COLOR: &str = "#ffd6e8";
+const DEFAULT_COLOR: &str = "#eaf4ff";
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_CONTENT_CHARS: usize = 50_000;
 const MAX_CATEGORY_CHARS: usize = 60;
@@ -63,6 +63,8 @@ pub struct StickyNote {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_bounds: Option<StickyWindowBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_bounds: Option<StickyWindowBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +268,7 @@ pub fn save_note(app: &AppHandle, draft: StickyNoteDraft) -> Result<StickyNote, 
             created_at: now.clone(),
             updated_at: now,
             window_bounds: normalize_bounds(draft.window_bounds),
+            tile_bounds: None,
         };
         store.notes.push(note.clone());
         note
@@ -375,6 +378,23 @@ pub fn save_window_bounds(
         return Err("便签不存在".to_string());
     };
     note.window_bounds = normalize_bounds(Some(bounds));
+    let saved = note.clone();
+    write_store(app, &store)?;
+    Ok(saved)
+}
+
+pub fn save_tile_bounds(
+    app: &AppHandle,
+    id: &str,
+    bounds: StickyWindowBounds,
+) -> Result<StickyNote, String> {
+    let _guard = store_guard()?;
+    let id = sanitize_id(id)?;
+    let mut store = read_store(app)?;
+    let Some(note) = store.notes.iter_mut().find(|note| note.id == id) else {
+        return Err("便签不存在".to_string());
+    };
+    note.tile_bounds = normalize_bounds(Some(bounds));
     let saved = note.clone();
     write_store(app, &store)?;
     Ok(saved)
@@ -996,6 +1016,7 @@ fn ensure_daily_poetry_note_in_store(store: &mut StickyNoteStore) -> bool {
         created_at: now.clone(),
         updated_at: now,
         window_bounds: None,
+        tile_bounds: None,
     });
     sort_notes(&mut store.notes);
     true
@@ -1120,6 +1141,7 @@ fn normalize_store(store: &mut StickyNoteStore) {
         note.view_mode = normalize_view_mode(&note.view_mode);
         note.reminder = normalize_reminder(note.reminder.take());
         note.window_bounds = normalize_bounds(note.window_bounds.clone());
+        note.tile_bounds = normalize_bounds(note.tile_bounds.clone());
         if is_system_note(note) {
             note.id = DAILY_POETRY_NOTE_ID.to_string();
             note.system_kind = Some(DAILY_POETRY_SYSTEM_KIND.to_string());

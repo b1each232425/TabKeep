@@ -124,6 +124,35 @@ pub async fn translate_fast_provider(
     }
 }
 
+pub async fn translate_fast_provider_batch(
+    client: &reqwest::Client,
+    config: &TranslateProviderConfig,
+    texts: &[String],
+    source_lang: &str,
+    target_lang: &str,
+) -> Vec<Result<String, String>> {
+    match config.provider {
+        TranslateProvider::Baidu => {
+            let mut results = Vec::with_capacity(texts.len());
+            for text in texts {
+                results.push(translate_baidu(client, config, text, source_lang, target_lang).await);
+            }
+            results
+        }
+        TranslateProvider::Volcengine => {
+            match translate_volcengine_batch(client, config, texts, source_lang, target_lang).await
+            {
+                Ok(translations) => translations.into_iter().map(Ok).collect(),
+                Err(error) => texts.iter().map(|_| Err(error.clone())).collect(),
+            }
+        }
+        TranslateProvider::OpenaiCompatible => texts
+            .iter()
+            .map(|_| Err("OpenAI-compatible 由模型配置处理".to_string()))
+            .collect(),
+    }
+}
+
 pub fn explain_translate_error(error: &str) -> String {
     let lower = error.to_lowercase();
     let hint = if lower.contains("signaturedoesnotmatch")
@@ -234,6 +263,29 @@ async fn translate_volcengine(
     source_lang: &str,
     target_lang: &str,
 ) -> Result<String, String> {
+    translate_volcengine_batch(
+        client,
+        config,
+        &[text.to_string()],
+        source_lang,
+        target_lang,
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| "火山翻译没有返回译文".to_string())
+}
+
+async fn translate_volcengine_batch(
+    client: &reqwest::Client,
+    config: &TranslateProviderConfig,
+    texts: &[String],
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
     let access_key = config.volcengine_access_key.trim();
     let secret_key = config.volcengine_secret_key.trim();
     if access_key.is_empty() || secret_key.is_empty() {
@@ -251,13 +303,13 @@ async fn translate_volcengine(
     let body = if source == "auto" {
         json!({
             "TargetLanguage": target,
-            "TextList": [text],
+            "TextList": texts,
         })
     } else {
         json!({
             "SourceLanguage": source,
             "TargetLanguage": target,
-            "TextList": [text],
+            "TextList": texts,
         })
     };
     let body_text =
@@ -323,14 +375,16 @@ async fn translate_volcengine(
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.get("Translation").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .map(|item| {
+                    item.get("Translation")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect::<Option<Vec<_>>>()
         })
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if translations.is_empty() {
+        .flatten()
+        .unwrap_or_default();
+    if translations.len() != texts.len() || translations.iter().any(|text| text.trim().is_empty()) {
         return Err(format!("火山翻译没有返回译文: {}", trim_detail(&raw)));
     }
     Ok(translations)
