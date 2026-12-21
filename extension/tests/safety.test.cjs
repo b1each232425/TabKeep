@@ -6,6 +6,34 @@ const fs = require("node:fs")
 const path = require("node:path")
 const scripts = new Map()
 
+test("抖音登录识别区分本人主页、普通页面、登录入口和安全验证", async () => {
+  const location = {protocol:"https:", hostname:"www.douyin.com", pathname:"/user/self"}
+  let label = "编辑资料"
+  const document = {
+    title:"抖音精选",
+    querySelectorAll(selector) {
+      const node = {textContent:label, childElementCount:0, getClientRects:()=>[{}]}
+      if (selector.startsWith("button,") || (selector.startsWith("header button") && label === "登录")) return [node]
+      return []
+    }
+  }
+  const chrome = {
+    tabs:{get:async()=>({url:"https://www.douyin.com/user/self",status:"loading"})},
+    scripting:{executeScript:async({func,args})=>[{
+      result:new Function("document","location","args","return (" + func.toString() + ")(...args)")(document,location,args)
+    }]}
+  }
+  const {topicTool} = service("topicTool",chrome)
+  const poll = async () => (await topicTool({mode:"poll",provider:"douyin",tabId:12})).state
+  assert.equal(await poll(),"connected")
+  location.pathname = "/"
+  assert.equal(await poll(),"unknown")
+  label = "登录"
+  assert.equal(await poll(),"signedOut")
+  document.title = "安全验证"
+  assert.equal(await poll(),"verify")
+})
+
 function service(name, chrome, imports = {}) {
   if (!scripts.has(name)) {
     const file = path.join(__dirname, "../src/services", name + ".ts")
@@ -289,14 +317,91 @@ function fixture() {
         "./watchTabs": { checking: f.checking }, "./restore": service("restore", chrome),
       }), "./workspaces": {}, "./workspaceSession": {},
       "./restore": service("restore", chrome) }
+    deps["./workspaces"] = f.workspace = service("workspaces", chrome, deps)
     const tools = service("tabTools", chrome, deps)
+    f.scan = () => tools.runTabTool({ action: "scan", idleHours: 1 })
+    f.clean = pages => tools.runTabTool({ action: "clean", idleHours: 1, pages })
     f.later = () => tools.runTabTool({ action: "later", ids: [20] })
-    f.close = service("tabGroupArchive", chrome, { ...deps, "./tabTools": tools, "./topicTool": {}, "./tabGrouping": {} }).archiveGroupsForBrowserClose
+    f.close = service("tabGroupArchive", chrome, { ...deps, "./tabTools": tools, "./topicTool": {}, "./steamForum": {}, "./tabGrouping": {} }).archiveGroupsForBrowserClose
     f.history = service("browserHistorySync", chrome, deps)
   }
   f.restart()
   return f
 }
+
+test("已分组和休眠页可清理，保存失败或保存期间刚访问则不关闭", async () => {
+  const f = fixture()
+  const old = Date.now() - 3 * 3600000
+  for (const w of f.windows) w.tabs[0].lastAccessed = old
+  Object.assign(f.windows[1].tabs[0], { discarded: true, status: "loading" })
+  const { rows } = await f.scan()
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].group, "测试")
+  assert.equal(rows[1].sleeping, true)
+  assert.match((await f.clean(rows)).error, /保存失败/)
+  assert.deepEqual(f.removed, [])
+  f.saved = 2
+  f.onSave = () => f.chrome.storage.session.set({ "tk.page.10": { url: rows[0].url, time: Date.now() } })
+  await f.clean(rows)
+  assert.deepEqual(f.removed, [20])
+  f.onSave = undefined
+  f.saved = 1
+  await f.chrome.storage.session.set({ "tk.page.10": { url: rows[0].url, time: old } })
+  await f.clean(rows)
+  assert.deepEqual(f.removed, [20, 10])
+})
+
+test("工作空间跨窗口恢复后保留访问时间，保护期结束后按原时间清理延迟加载页", async () => {
+  const f = fixture()
+  const { chrome, workspace } = f
+  const old = Date.now() - 5 * 3600000
+  f.windows.splice(0, 1)
+  const tabs = f.windows[0].tabs
+  tabs[0].active = true
+  tabs.push({ ...tabs[0], id: 21, index: 1, active: false, url: "https://example.org/lazy" })
+  await chrome.storage.session.set({ "tk.page.21": { url: tabs[1].url, time: old } })
+  const saved = await workspace.captureWindows()
+  assert.equal(saved.windows[0].tabs[1].lastVisitedAt, old)
+  chrome.windows.create = async ({url}) => {
+    f.windows[0] = { id: 3, tabs: url.map((url, i) => ({
+      id: 30 + i, index: i, windowId: 3, url, active: !i, groupId: -1,
+    })) }
+    return { id: 3 }
+  }
+  chrome.windows.update = chrome.tabs.update = async () => {}
+  assert.equal((await workspace.restoreWindows(saved.windows)).incomplete, 0)
+  assert.deepEqual((await f.scan()).skipped, { "恢复保护中": 2 })
+  await chrome.storage.session.set({ [workspace.cleanupGraceKey(31)]: Date.now() - 1 })
+  const { rows } = await f.scan()
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].idleHours, 5)
+  assert.equal(rows[0].url, tabs[1].url)
+  f.saved = 1
+  await f.clean(rows)
+  assert.deepEqual(f.removed, [31])
+})
+
+test("Steam 仅请求指定讨论区，过滤外链和账号信息，遇到确认页停止", async t => {
+  const { steamForum } = service("steamForum", {}, { "linkedom/worker": await import("linkedom/worker") })
+  const url = "https://steamcommunity.com/app/620/discussions/0/"
+  const fetch = t.mock.method(globalThis, "fetch", async (address, options) => {
+    assert.equal(address, url + "?l=schinese")
+    assert.equal(options.credentials, "include")
+    return new Response(`<html><head><title>Portal 2 :: Steam Community</title></head><body>
+      <script>privateSession</script><div class="forum_topic"><a class="forum_topic_overlay" href="${url}42/"></a>
+      <div class="forum_topic_name">Demo</div></div>
+      <div class="forum_topic"><a class="forum_topic_overlay" href="https://example.org/"></a>
+      <div class="forum_topic_name">External</div></div></body></html>`)
+  })
+  assert.equal((await steamForum(url + "?other")).state, "invalid")
+  assert.equal(fetch.mock.callCount(), 0)
+  const result = await steamForum(url)
+  assert.equal(result.items.length, 1)
+  assert.equal(result.items[0].title, "Demo")
+  assert.ok(!JSON.stringify(result).includes("privateSession"))
+  fetch.mock.mockImplementation(async () => new Response("<html><body>agegate</body></html>"))
+  assert.equal((await steamForum(url)).state, "verify")
+})
 
 test("只关闭发起时已归档的分组成员，保留同窗和其他窗口的未分组页", async () => {
   const f = fixture()

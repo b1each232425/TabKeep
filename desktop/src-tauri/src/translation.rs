@@ -29,7 +29,8 @@ pub struct TranslateProviderConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslateProvider {
-    OpenaiCompatible,
+    #[serde(alias = "openai_compatible")]
+    Unconfigured,
     Baidu,
     Volcengine,
 }
@@ -37,7 +38,7 @@ pub enum TranslateProvider {
 impl Default for TranslateProviderConfig {
     fn default() -> Self {
         Self {
-            provider: TranslateProvider::OpenaiCompatible,
+            provider: TranslateProvider::Unconfigured,
             baidu_app_id: String::new(),
             baidu_secret: String::new(),
             volcengine_access_key: String::new(),
@@ -50,7 +51,7 @@ impl Default for TranslateProviderConfig {
 impl TranslateProvider {
     pub fn display_name(&self) -> &'static str {
         match self {
-            Self::OpenaiCompatible => "OpenAI-compatible",
+            Self::Unconfigured => "未配置",
             Self::Baidu => "百度翻译",
             Self::Volcengine => "火山翻译",
         }
@@ -132,7 +133,15 @@ fn read_provider_file(path: PathBuf) -> Result<(TranslateProviderConfig, Option<
     Ok((sanitize_config(config), old))
 }
 
-pub fn load_config(app: &AppHandle) -> Result<TranslateProviderConfig, String> {
+const NO_PROVIDER: &str = "请在「设置 → 模型与服务」中配置百度翻译或火山翻译";
+
+pub fn active_config(app: &AppHandle) -> Result<TranslateProviderConfig, String> {
+    let config = load_config(app)?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
+fn load_config(app: &AppHandle) -> Result<TranslateProviderConfig, String> {
     read_file(app).map(|(config, _)| config)
 }
 
@@ -215,14 +224,16 @@ pub fn save_config(
     config: &TranslateProviderConfig,
 ) -> Result<TranslateProviderConfig, String> {
     let config = resolve(app, config.clone())?;
-    validate_config(&config)?;
+    if config.provider != TranslateProvider::Unconfigured {
+        validate_config(&config)?;
+    }
     store(app, &config, read_file(app)?.1)?;
     Ok(masked(config))
 }
 
 pub fn validate_config(config: &TranslateProviderConfig) -> Result<(), String> {
     match config.provider {
-        TranslateProvider::OpenaiCompatible => Ok(()),
+        TranslateProvider::Unconfigured => Err(NO_PROVIDER.into()),
         TranslateProvider::Baidu => {
             if config.baidu_app_id.trim().is_empty() || config.baidu_secret.trim().is_empty() {
                 Err("请先填写百度翻译 App ID 和密钥".to_string())
@@ -235,7 +246,7 @@ pub fn validate_config(config: &TranslateProviderConfig) -> Result<(), String> {
                 || config.volcengine_secret_key.trim().is_empty()
                 || config.volcengine_region.trim().is_empty()
             {
-                Err("请先填写火山翻译 Access Key、Secret Key 和 Region".to_string())
+                Err("请先填写火山翻译 Access Key 和 Secret Key".to_string())
             } else {
                 Ok(())
             }
@@ -257,7 +268,7 @@ pub async fn translate_fast_provider(
         TranslateProvider::Volcengine => {
             translate_volcengine(client, config, text, source_lang, target_lang).await
         }
-        TranslateProvider::OpenaiCompatible => Err("OpenAI-compatible 由模型配置处理".to_string()),
+        TranslateProvider::Unconfigured => Err(NO_PROVIDER.to_string()),
     }
 }
 
@@ -430,9 +441,9 @@ pub async fn translate_fast_provider_batch(
                 Err(error) => texts.iter().map(|_| Err(error.clone())).collect(),
             }
         }
-        TranslateProvider::OpenaiCompatible => texts
+        TranslateProvider::Unconfigured => texts
             .iter()
-            .map(|_| Err("OpenAI-compatible 由模型配置处理".to_string()))
+            .map(|_| Err(NO_PROVIDER.to_string()))
             .collect(),
     }
 }
@@ -970,4 +981,17 @@ mod tests {
         assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex("hello"), "5d41402abc4b2a76b9719d911017c592");
     }
+}
+
+#[test]
+fn legacy_model_translation_requires_explicit_provider() {
+    let mut data = json!(TranslateProviderConfig::default());
+    data["provider"] = json!("openai_compatible");
+    data["baiduAppId"] = json!("saved");
+    data["baiduSecret"] = json!("saved");
+    let config: TranslateProviderConfig = serde_json::from_value(data).unwrap();
+    assert_eq!(config.provider, TranslateProvider::Unconfigured);
+    assert_eq!(validate_config(&config).unwrap_err(), NO_PROVIDER);
+    assert_eq!(config.baidu_app_id, "saved");
+    assert_eq!(json!(config)["provider"], "unconfigured");
 }

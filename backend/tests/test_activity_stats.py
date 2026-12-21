@@ -34,6 +34,29 @@ class ActivityTests(unittest.TestCase):
             browser=browser, client=browser, available=True, checks=[self.t,self.t+40000],
             segments=[dict(url=self.url,id=browser,start=self.t,end=self.t+60000)]))
 
+    def test_video_details(self):
+        for i, path in enumerate(["video/BV1test?share=1", "video/BV1test/?p=1", "video/BV1test?p=2", ""]):
+            history_archive.record(self.conn, dict(
+                raw_url="https://www.bilibili.com/" + path, title="示例_哔哩哔哩_bilibili" if i != 1 else "",
+                dedupe_key="bv"+str(i), raw_time=history_stats.stamp(self.t+i*1000), browser="edge",
+            ), (None, set()))
+        f = history.Stats(domain="bilibili.com", merged=True, videos=True)
+        result = history.site_pages(f)
+        self.assertEqual(result["total"], 2)
+        first, second = result["rows"]
+        self.assertEqual((first["count"], first["title"]), (2, "示例"))
+        self.assertEqual(second["kind"], "视频 · P2")
+        self.assertEqual(history.site_pages(f.model_copy(update={"browser": "chrome"}))["total"], 0)
+        self.assertEqual(history.site_pages(f.model_copy(update={"videos": False}))["total"], 3)
+
+    def test_site_details_activity(self):
+        self.send()
+        self.send("chrome")
+        f = history.Stats(domain="example.co.uk", merged=True)
+        rows = history.site_pages(f)["rows"]
+        self.assertEqual(sum(i["count"] for i in rows), 3)
+        self.assertEqual(sum(i["duration"] for i in rows), 60000)
+
     def test_legacy_and_grouping(self) -> None:
         stats = history.stats(history.Stats())
         self.assertFalse(stats["current"]["covered"])

@@ -28,6 +28,7 @@ export interface DesktopCapturePayload {
   capturedAt: string
   notebookId?: string
   collectionFolder?: string
+  manualFolder?: boolean
   targetDoc?: string | null
 }
 
@@ -195,6 +196,7 @@ export async function saveNote(payload: DesktopCapturePayload): Promise<SaveTabR
           title: payload.title, url: payload.url, mode: payload.mode,
           content: payload.contentMarkdown, excerpt: payload.excerpt,
           collection_folder: payload.collectionFolder,
+          manual_folder: payload.manualFolder,
           notebook_id: payload.notebookId ?? "", target_doc: payload.targetDoc ?? null
         })
       })

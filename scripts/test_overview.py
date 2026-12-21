@@ -85,10 +85,19 @@ def run() -> None:
         expect(page.get_by_text("暂无待阅读的网页")).to_be_visible()
         expect(button("管理工作空间")).to_be_visible()
         button("设置").click()
-        for title in ["网页摘要", "智能归档", "标签分组"]:
+        for title in ["网页摘要", "智能归档"]:
             tab(title).click()
             expect(tab(title)).to_have_attribute("aria-selected", "true")
+        expect(tab("标签分组")).to_have_count(0)
+        button("标签管理").click()
+        tab("标签分组").click()
         expect(page.get_by_text("标签分组样式", exact=True)).to_be_visible()
+        expect(button("分组预览")).to_be_visible()
+        expect(button("保存分组")).to_be_visible()
+        page.get_by_placeholder("学习", exact=True).fill("未保存的分组")
+        tab("工作空间").click()
+        tab("标签分组").click()
+        expect(page.get_by_placeholder("学习", exact=True)).to_have_value("未保存的分组")
         assert not errors, errors
         browser.close()
         print("Overview navigation, links, settings, layouts and fallback states passed")

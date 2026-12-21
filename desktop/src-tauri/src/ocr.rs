@@ -981,15 +981,17 @@ fn threshold_image(image: DynamicImage) -> DynamicImage {
     DynamicImage::ImageLuma8(gray)
 }
 
-fn resolve_paddle_v6_assets(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = app.path().app_local_data_dir() {
-        candidates.push(path.join("ocr-components").join("paddle"));
-    }
+pub fn component_root() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    exe.parent()
+        .map(|dir| dir.join("ocr-components"))
+        .ok_or_else(|| "无法定位 TabKeep 安装目录".to_string())
+}
 
-    candidates
-        .into_iter()
-        .find(|path| paddle_v6_package_is_complete(path))
+fn resolve_paddle_v6_assets() -> Result<PathBuf, String> {
+    let path = component_root()?.join("paddle");
+    paddle_v6_package_is_complete(&path)
+        .then_some(path)
         .ok_or_else(|| "请在「翻译 → 截图与区域」安装 PaddleOCR 组件。".to_string())
 }
 
@@ -1046,7 +1048,7 @@ fn recognize_paddle_v6(
     config: &OcrConfig,
     image_path: &Path,
 ) -> Result<OcrRawResult, String> {
-    let assets = resolve_paddle_v6_assets(app)?;
+    let assets = resolve_paddle_v6_assets()?;
     let exe = assets.join("ppocr.exe");
     let detection_model = assets.join("models").join("PP-OCRv6_small_det_infer");
     let recognition_model = assets.join("models").join("PP-OCRv6_small_rec_infer");

@@ -181,7 +181,7 @@ export function HistoryTimeline() {
     items.forEach((v) => (all ? next.delete(v.id) : next.add(v.id)))
     setSelected(next)
   }
-  const restore = async (items: Visit[], name?: string) => {
+  const restore = async (items: Pick<Visit, "title" | "url">[], name?: string) => {
     const result = await backendRequest<{ error?: string; message: string }>(
       "POST",
       "/tab-groups/tools/" + encodeURIComponent(client),
@@ -196,7 +196,7 @@ export function HistoryTimeline() {
     if (result.error) throw new Error(result.error)
     return result.message
   }
-  const open = (items: Visit[], name?: string) =>
+  const open = (items: Pick<Visit, "title" | "url">[], name?: string) =>
     run(async () => {
       setNotice(await restore(items, name))
       setGroup(undefined)
@@ -721,6 +721,7 @@ export function HistoryTimeline() {
                   </>
                 ) : (
                   <HistoryStats
+                    openPage={client ? page => void open([page]) : undefined}
                     key={JSON.stringify([filter, revision])}
                     filter={filter}
                     revision={revision}

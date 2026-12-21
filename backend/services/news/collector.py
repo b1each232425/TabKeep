@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import feedparser
 import httpx
 
-from services.news import agent, civitai, db, github_activity, tracking
+from services.news import agent, civitai, db, forums, github_activity, tracking
 from services.news import images
 from services.news import tieba, xiaoheihe, xiaoheihe_auth
 from logger import logger
@@ -507,6 +507,13 @@ def _error_message(error: Exception, source_type: str = "rss") -> str:
     if source_type == "tieba" and isinstance(error, RuntimeError):
         return str(error)
     if isinstance(error, httpx.HTTPStatusError):
+        if error.response.status_code in {401, 403}:
+            if source_type == "coolapk":
+                return "RSSHub 拒绝访问，请使用可用的 RSSHub 服务地址重新添加酷安订阅。"
+            if source_type == "nga":
+                return forums.NGA_DENIED if error.request.url.host in forums.NGA_HOSTS else "NGA 订阅服务拒绝了访问，请检查 RSSHub 地址或访问权限。"
+            if source_type == "steam_forum":
+                return forums.STEAM_DENIED
         if source_type == "xiaoheihe":
             return f"小黑盒数据接口返回 HTTP {error.response.status_code}"
         return f"订阅服务器返回 HTTP {error.response.status_code}"
@@ -879,9 +886,18 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                     follow_redirects=True,
                     max_redirects=MAX_REDIRECTS,
                 ) as client:
+                    native_forum = forums.native(source_type, str(source["url"]))
                     request_url = cached_feed_url or str(source["url"])
-                    downloaded = await _download_response(client, request_url, request_headers)
-                    if downloaded["not_modified"]:
+                    if native_forum:
+                        request_url = str(source["url"]) + ("?l=schinese" if source_type == "steam_forum" else "")
+                        request_headers["Accept"] = "text/html"
+                    try:
+                        downloaded = await _download_response(client, request_url, request_headers)
+                    except httpx.HTTPStatusError as exc:
+                        if source_type != "steam_forum" or exc.response.status_code not in (401, 403):
+                            raise
+                        downloaded = None
+                    if downloaded is not None and downloaded["not_modified"]:
                         if "If-None-Match" not in request_headers and "If-Modified-Since" not in request_headers:
                             raise ValueError("服务器返回 304，但本机还没有可用的订阅缓存")
                         if not cached_feed_url:
@@ -915,6 +931,26 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                             "historicalItems": historical_items,
                         }
 
+                    if native_forum:
+                        try:
+                            if downloaded is None:
+                                raise forums.SteamRestricted()
+                            title, entries = await asyncio.to_thread(forums.parse, source_type, str(source["url"]), downloaded["content"])
+                            etag, modified = downloaded["etag"], downloaded["last_modified"]
+                        except forums.SteamRestricted as restricted:
+                            if restricted.title:
+                                source_title = restricted.title
+                                await asyncio.to_thread(db.set_steam_forum_title, source_id, source_title)
+                            title, entries = await forums.browser_posts(str(source["url"]))
+                            title = title or source_title
+                            etag, modified = None, None
+                        count = await asyncio.to_thread(
+                            db.complete_fetch, source_id, title, etag, modified,
+                            _now_iso(), entries,
+                        )
+                        return {"sourceId": source_id, "sourceTitle": title or source_title,
+                                "newItems": count, "notModified": False, "error": None}
+                    assert downloaded is not None
                     try:
                         feed_title, feed_icon_url, homepage_url, entries = await asyncio.to_thread(
                             _parse_feed,
@@ -1055,7 +1091,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                         ),
                     }
         except Exception as error:
-            message = _error_message(error)
+            message = _error_message(error, source_type)
             await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
             return {
                 "sourceId": source_id,

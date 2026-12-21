@@ -25,11 +25,9 @@ const path = "/notes/collection"
 export function CollectionPanel({
   note,
   active,
-  onSettings,
 }: {
   active: boolean
   note: NoteAdapterConfig | null
-  onSettings: () => void
 }) {
   const needsSetup = !note || (note.provider === "obsidian" && !note.vault?.trim())
   const provider =
@@ -97,9 +95,6 @@ export function CollectionPanel({
             {needsSetup && (
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <span>请先在笔记集成中选择收藏的保存位置。</span>
-                <Button variant="ghost" disabled={busy || dirty} onClick={onSettings}>
-                  前往配置笔记集成
-                </Button>
               </div>
             )}
             {!needsSetup && !options.enabled && (
@@ -116,7 +111,7 @@ export function CollectionPanel({
                       <div className="grid gap-3 sm:grid-cols-2">
                         {[
                           { confirm: true, icon: FolderCheck, title: "确认后保存", hint: "先看推荐目录，可以改选其他位置。" },
-                          { confirm: false, icon: FolderInput, title: "自动保存", hint: "直接存入推荐目录，按住 Shift 收藏可改选位置。" },
+                          { confirm: false, icon: FolderInput, title: "自动保存", hint: "匹配明确时直接保存，拿不准时由你选择。按住 Shift 可手动选择。" },
                         ].map(({ confirm, icon: Icon, title, hint }) => (
                           <label key={title} className="relative cursor-pointer">
                             <input type="radio" name="collection-mode" className="peer sr-only"
@@ -133,6 +128,9 @@ export function CollectionPanel({
                         ))}
                       </div>
                     </fieldset>
+                    <p className="text-xs leading-5 text-slate-500">
+                      指定的规则和整理偏好优先。{options.similar && "主模型和语义检索均开启时，推荐会将网页标题、部分正文和候选目录名发送给已配置的模型，可能产生费用。已有笔记正文仅在本地匹配。"}
+                    </p>
                     <div className="space-y-2">
                       <label htmlFor="collection-prefs" className="block text-sm font-medium">
                         整理偏好 <span className="text-xs font-normal text-slate-500">可选</span>
@@ -162,6 +160,7 @@ export function CollectionPanel({
                         {data.siyuan && <Button variant="ghost" disabled={dirty} onClick={() => request("load")}>刷新文档列表</Button>}
                         <div className="grid gap-2 sm:grid-cols-2">
                           <Checkbox label="允许新建偏好中的目录" checked={options.create} onChange={create => change({ create })} />
+                          <Checkbox label="参考相似笔记和语义匹配" checked={options.similar} onChange={similar => change({ similar })} />
                           <Checkbox label="记住手动选择的目录" checked={options.learn} onChange={learn => change({ learn })} />
                           <Checkbox label="自动添加标签" checked={options.tags} onChange={tags => change({ tags })} />
                           <Checkbox label="添加关联笔记" checked={options.related} onChange={related => change({ related })} />
@@ -250,7 +249,7 @@ export function CollectionPanel({
       {dirty && saved && (
         <div className="tk-command-bar">
           <Button disabled={busy} onClick={() => request("save")}>
-            {busy ? "处理中…" : "保存设置"}
+            {busy ? "处理中…" : "保存归档设置"}
           </Button>
           <Button
             disabled={busy}

@@ -32,15 +32,9 @@ class ComponentTests(unittest.TestCase):
         self.spec = {"url": "https://example.org/test.zip", "size": len(self.data),
                      "sha256": hashlib.sha256(self.data).hexdigest()}
 
-    def test_consent_bound_to_package(self):
-        with patch.object(components, "FROZEN", False), patch.object(
-            components, "catalog", return_value={"manga": self.spec}
-        ):
-            other = components.terms("paddle", self.spec)["revision"]
-            old = components.terms("manga", {**self.spec, "sha256": "0"*64})["revision"]
-            for value in (None, "", other, old):
-                with self.assertRaisesRegex(ValueError, "许可"):
-                    components.install("manga", value)
+    def test_component_root_beside_installed_backend(self) -> None:
+        with patch.object(components.sys, "executable", str(self.root / "tabkeep-backend.exe")):
+            self.assertEqual(components.component_root(), self.root.resolve() / "ocr-components")
 
     def test_missing_never_downloads_on_use(self):
         with patch.object(httpx, "stream") as download:

@@ -24,6 +24,8 @@ _ENUM_FIELDS = {
     "provider": _PROVIDERS,
     "state": _STATES,
     "failure_state": _STATES,
+    "endpoint": {"view", "reply", "nav", "legacy"},
+    "channel": {"extension", "public"},
     "host_class": {"platform", "unexpected", "unknown"},
     "request_host_class": {"platform", "unexpected", "unknown"},
 }
@@ -70,6 +72,8 @@ def _safe_value(key: str, value: str | int | bool) -> str | None:
         return value if isinstance(value, str) and _ERROR_CODE.fullmatch(value) else None
     if key == "error_type":
         return value if isinstance(value, str) and _ERROR_TYPE.fullmatch(value) else None
+    if key == "platform_code":
+        return str(value) if type(value) is int and abs(value) <= 999999 else None
     if key in _INTEGER_FIELDS:
         if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10_000_000:
             return str(value)

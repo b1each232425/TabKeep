@@ -1,4 +1,4 @@
-"""使用构建后的扩展弹窗、隔离知识库和测试笔记库验证收藏前对照。"""
+"""使用构建后的扩展弹窗、隔离知识库和测试笔记库验证收藏弹窗直接保存全文。"""
 import os
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -8,7 +8,7 @@ from routers import history, knowledge, notes
 from services.news import db as news_db
 from services.knowledge import db
 
-DIST = ROOT / "extension/build/chrome-mv3-prod"
+DIST = ROOT / os.getenv("TABKEEP_TEST_EXTENSION", "extension/build/chrome-mv3-prod")
 OLD = "联合索引遵循最左前缀原则。"
 NEW = "MySQL 8.0 可以用 EXPLAIN ANALYZE 查看实际耗时。"
 BRIDGE = """
@@ -41,8 +41,6 @@ def check() -> None:
         app.include_router(notes.router)
         with TestClient(app) as api, sync_playwright() as pw:
             lookups: list[str] = []
-            policy = "normal"
-
             def intercept(route: Route) -> None:
                 req = route.request
                 url = urlsplit(req.url)
@@ -51,16 +49,8 @@ def check() -> None:
                 if req.method == "OPTIONS":
                     route.fulfill(status=200, headers=headers)
                 elif url.netloc == "127.0.0.1:38471":
-                    if url.path == "/history/collection" and policy != "normal":
-                        if policy == "offline":
-                            route.abort()
-                        elif policy == "unauthorized":
-                            route.fulfill(status=401, headers=headers, json={})
-                        else:
-                            route.fulfill(headers=headers, json={"blocked": ["example.test"]})
-                        return
                     if url.path == "/knowledge/page":
-                        lookups.append(policy)
+                        lookups.append(url.path)
                     if url.path == "/":
                         route.fulfill(json={}, headers=headers)
                         return
@@ -83,33 +73,20 @@ def check() -> None:
             page.set_default_navigation_timeout(12000)
             page.route("**/*", intercept)
             page.add_init_script(BRIDGE)
-            for policy in ("offline", "unauthorized", "excluded"):
-                page.goto("http://fixture.test/popup.html")
-                expect(page.get_by_text("当前页面不参与自动关联", exact=True)).to_be_visible()
-                assert not lookups, lookups
-            print("PASS 离线、未授权和排除域名均不发送知识查询")
-            policy = "normal"
             page.goto("http://fixture.test/popup.html")
-            expect(page.get_by_text("MySQL 索引笔记", exact=True)).to_be_visible()
-            page.get_by_text("MySQL 索引笔记", exact=True).click()
-            page.get_by_text("查看索引全文", exact=True).click()
-            expect(page.get_by_text("收起正文", exact=True)).to_be_visible()
-            page.get_by_text("浏览时自动关联").click()
-            expect(page.get_by_text("MySQL 索引笔记", exact=True)).to_have_count(0)
-            page.locator('[title^="收藏全文"]').click()
-            expect(page.get_by_text("未匹配 1 段 · 已收录 1 段")).to_be_visible()
-            page.get_by_text("核对并选择段落", exact=False).click()
-            expect(page.get_by_text(NEW, exact=True)).to_be_visible()
-            page.get_by_text("核对并选择段落", exact=False).click()
-            page.get_by_text("相关笔记 1", exact=True).click()
-            page.get_by_text("MySQL 索引笔记", exact=True).click()
-            page.get_by_text("选择此笔记作为追加目标").click()
-            page.get_by_text("追加所选段落", exact=False).click()
+            page.locator('[title^="收藏全文"]').first.click()
+            expect(page.get_by_text("全文已就绪", exact=False)).to_be_visible()
             expect(page.get_by_text("增量分析", exact=True)).to_have_count(0)
-            saved = file.read_text(encoding="utf-8")
-            assert saved.count(OLD)==1 and saved.count(NEW)==1 and "https://example.test/mysql" in saved
+            expect(page.get_by_text("相关笔记", exact=False)).to_have_count(0)
+            expect(page.get_by_text("生成并保存摘要", exact=True)).to_be_visible()
+            page.get_by_text("全文保存", exact=True).click()
+            expect(page.get_by_text("全文已就绪", exact=False)).to_have_count(0)
+            assert not lookups, lookups
+            assert file.read_text(encoding="utf-8") == OLD
+            assert any(OLD in text and NEW in text for text in
+                       (note.read_text(encoding="utf-8") for note in vault.rglob("*.md")))
             browser.close()
-            print("PASS 相关笔记、关闭自动关联、段落比对、确认追加及文件内容")
+            print("PASS 收藏弹窗无知识查询，全文完整保存")
     finally:
         state.teardown()
 

@@ -2,13 +2,13 @@ import { originalTab, pendingPage, pendingUrl, restoreOptions, restorePlan } fro
 import { registerWorkspaceEvents, workspaceCommand } from "./workspaceSession"
 import type { RestoreOptions } from "./restore"
 import { checking } from "./watchTabs"
-import { captureWindows, cleanupGraceKey, restoreWindows, type WorkspaceWindow } from "./workspaces"
+import { browserVisit, captureWindows, cleanupGraceKey, restoreWindows, restoringWindow, visitKey as key, seenKey as urlKey, type WorkspaceWindow } from "./workspaces"
 import { apiFetch } from "../config/api"
 
 type Tab = chrome.tabs.Tab & { id: number; url: string }
 type Page = { id: number; url: string; title: string }
 type Kind = "duplicate" | "similar" | "blank" | "dead" | "idle"
-type Candidate = Page & { kind: Kind; idleHours: number }
+type Candidate = Page & { kind: Kind; idleHours: number; group?: string; sleeping?: boolean }
 type Request = { action: string; titles?: Record<string,string>; options?: RestoreOptions; idleHours?: number; pages?: Candidate[]; ids?: number[]; saved?: string[]; group?: boolean; urls?: string[]; groupName?: string }
 const idleThresholds = [1, 4, 24, 168] as const
 const local = chrome.storage.local
@@ -16,22 +16,29 @@ const session = chrome.storage.session
 const web = (url: string) => /^https?:\/\//i.test(url)
 const blank = /^(about:blank|(chrome|edge):\/\/newtab\/?)$/
 const page = (t: Tab): Page => ({ id: t.id, url: t.url, title: t.title || t.url })
-const key = (id: number) => "tk.page." + id
-const urlKey = (url: string) => "tk.seen." + url
 const meta = (id: number) => "tk.dirty." + id
 const status = (id: number) => "tk.http." + id
 const failed = (id: number) => "tk.failed." + id
 const undoKey = "tk.lastCleanup"
 
-async function tabs(cleanup = false) {
+async function tabs(cleanup = false, placeholders?: Set<number>) {
   return (await chrome.tabs.query({ windowType: "normal" }))
-    .filter(t => !cleanup || (!pendingPage(t.url) && !pendingPage(t.pendingUrl) && !t.discarded))
+    .filter(t => {
+      if (!cleanup) return true
+      const placeholder = pendingPage(t.url)
+      if (pendingPage(t.pendingUrl)) return false
+      if (!placeholder) return true
+      if (!placeholders || t.id === undefined || placeholder.laterId) return false
+      placeholders.add(t.id)
+      return true
+    })
     .map(originalTab).filter((t): t is Tab =>
     !t.incognito && t.id !== undefined && !checking.has(t.id) && !!t.url && (web(t.url) || blank.test(t.url)))
 }
 
 async function observe(id: number, active: boolean) {
-  const t = await chrome.tabs.get(id).catch(() => null)
+  const raw = await chrome.tabs.get(id).catch(() => null)
+  const t = raw && originalTab(raw)
   if (!t || t.incognito || !t.url || !web(t.url)) return
   const k = urlKey(t.url)
   const previous = (await local.get(k))[k]
@@ -52,9 +59,19 @@ function normalized(value: string) {
 
 async function scan(idleHours = 168) {
   if (!idleThresholds.includes(idleHours as typeof idleThresholds[number])) throw new Error("请选择有效的闲置时长")
-  const candidates = await tabs(true)
+  const placeholders = new Set<number>()
+  const candidates = await tabs(true, placeholders)
+  const skipped: Record<string, number> = {}
+  const skip = (reason: string) => { skipped[reason] = (skipped[reason] || 0) + 1 }
   const info = await session.get(candidates.flatMap(t => [key(t.id), meta(t.id), status(t.id), failed(t.id), cleanupGraceKey(t.id)]))
-  const all = candidates.filter(t => !(info[cleanupGraceKey(t.id)] > Date.now()))
+  const all = candidates.filter(t => {
+    const grace = info[cleanupGraceKey(t.id)]
+    if (grace > Date.now()) skip("恢复保护中")
+    else if (placeholders.has(t.id) && !grace) skip("待加载")
+    else return true
+    return false
+  })
+  const groups = new Map((await chrome.tabGroups.query({})).map(g => [g.id, g.title || "未命名分组"]))
   const seen = await local.get(all.map(t => urlKey(t.url)))
   const first: Record<string, number> = {}
   const now = Date.now()
@@ -62,10 +79,11 @@ async function scan(idleHours = 168) {
     const k = urlKey(t.url)
     const hit = info[key(t.id)]
     if (hit?.url === t.url) return now - hit.time
-    if (!seen[k]) first[k] = now
-    return now - (seen[k] || now)
+    const time = seen[k] || browserVisit(t) || now
+    if (!seen[k]) first[k] = time
+    return Math.max(0, now - time)
   }
-  const protectedTab = (t: Tab) => t.active || t.audible || t.pinned || t.status === "loading" ||
+  const protectedTab = (t: Tab) => t.active || t.audible || t.pinned || (!t.discarded && t.status === "loading") ||
     !!t.pendingUrl || !!info[meta(t.id)] || info[failed(t.id)] === t.url.split("#")[0]
   const priority = (t: Tab) => protectedTab(t) ? 2 : t.groupId >= 0 ? 1 : 0
   all.sort((a,b) => priority(b) - priority(a) || age(a) - age(b))
@@ -77,19 +95,28 @@ async function scan(idleHours = 168) {
     const canonical = t.windowId + "|" + normalized(t.url)
     const identity = t.windowId + "|" + t.url
     let kind: Kind | undefined
-    if (blank.test(t.url)) kind = "blank"
+    if (placeholders.has(t.id)) {
+      // 延迟加载的工作空间网页仅按闲置处理，不能作为重复页直接关闭。
+      if (elapsedHours >= idleHours) kind = "idle"
+    } else if (blank.test(t.url)) kind = "blank"
     else if (exact.has(identity)) kind = "duplicate"
     else if (similar.has(canonical)) kind = "similar"
     else if (info[status(t.id)] === t.url.split("#")[0]) kind = "dead"
-    else if (elapsedHours >= idleHours && t.groupId < 0) kind = "idle"
-    if (kind && !protectedTab(t)) rows.push({ ...page(t), kind, idleHours: elapsedHours })
+    else if (elapsedHours >= idleHours) kind = "idle"
+    if (protectedTab(t)) {
+      skip(t.active ? "当前页" : t.pinned ? "已固定" : t.audible ? "播放中" :
+        info[meta(t.id)] ? "有未保存的编辑" : t.pendingUrl || t.status === "loading" ? "加载中" : "加载异常")
+    } else if (!kind) skip("未满闲置时长")
+    else rows.push({ ...page(t), kind, idleHours: elapsedHours,
+      group: groups.get(t.groupId), sleeping: t.discarded || placeholders.has(t.id) })
+    if (placeholders.has(t.id)) continue
     if (kind !== "similar" && kind !== "duplicate" && kind !== "idle") {
       exact.add(identity)
       similar.add(canonical)
     }
   }
   if (Object.keys(first).length) await local.set(first)
-  return { rows, undo: !!(await local.get(undoKey))[undoKey]?.length }
+  return { rows, skipped, undo: !!(await local.get(undoKey))[undoKey]?.length }
 }
 
 async function save(pages: Page[], source: "manual" | "idle") {
@@ -117,15 +144,22 @@ async function closeSelected(req: Request) {
         (t.kind === "duplicate" ? other.url === t.url : normalized(other.url) === normalized(t.url)))
       if (!copy) continue
     }
-    const state = await session.get([meta(t.id), failed(t.id), status(t.id), key(t.id)])
+    const state = await session.get([meta(t.id), failed(t.id), status(t.id), key(t.id), cleanupGraceKey(t.id)])
+    const grace = state[cleanupGraceKey(t.id)]
+    const visit = state[key(t.id)]
+    const lastVisit = t.kind === "idle" && visit?.url !== t.url
+      ? (await local.get(urlKey(t.url)))[urlKey(t.url)] : visit?.time
     const raw = await chrome.tabs.get(t.id).catch(() => null)
-    if (!raw || (!manual && (pendingPage(raw.url) || pendingPage(raw.pendingUrl) || raw.discarded))) continue
+    if (!raw || checking.has(t.id)) continue
+    const placeholder = pendingPage(raw.url)
+    if (!manual && (grace > Date.now() || pendingPage(raw.pendingUrl) ||
+        (placeholder && (!grace || placeholder.laterId || t.kind !== "idle")))) continue
     const live = originalTab(raw)
     if (!live || live.url !== t.url || live.pendingUrl || live.incognito || live.pinned || live.audible ||
-        (!manual && (live.active || live.status === "loading" || (t.kind === "idle" && live.groupId >= 0))) ||
+        (!manual && (live.active || (!live.discarded && live.status === "loading"))) ||
         state[meta(t.id)] || (!manual && state[failed(t.id)] === t.url.split("#")[0]) ||
         (t.kind === "dead" && state[status(t.id)] !== t.url.split("#")[0]) ||
-        (t.kind === "idle" && Date.now() - state[key(t.id)]?.time < (req.idleHours ?? 168)*3600000)) continue
+        (t.kind === "idle" && (!lastVisit || Date.now() - lastVisit < (req.idleHours ?? 168)*3600000))) continue
     try {
       await chrome.tabs.remove(t.id)
       closed.push(t)
@@ -253,9 +287,13 @@ export async function runTabTool(req: Request & { windows?: WorkspaceWindow[] })
 
 export function registerTabTools() {
   registerWorkspaceEvents()
-  chrome.tabs.onActivated.addListener(({tabId}) => void observe(tabId,true))
+  chrome.tabs.onActivated.addListener(async ({tabId, windowId}) => {
+    if (!await restoringWindow(windowId)) await observe(tabId, true)
+  })
   chrome.tabs.onUpdated.addListener((id, change,t) => {
-    if (change.url) void observe(id,false)
+    if (change.url) void restoringWindow(t.windowId).then(restoring => {
+      if (!restoring) return observe(id, false)
+    })
     if (change.url || change.status === "complete") {
       void checkWaiting(id).catch(() => console.warn("暂时无法更新待看列表，已保留记录"))
     }

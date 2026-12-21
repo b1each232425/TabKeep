@@ -16,6 +16,7 @@ class Page(BaseModel):
     pinned: bool
     active: bool
     group: int = Field(ge=-1)
+    lastVisitedAt: int | None = Field(default=None, gt=0, le=2**53 - 1)
 
     @field_validator("url")
     @classmethod

@@ -45,6 +45,7 @@ class Removal(Filters):
 
 
 class Stats(Filters):
+    videos: bool = False
     sort: Literal["duration","count"] = "count"
     merge: bool | None = None
     offset: int = Field(default=0,ge=0)
@@ -76,6 +77,13 @@ def categorize(body: Category) -> dict:
         else:
             conn.execute("DELETE FROM history_categories WHERE domain=?",(body.domain,))
     return {"ok": True}
+
+
+@router.post("/stats/pages")
+def site_pages(f: Stats) -> dict:
+    with connect() as conn:
+        expire(conn, policy(conn)[0])
+        return history_stats.aggregate(conn, f, pages=True)
 
 
 @router.post("/stats")

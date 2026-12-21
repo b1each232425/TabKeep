@@ -58,7 +58,7 @@ def _story(entry: dict[str, Any]) -> DailyStory:
         section = "projects"
         channel = "项目动态"
         source = source.removeprefix("Release notes from ")
-    elif kind in {"tieba", "xiaoheihe"}:
+    elif kind in {"tieba", "xiaoheihe", "nga", "steam_forum", "coolapk"}:
         channel = "社区帖子"
     # 模型可以看到比列表摘要更长的依据，但不发送来源地址、兴趣画像及监控选区。
     evidence = ""

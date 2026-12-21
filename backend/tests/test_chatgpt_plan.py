@@ -24,6 +24,25 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
             "sub": "uid", "label": "me", "refresh": "private-refresh", "access": "private-access",
             "scopes": ["chatgpt.tokens.use.direct"], "expires": 9999999999}}})
 
+    def test_cancel_and_retry(self):
+        workers = []
+        with patch.object(plan.threading, "Thread") as thread:
+            thread.side_effect = lambda **kw: workers.append(kw) or unittest.mock.Mock()
+            plan.login("client")
+            self.assertTrue(plan.status()["pending"])
+            plan.cancel_login()
+            self.assertFalse(plan.status()["pending"])
+            self.assertTrue(plan.status()["accounts"][0]["connected"])
+            plan.login("")
+            try:
+                with patch.object(plan.os, "startfile", create=True) as launch:
+                    plan.authorize(*workers[0]["args"])
+                    launch.assert_not_called()
+                self.assertTrue(plan.status()["pending"])
+                self.assertEqual(plan.status()["notice"], "")
+            finally:
+                plan.cancel_login()
+
     def test_callback_and_logout(self):
         responses = []
 

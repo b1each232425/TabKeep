@@ -46,8 +46,8 @@ def parse_themes(raw: str) -> list[Theme]:
 
 async def generate_themes(request: ThemeRequest) -> list[Theme]:
     config = storage.get_model_config()
-    if not config or not config.enabled or config.provider != "api":
-        raise HTTPException(400, "请先启用支持图片输入的 API 模型")
+    if not config or not config.enabled:
+        raise HTTPException(400, "请在“模型与服务”中启用支持图片输入的 API 或 ChatGPT 订阅模型")
     messages = [{"role": "user", "content": [
         {"type": "text", "text": PROMPT + "\n用户的外观偏好（不改变输出格式）：" + request.direction},
         {"type": "image_url", "image_url": {"url": request.image}},
@@ -70,6 +70,8 @@ async def generate_themes(request: ThemeRequest) -> list[Theme]:
         raise HTTPException(502, message) from None
     except Exception as exc:
         logger.warning("便签主题模型调用失败 {}", type(exc).__name__)
+        if config.provider == "chatgpt":
+            raise HTTPException(502, "主题生成失败，请检查 ChatGPT 登录状态、剩余额度和模型的图片输入支持") from None
         raise HTTPException(502, "模型调用失败，请检查模型设置后重试") from None
     try:
         return parse_themes(raw)

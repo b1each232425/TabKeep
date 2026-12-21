@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from services import chatgpt_plan as plan, llm, storage
+from services import chatgpt_plan as plan
 from services.auth import require_owner
 
 router = APIRouter(prefix="/chatgpt", dependencies=[Depends(require_owner)])
@@ -26,6 +26,12 @@ def login(req: Account):
         raise HTTPException(400, "无法开始登录，请检查本机凭据管理器") from None
 
 
+@router.post("/cancel")
+def cancel():
+    plan.cancel_login()
+    return plan.status()
+
+
 @router.post("/logout")
 def logout(req: Account):
     try:
@@ -41,19 +47,3 @@ def models(req: Account):
         return plan.models(req.account)
     except Exception:
         raise HTTPException(400, "无法加载订阅模型，请检查网络或重新登录") from None
-
-
-class Translation(BaseModel):
-    messages: list[dict[str, str]]
-
-
-@router.post("/translate")
-async def translate(req: Translation):
-    model = storage.get_model_config()
-    if not model or model.provider != "chatgpt":
-        raise HTTPException(409, "未启用 ChatGPT 订阅")
-    try:
-        answer = await llm.chat_completion(model, req.messages)
-    except RuntimeError as error:
-        raise HTTPException(502, str(error)) from None
-    return {"choices": [{"message": {"content": answer}}]}

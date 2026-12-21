@@ -146,6 +146,16 @@ try {
   }
 
   $Installed = Get-InstalledTabKeep
+  $Extension = Join-Path (Split-Path -Parent $Installed.Executable) "browser-extension"
+  $Manifest = Get-Content -LiteralPath (Join-Path $Extension "manifest.json") -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+  if ($Manifest.version -ne $ExpectedVersion -or !$Manifest.key -or $Manifest.manifest_version -ne 3) {
+    throw "Unexpected bundled browser extension version, key or manifest."
+  }
+  foreach ($File in @($Manifest.background.service_worker, $Manifest.action.default_popup)) {
+    if (!$File -or !(Test-Path -LiteralPath (Join-Path $Extension $File) -PathType Leaf)) {
+      throw "Missing bundled browser extension file: $File"
+    }
+  }
   Write-Host "[TabKeep] Installed executable: $($Installed.Executable)" -ForegroundColor Cyan
 
   $env:TABKEEP_LEGACY_DATA_DIR = $LegacyData.Path

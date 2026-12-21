@@ -111,7 +111,7 @@ export function OverviewSection({
   connectionError, onRefresh, refreshing,
 }: {
   tabs: TabData[]
-  onNavigate: (target: "stickyNotes" | "knowledge" | "translate") => void
+  onNavigate: (target: "stickyNotes" | "noteSearch" | "translate") => void
   onTabs: (view: TabView, workspaceId?: string) => void
   onDaily: () => void
   openingNews: boolean
@@ -133,7 +133,7 @@ export function OverviewSection({
   const [error, setError] = useState("")
   const [openingLater, setOpeningLater] = useState(false)
   const history = () => onTabs("浏览记录")
-  const knowledge = () => onNavigate("knowledge")
+  const searchNotes = () => onNavigate("noteSearch")
   const open = async (url: string) => {
     setError("")
     if (!domain(url)) return setError("该地址无法从概览打开。")
@@ -213,7 +213,7 @@ export function OverviewSection({
       </section>
     </div>
     <div className="tk-dashboard-links">
-      <button onClick={knowledge}><Library size={17} />搜索笔记</button>
+      <button onClick={searchNotes}><Library size={17} />搜索笔记</button>
       <button onClick={() => onNavigate("stickyNotes")}><StickyNote size={17} />打开便签</button>
       <button onClick={() => onNavigate("translate")}><Languages size={17} />翻译文本</button>
     </div>
@@ -237,10 +237,10 @@ export function OverviewSection({
         {visits.data?.map(v => <LinkRow key={v.id} title={v.title || v.domain} detail={time(v.at)}
           onClick={() => void open(v.url)} />)}
       </ListPanel>
-      <ListPanel icon={Bookmark} title="最近收藏" action="搜索收藏" onClick={knowledge}
+      <ListPanel icon={Bookmark} title="最近收藏" action="搜索收藏" onClick={searchNotes}
         message={favorites.message || (!favorites.data?.length ? "暂无已收录的网页收藏" : "")}>
         {favorites.data?.slice(0, 3).map(f => <LinkRow key={f.documentId} title={f.title}
-          detail={domain(f.url)} onClick={() => f.url && domain(f.url) ? void open(f.url) : knowledge()} />)}
+          detail={domain(f.url)} onClick={() => f.url && domain(f.url) ? void open(f.url) : searchNotes()} />)}
       </ListPanel>
     </div>
   </div>

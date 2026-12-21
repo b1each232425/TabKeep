@@ -93,7 +93,7 @@ UninstallCaption "卸载 TabKeep"
 !define MUI_WELCOMEPAGE_TITLE "安装 TabKeep"
 !define MUI_WELCOMEPAGE_TEXT "将 TabKeep ${VERSION} 安装到这台电脑。$\r$\n$\r$\n安装前请退出正在运行的 TabKeep 桌面端。浏览器可以保持打开。"
 !define MUI_FINISHPAGE_TITLE "TabKeep 安装完成"
-!define MUI_FINISHPAGE_TEXT "打开桌面端后，即可连接浏览器扩展，管理标签页和工作空间。"
+!define MUI_FINISHPAGE_TEXT "浏览器扩展已随桌面端安装。请在 Chrome 或 Edge 中加载安装目录下的 browser-extension 文件夹。"
 !define MUI_INSTFILESPAGE_COLORS "193754 FFFFFF"
 OutFile "${OUTFILE}"
 
@@ -278,7 +278,7 @@ Function RefreshDestination
     ${NSD_SetText} $PageTitle "安装 TabKeep"
     ${NSD_SetText} $PathHint "版本 ${VERSION}"
     ${NSD_SetText} $0 "立即安装"
-    ${NSD_SetText} $InstallNote "安装完成后，打开桌面端即可连接浏览器扩展。"
+    ${NSD_SetText} $InstallNote "安装包已包含扩展，安装后可从 browser-extension 文件夹加载。"
   ${Else}
     ${If} $InstallAction == "升级"
       ${NSD_SetText} $PageTitle "升级 TabKeep"

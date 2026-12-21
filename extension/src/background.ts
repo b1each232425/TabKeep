@@ -1,3 +1,4 @@
+import { siteTarget } from "./services/siteTarget"
 import { bindWaiting, originalTab, pendingPage } from "./services/restore"
 import "./services/devReload"
 import { connectDesktop } from "./services/desktopPair"
@@ -159,6 +160,36 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (_sender.tab?.incognito) {
     sendResponse({ ok: false, error: "无痕页面不参与 TabKeep 处理" })
     return false
+  }
+  if (msg.type === "SUBSCRIBE_RSS" || msg.type === "SUBSCRIBE_SITE") {
+    if (!_sender.tab || _sender.frameId !== 0 || _sender.id !== chrome.runtime.id) return false
+    void (async () => {
+      const page = new URL(_sender.url || "")
+      const target = siteTarget(page)
+      const url = new URL(msg.url)
+      if ((msg.type === "SUBSCRIBE_SITE" && (!target || target.url !== msg.url)) ||
+          (msg.type === "SUBSCRIBE_RSS" && target !== undefined)) {
+        return { ok: false, message: "页面已变化，请重新选择来源。" }
+      }
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password ||
+          (!target && url.origin !== page.origin) || url.href.length > 2048) {
+        return { ok: false, message: "只能订阅本站的公开链接。" }
+      }
+      const response = await apiFetch(target?.endpoint ?? "/news/sources", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(target?.body ?? { url: url.href }),
+      })
+      if (response.status === 409) return { ok: true, message: "该来源已在订阅列表中。" }
+      if (!response.ok) return { ok: false, message: "订阅失败，请检查桌面端连接或稍后重试。" }
+      const data = await response.json()
+      if (data.alreadySubscribed) return { ok: true, message: "该来源已在订阅列表中。" }
+      if (data.syncPending) return { ok: true, message: "已订阅，正在后台同步仓库动态。" }
+      const count = (data.newItems ?? 0) + (data.historicalItems ?? 0)
+      return { ok: true, message: data.source?.lastError || data.sources?.[0]?.lastError
+        ? "已保存订阅，首次采集失败。可在资讯页重试。"
+        : count ? `已订阅，收录 ${count} 条资讯。` : "已订阅，后续更新可在资讯页查看。" }
+    })().then(sendResponse).catch(() => sendResponse({ ok: false, message: "请检查 TabKeep 桌面端连接。" }))
+    return true
   }
   if (msg.type === "CONNECT_DESKTOP" && _sender.id === chrome.runtime.id &&
       _sender.url === chrome.runtime.getURL("popup.html")) {
@@ -616,13 +647,14 @@ type SaveBackendParams = {
   excerpt?: string
   notebookId: string
   targetDoc: string | null
+  collectionFolder?: string
 }
 
-const saveThroughAvailableBackend = ({ tab, mode, content, excerpt, notebookId, targetDoc }: SaveBackendParams) =>
+const saveThroughAvailableBackend = ({ tab, mode, content, excerpt, notebookId, targetDoc, collectionFolder }: SaveBackendParams) =>
   saveNote({
     source: "tabkeep", mode, title: tab.title ?? "", url: tab.url ?? "",
     contentMarkdown: content, excerpt, favIconUrl: tab.favIconUrl,
-    capturedAt: new Date().toISOString(), notebookId, targetDoc
+    capturedAt: new Date().toISOString(), notebookId, targetDoc, collectionFolder, manualFolder: false
   })
 
 type QuickResult = { ok: boolean; picker?: boolean; message?: string; error?: string }
@@ -651,6 +683,13 @@ async function quickSave(tab: TabData, mode: "full" | "summary"): Promise<QuickR
     if (comparison?.passages.some(p => p.coveredBy || p.similarBy) || comparison?.matches.some(m => m.reason === "同一网页")) {
       return { ok: true, picker: true }
     }
+    const preview = await apiFetch("/notes/collection/preview", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: tab.url, title: tab.title?.slice(0, 1024), content: extracted.content.slice(0, 12000) })
+    })
+    const suggestion = preview.ok ? await preview.json() : null
+    if (!suggestion?.folder || suggestion.needsConfirmation !== false) return { ok: true, picker: true }
+    const book = suggestion.roots?.[suggestion.folder.split("/")[0]] ?? books[0].id
     let content = extracted.content
     if (mode === "summary") {
       await initializeSummaryTemplateFromLegacyStorage()
@@ -660,7 +699,7 @@ async function quickSave(tab: TabData, mode: "full" | "summary"): Promise<QuickR
     }
     await collectionTarget(id, tab.url)
     const saved = await saveThroughAvailableBackend({
-      tab, mode, content, notebookId: books.length === 1 ? books[0].id : "", targetDoc: null
+      tab, mode, content, notebookId: book, collectionFolder: suggestion.folder, targetDoc: null
     })
     return { ok: true, message: saveMessage(saved, mode) }
   } catch (error) {

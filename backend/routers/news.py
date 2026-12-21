@@ -80,7 +80,7 @@ from schemas.news import (
 )
 from services import storage
 from services.auth import is_auth_disabled, require_api_token
-from services.news import tracking, browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
+from services.news import forums, tracking, browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
 from services.news.tieba import parse_forum_name
 from services.news.web_auth import NEWS_SESSION_COOKIE, is_valid_session_exchange_origin, require_news_access
 from services.news import automation, clusters, daily, daily_archive, monitors, web_sessions
@@ -1267,7 +1267,7 @@ async def search_tracking(platform: Literal["steam", "huggingface"],
 )
 async def create_source(request: NewsSourceCreateRequest) -> NewsSourceMutationResponse:
     try:
-        tracked = tracking.subscription(request.url)
+        tracked = tracking.subscription(request.url) or forums.subscription(request.url)
         forum_name = parse_forum_name(request.url)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -1420,7 +1420,7 @@ def local_search(q: str = Body(embed=True, max_length=120)):
 )
 async def list_items(
     source_id: str | None = Query(default=None, alias="sourceId"),
-    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "huggingface", "steam", "web_monitor"]] | None = Query(
+    source_types: list[Literal["rss", "tieba", "xiaoheihe", "nga", "steam_forum", "coolapk", "github", "civitai", "huggingface", "steam", "web_monitor"]] | None = Query(
         default=None,
         alias="sourceType",
     ),

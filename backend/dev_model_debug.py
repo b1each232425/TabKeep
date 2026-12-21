@@ -16,7 +16,7 @@ _lock = Lock()
 _features = {
     "services.classifier": "标签分组", "services.summarizer": "网页摘要",
     "services.sticky_theme": "便签主题", "services.manga_vision": "漫画识别",
-    "services.history_recall.models": "浏览记录检索", "routers.chatgpt": "桌面翻译",
+    "services.history_recall.models": "浏览记录检索",
     "services.news.daily": "智能日报", "services.news.daily_history": "日报进展追踪",
     "services.news.interest": "兴趣分析", "services.news.monitors": "网页监控",
     "services.news.clusters": "资讯聚类", "services.news.agent": "资讯分析",

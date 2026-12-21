@@ -48,7 +48,7 @@ export const DEFAULT_REGION_BOX_CONFIG: RegionBoxConfig = {
 }
 
 export const DEFAULT_TRANSLATE_PROVIDER_CONFIG: TranslateProviderConfig = {
-  provider: "openai_compatible",
+  provider: "unconfigured",
   baiduAppId: "",
   baiduSecret: "",
   volcengineAccessKey: "",

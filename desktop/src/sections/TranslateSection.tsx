@@ -8,8 +8,8 @@ import {
   Keyboard,
   Languages,
   Move,
+  ScanText,
   Settings2,
-  X,
 } from "lucide-react"
 
 import {
@@ -43,11 +43,9 @@ import { errorMessage } from "../lib/errors"
 
 export type TranslationEntry = { source: string; result: string; from: string; to: string; model: string }
 export function TranslateSection({
-  onSettings,
   entries,
   onHistory,
 }: {
-  onSettings: () => void
   entries: TranslationEntry[]
   onHistory: React.Dispatch<React.SetStateAction<TranslationEntry[]>>
 }) {
@@ -151,12 +149,16 @@ export function TranslateSection({
     setTargetLang(sourceLang === "auto" ? (targetLang === "English" ? "简体中文" : "English") : sourceLang)
   }
 
-  const saveSelectionTranslateSettings = async () => {
+  const saveSelectionTranslateSettings = async (scope: "shortcut" | "languages") => {
     setSelectionSaving(true)
     setStatus(null)
     try {
-      const saved = await setSelectionTranslateConfig(selectionConfig)
-      setSelectionConfigState(saved)
+      const current = await getSelectionTranslateConfig()
+      const changes = scope === "shortcut"
+        ? { enabled: selectionConfig.enabled }
+        : { sourceLang: selectionConfig.sourceLang, targetLang: selectionConfig.targetLang }
+      const saved = await setSelectionTranslateConfig({ ...current, ...changes })
+      setSelectionConfigState(draft => ({ ...draft, hotkey: saved.hotkey, hotkeyError: saved.hotkeyError }))
       setStatus(saved.hotkeyError ?? "划词翻译设置已保存")
     } catch (err) {
       setStatus(errorMessage(err))
@@ -412,18 +414,9 @@ export function TranslateSection({
                   在任意应用中选中文字，按 {selectionConfig.hotkey} 直接翻译
                 </p>
               </div>
-              <span
-                className={`tk-badge ${selectionConfig.enabled ? "tk-badge-success" : "tk-badge-warning"}`}
-              >
-                {selectionConfig.enabled ? "已启用" : "已关闭"}
-              </span>
             </div>
             <div className="tk-panel-body space-y-4">
               <div className="tk-form-grid">
-                <label className="tk-field">
-                  <span className="tk-label">快捷键</span>
-                  <input className="tk-input" value={selectionConfig.hotkey} readOnly />
-                </label>
                 <FormRow label="源语言">
                   <SelectMenu
                     label="划词源语言"
@@ -441,17 +434,11 @@ export function TranslateSection({
                   />
                 </FormRow>
               </div>
-              <Switch
-                label="启用全局划词翻译快捷键"
-                checked={selectionConfig.enabled}
-                onChange={(enabled) => setSelectionConfigState({ ...selectionConfig, enabled })}
-              />
-              {selectionConfig.hotkeyError && <Notice tone="warning">{selectionConfig.hotkeyError}</Notice>}
             </div>
             <div className="tk-command-bar">
-              <Button onClick={saveSelectionTranslateSettings} disabled={selectionSaving}>
+              <Button onClick={() => saveSelectionTranslateSettings("languages")} disabled={selectionSaving}>
                 <Settings2 className="h-4 w-4" />
-                {selectionSaving ? "保存中..." : "保存划词设置"}
+                {selectionSaving ? "保存中..." : "保存语言设置"}
               </Button>
               <Button variant="secondary" onClick={runSelectionTranslateTest} disabled={selectionTriggering}>
                 <Keyboard className={`h-4 w-4 ${selectionTriggering ? "animate-pulse" : ""}`} />
@@ -461,48 +448,65 @@ export function TranslateSection({
           </section>
         </div>
         <div hidden={tab !== "截图与区域"} className="space-y-4">
-          {tab === "截图与区域" && <OcrComponents />}
-          <section className="tk-panel">
-            <div className="tk-panel-header">
-              <div>
-                <h2 className="tk-panel-title">固定区域翻译框</h2>
-                <p className="text-xs text-muted-foreground">框选字幕或固定区域</p>
+          <section className="tk-panel divide-y divide-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div className="flex items-center gap-3">
+                <ScanText aria-hidden className="h-5 w-5 shrink-0 text-sky-700" />
+                <div>
+                  <h2 className="tk-panel-title">截图识字</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">框选屏幕上的文字，识别后可复制或翻译</p>
+                </div>
               </div>
-              <span className="tk-badge">区域</span>
+              <Button onClick={runScreenshotOcr} disabled={ocrBusy}>
+                {ocrBusy ? "识别中…" : "开始截图"}
+              </Button>
             </div>
-            <div className="tk-panel-body">
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div className="flex items-center gap-3">
+                <Move aria-hidden className="h-5 w-5 shrink-0 text-sky-700" />
+                <div>
+                  <h2 className="tk-panel-title">固定区域翻译</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">固定屏幕范围，翻译字幕或漫画对白</p>
+                </div>
+              </div>
               <div className="flex flex-wrap gap-2">
-                <Button onClick={openFixedRegion}>
-                  <Move className="h-4 w-4" />
-                  打开固定翻译框
-                </Button>
-                <Button variant="secondary" onClick={closeFixedRegion}>
-                  <X className="h-4 w-4" />
-                  关闭固定翻译框
-                </Button>
+                <Button variant="secondary" onClick={closeFixedRegion}>关闭翻译框</Button>
+                <Button onClick={openFixedRegion}>打开翻译框</Button>
               </div>
             </div>
           </section>
 
-          <section className="tk-panel">
-            <div className="tk-panel-header">
-              <div>
-                <h2 className="tk-panel-title">截图识字</h2>
-                <p className="text-xs text-muted-foreground">框选屏幕上的文字，识别后可复制或翻译</p>
+          <section className="tk-panel space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <Keyboard aria-hidden className="h-5 w-5 shrink-0 text-sky-700" />
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="tk-panel-title">划词翻译快捷键</h2>
+                    <kbd className="tk-badge">{selectionConfig.hotkey}</kbd>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">在任意应用中选中文字后，按快捷键翻译</p>
+                </div>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={runScreenshotOcr} disabled={ocrBusy}>
-                  截图识字
+              <div className="flex flex-wrap items-center gap-4">
+                <Switch
+                  label="全局启用"
+                  checked={selectionConfig.enabled}
+                  disabled={selectionSaving}
+                  onChange={(enabled) => setSelectionConfigState({ ...selectionConfig, enabled })}
+                />
+                <Button variant="secondary" onClick={() => saveSelectionTranslateSettings("shortcut")} disabled={selectionSaving}>
+                  {selectionSaving ? "保存中…" : "保存设置"}
                 </Button>
               </div>
             </div>
+            {selectionConfig.hotkeyError && <Notice tone="warning">{selectionConfig.hotkeyError}</Notice>}
           </section>
+
+          {tab === "截图与区域" && <OcrComponents />}
         </div>
         <div hidden={tab !== "翻译服务"} className="space-y-3">
           <TranslationConfigPanel />
-          <Button variant="secondary" onClick={onSettings}>
-            配置主模型
-          </Button>
         </div>
       </Tabs>
     </div>

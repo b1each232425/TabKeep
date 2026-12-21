@@ -1,5 +1,9 @@
+import { bindRss } from "../services/rss"
 import { pickRegion } from "../services/watchPicker"
 import { groupingMessage } from "../services/floatingActions"
+import type { PlasmoCSConfig } from "plasmo"
+
+export const config: PlasmoCSConfig = { matches: ["http://*/*", "https://*/*"] }
 // Content Script —— 注入到所有页面,响应 background 发的 EXTRACT_CONTENT 消息。
 //
 // 工作流程:
@@ -190,6 +194,13 @@ function mountFloatingActions() {
       #page-display button[aria-pressed="true"] { background:white; color:#175b94; font-weight:600; box-shadow:0 1px 3px #16385c20; }
       #site-mode { display:flex; align-items:center; justify-content:space-between; padding:4px 10px 8px; font-size:13px; color:#48627c; }
       #site-mode select { font:inherit; color:#175b94; border:1px solid #dbe4ee; border-radius:6px; background:white; padding:4px; }
+      #menu[data-rss] > :not(#rss-panel), #rss-panel[hidden] { display:none !important; }
+      #rss-message { font-size:13px; color:#48627c; line-height:1.6; padding:6px 10px; }
+      .rss-feed { width:100%; text-align:left; display:grid; gap:5px; padding:10px; background:white; border:1px solid #dce7f2; border-radius:8px; margin:6px 0; cursor:pointer; color:#193d60; overflow-wrap:anywhere; }
+      .rss-feed:hover:not(:disabled) { background:#eff7ff; border-color:#87b9e5; }
+      .rss-feed small { color:#58718a; font-size:12px; }
+      .rss-feed span { color:#146cb1; font-weight:600; }
+      .rss-feed:disabled { cursor:default; background:#f5f8fb; }
       #menu[hidden] { display: none; }
       #menu[data-left="true"] { right: auto; left: 0; }
       #menu[data-below="true"] { top: calc(100% + 10px); bottom: auto; }
@@ -280,6 +291,15 @@ function mountFloatingActions() {
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M8 9h8m-4 0v7"/></svg>
             <span>截图识字</span>
           </button>
+        <button class="action" id="rss" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="19" r="1"/><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/></svg>
+          <span>订阅当前网站</span>
+        </button>
+        <div id="rss-panel" hidden>
+          <button class="action" type="button" id="rss-back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回</button>
+          <div id="rss-message" role="status"></div>
+          <div id="rss-list"></div>
+        </div>
         <button class="action" id="watch" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4M7 10l3 3 6-6"/></svg>
           <span>监控网页变化</span>
@@ -414,7 +434,9 @@ function mountFloatingActions() {
     updateMenuPosition()
   }
 
+  const resetRss = bindRss(menu, updateMenuPosition)
   const setMenuOpen = (open: boolean, focusToggle = true) => {
+    if (!open) resetRss()
     menu.hidden = !open
     toggle.setAttribute("aria-expanded", String(open))
     toggle.setAttribute(

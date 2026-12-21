@@ -12,32 +12,13 @@ export function regionNotice(page: OcrFlowResult) {
 export function createMangaMonitor(io: {
   current: () => boolean
   read: () => Promise<string>
-  translate: (key: string, preview: (page: OcrFlowResult) => void, context: [string, string][]) => Promise<OcrFlowResult>
+  translate: (key: string, preview: (page: OcrFlowResult) => void) => Promise<OcrFlowResult>
   publish: (page: OcrFlowResult | null) => Promise<void>
   notice: (text: string) => void
   retryable: (enabled: boolean) => void
   error: (err: unknown) => string
 }) {
   const cache = new Map<string, OcrFlowResult>()
-  // Keep only keys in reading order. A return visit rewinds the context,
-  // independently of cache eviction order.
-  const trail: string[] = []
-  function contextFor(key: string): [string, string][] {
-    const prefix = key.slice(0, key.lastIndexOf(":") + 1)
-    const pairs: [string, string][] = []
-    for (const prior of trail.slice(-2)) {
-      if (prior === key || prior.slice(0, prior.lastIndexOf(":") + 1) !== prefix) continue
-      const lines: [string, string][] = []
-      for (const region of cache.get(prior)?.translatedRegions ?? []) {
-        const source = region.sourceText?.trim()
-        const target = region.translatedText?.trim()
-        if (source && target && source !== target && source.length <= 100 && target.length <= 100)
-          lines.push([source, target])
-      }
-      pairs.push(...lines.slice(-3))
-    }
-    return pairs
-  }
   let previous = ""
   let handled = ""
   let visible = false
@@ -89,7 +70,7 @@ export function createMangaMonitor(io: {
         }
         let page: OcrFlowResult
         try {
-          page = cache.get(key) ?? await io.translate(key, preview, contextFor(key))
+          page = cache.get(key) ?? await io.translate(key, preview)
         } finally {
           accepting = false
           await pending
@@ -116,10 +97,6 @@ export function createMangaMonitor(io: {
           cache.delete(key)
           cache.set(key, page)
           if (cache.size > 12) cache.delete(cache.keys().next().value!)
-          const index = trail.indexOf(key)
-          if (index >= 0) trail.splice(index)
-          trail.push(key)
-          if (trail.length > 12) trail.shift()
         }
       } catch (err) {
         if (!io.current()) return delay

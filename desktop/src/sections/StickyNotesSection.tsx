@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event"
 import {
   Bell,
   ChevronDown,
+  ExternalLink,
   FileDown,
   FileUp,
   Folder,
@@ -395,6 +396,16 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
           >
             <FileDown className="h-4 w-4" />
             导出
+          </Button>
+          <Button
+            variant="secondary"
+            className="ml-2"
+            onClick={() => selectedNote && void openNoteWindow(selectedNote)}
+            disabled={!selectedNote}
+            title="在独立小窗中打开当前便签"
+          >
+            <ExternalLink className="h-4 w-4" />
+            打开便签
           </Button>
           <Button className="ml-2" onClick={createNote}>
             <Plus className="h-4 w-4" />

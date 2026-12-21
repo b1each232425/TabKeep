@@ -42,10 +42,13 @@ PROVIDER_TITLES = {
     "kuaishou": "快手",
 }
 SEARCH_LIMIT = 20
+LOCAL_SEARCH_LIMIT = 100
+# 每个去重键最多 24 字符，编码后需给分页参数留出空间。
+CURSOR_KEY_LIMIT = 600
 SEARCH_TIMEOUT_SECONDS = 18
 AUTHENTICATED_BODY_READ_TIMEOUT_MS = 20_000
 AUTHENTICATED_JSON_FETCH_TIMEOUT_MS = 20_000
-PROVIDER_SEARCH_TIMEOUT_SECONDS = 70
+PROVIDER_SEARCH_TIMEOUT_SECONDS = 15
 MAX_CURSOR_PAGE = 1000
 TOPIC_SEARCH_LOG_MAX_BYTES = 1_000_000
 _topic_search_log_lock = threading.Lock()
@@ -163,6 +166,7 @@ class TopicSearchBrowser:
         self._browser: Browser | None = None
         self._authenticated_contexts: dict[str, BrowserContext] = {}
         self._pending_tabs: dict[str, tuple[str, int, float]] = {}
+        self.bilibili_comments_resume_at = 0.0
         self._login_images: dict[str, str] = {}
         self._session_states: dict[str, str] = {}
         self._session_errors: dict[str, str] = {}
@@ -215,12 +219,19 @@ class TopicSearchBrowser:
             if reply["state"] == "connected":
                 self._pending_tabs.pop(provider, None)
                 return self._save_login(provider, client)
-            if reply["state"] in {"closed", "offline"} or time.monotonic() - started > 180:
+            if reply["state"] in {"closed", "offline"} or time.monotonic() - started > (300 if provider == "douyin" else 180):
                 self._pending_tabs.pop(provider, None)
                 reason = topic_extension.OFFLINE if reply["state"] == "offline" else "登录页已关闭或检测超时，请重新连接。"
                 return {**self.status(provider), "state": "unavailable", "connected": False, "message": reason}
             if reply["state"] == "verify":
                 message = "请先在平台页面完成安全验证。"
+            elif provider == "douyin":
+                if reply["state"] == "signedOut":
+                    message = "请在抖音页面完成登录，并保持页面打开。"
+                elif reply.get("loginProbeVersion") != 2 and time.monotonic() - started > 8:
+                    message = "当前扩展未识别抖音登录。请重新加载新版 TabKeep 扩展，再打开登录页。"
+                else:
+                    message = "已登录的话，请在抖音点击「我的」，保持个人主页打开，等待自动确认。"
         return {**self.status(provider), "connected": False, "state": "connecting", "message": message}
 
     def _marker_path(self, provider: str) -> Path:
@@ -537,7 +548,7 @@ def _encode_cursor(cursor: _SearchCursor) -> str:
             "q": cursor.query_hash,
             "p": cursor.pages,
             "o": cursor.local_offset,
-            "s": cursor.seen_keys[-700:],
+            "s": cursor.seen_keys[-CURSOR_KEY_LIMIT:],
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -568,7 +579,7 @@ def _decode_cursor(value: str | None, query_hash: str) -> _SearchCursor:
             query_hash=query_hash,
             pages=pages,
             local_offset=min(20_000, max(0, int(payload.get("o", 0)))),
-            seen_keys=[str(key) for key in raw_seen if isinstance(key, str)][-700:],
+            seen_keys=[str(key) for key in raw_seen if isinstance(key, str)][-CURSOR_KEY_LIMIT:],
         )
     except ValueError:
         raise
@@ -1050,9 +1061,9 @@ async def _anonymous_search(
 ) -> ProviderResult:
     stage = "browser_launch"
     try:
-        browser = await browser_sessions._ensure_browser()
+        browser = await video_topic_search.timed_search_step(provider, request_id, stage, browser_sessions._ensure_browser())
         stage = "context_create"
-        context = await browser.new_context()
+        context = await video_topic_search.timed_search_step(provider, request_id, stage, browser.new_context())
         try:
             if provider == "weibo":
                 stage = "weibo_search"
@@ -1069,11 +1080,12 @@ async def _anonymous_search(
                 if page_number == xiaoheihe_search.MAX_PAGES and rows:
                     message = "已达到本次搜索的 5 页上限。"
                 return ProviderResult(rows, "success" if rows else "empty", message, more, diagnostic_stage=stage)
+            stage = "search_page"
             items, body, final_url, response_status = await _search_page(
                 provider, query, page_number, context, request_id
             )
         finally:
-            await context.close()
+            await video_topic_search.timed_search_step(provider, request_id, "context_close", context.close())
     except _ProviderRequestFailure as exc:
         state = exc.state if exc.state in {"error", "login_required"} else "error"
         message = exc.message or ("平台页面响应超时。" if exc.error_type == "TimeoutError" else _request_error_message(exc.error_code))
@@ -1151,9 +1163,17 @@ async def _search_provider(
         api_fallback_reason: str | None = None
         try:
             if provider in CURRENT_BROWSER_PROVIDERS:
-                response = await topic_extension.request(
-                    browser_sessions._extension_client(provider), provider, "search", query=query, page=page_number,
-                )
+                response = await video_topic_search.timed_search_step(provider, request_id, "extension_lookup", topic_extension.request(
+                    browser_sessions._extension_client(provider), provider, "searchExisting", query=query, page=page_number,
+                ))
+                if response["state"] in {"closed", "unknown", "error"}:
+                    fallback = await _anonymous_search(provider, query, page_number, request_id)
+                    fallback.connected = connected
+                    fallback.use_authenticated = False
+                    fallback.request_mode = "anonymous_fallback"
+                    if fallback.state in {"success", "empty"}:
+                        fallback.diagnostic_stage = "no_existing_search_tab"
+                    return fallback
                 if response["state"] == "signedOut":
                     return await expired_search(None)
                 if response["state"] != "connected":
@@ -1377,6 +1397,7 @@ async def search_topics(
     output_items: list[dict[str, Any]] = []
     next_pages = dict(cursor.pages)
     next_local_offset = cursor.local_offset
+    total: int | None = None
     has_more = False
 
     if "local" in selected and cursor.pages.get("local", 1) != 0:
@@ -1385,7 +1406,7 @@ async def search_topics(
             db.search_items,
             clean_query,
             published_after,
-            SEARCH_LIMIT,
+            LOCAL_SEARCH_LIMIT,
             cursor.local_offset,
         )
         local_items = _local_items(rows)
@@ -1536,10 +1557,20 @@ async def search_topics(
             query_hash=query_hash,
             pages=next_pages,
             local_offset=next_local_offset,
-            seen_keys=[*cursor.seen_keys, *current_keys][-700:],
+            seen_keys=[*cursor.seen_keys, *current_keys][-CURSOR_KEY_LIMIT:],
         ))
 
     async def collect_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
+        if provider == "bilibili" and time.monotonic() < browser_sessions.bilibili_comments_resume_at:
+            raise VideoCommentCollectionError("limited", "B 站暂时限制了评论读取。", True, "BILIBILI_COOLDOWN")
+        try:
+            return await read_video_comments(provider, video_item)
+        except VideoCommentCollectionError as exc:
+            if provider == "bilibili" and exc.state == "limited":
+                browser_sessions.bilibili_comments_resume_at = time.monotonic() + 300
+            raise
+
+    async def read_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
         use_authenticated = (
             any(source == provider and result.use_authenticated for source, result in results)
             and storage.get_news_search_preferences().get(provider, False)
@@ -1554,7 +1585,8 @@ async def search_topics(
                         "login_required", "微博登录已失效，请重新扫码登录。", True,
                     ) from exc
                 return await weibo_search.comments(context, video_item)
-            return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
+            if provider == "bilibili":
+                return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
         browser = await browser_sessions._ensure_browser()
         context = await browser.new_context()
         try:
@@ -1577,6 +1609,7 @@ async def search_topics(
         "items": deduplicated,
         "states": states,
         "nextCursor": next_cursor,
+        "localTotal": total,
         "commentTaskId": comment_task_id,
     }
 

@@ -165,7 +165,7 @@ async def organize(adapter: "SiYuanAdapter", req: SaveRequest, settings: Collect
         doc = data.get("data")
         if data.get("code") != 0 or not isinstance(doc, str) or not doc:
             raise RuntimeError("思源未确认新建文档，请检查笔记本后再试")
-        learned = settings.learn and req.collection_folder is not None and target != info["folder"]
+        learned = settings.learn and req.manual_folder and req.collection_folder is not None and target != info["folder"]
         if learned or settings.dedupe:
             try:
                 with closing(_records()) as db, db:

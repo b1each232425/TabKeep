@@ -38,6 +38,28 @@ def chat_completion(config: ModelConfig, messages: list[dict]) -> Awaitable[str]
     return complete_request(config, messages)
 
 
+def _responses_input(messages: list[dict]) -> list[dict]:
+    """仅为订阅通道转换图文消息，保留原始消息及多图顺序。"""
+    result = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            result.append(message)
+            continue
+        parts = []
+        for part in content:
+            if part["type"] == "text":
+                parts.append({"type": "input_text", "text": part["text"]})
+            elif part["type"] == "image_url":
+                image = part["image_url"]
+                parts.append({"type": "input_image", "image_url": image["url"],
+                              "detail": image.get("detail", "auto")})
+            else:
+                parts.append(part)
+        result.append({**message, "content": parts})
+    return result
+
+
 async def complete_request(config: ModelConfig, messages: list[dict],
                            report_model: Callable[[str | None], None] | None = None) -> str:
     """
@@ -51,7 +73,8 @@ async def complete_request(config: ModelConfig, messages: list[dict],
     logger.info(f"LLM input omitted from logs; message_count={len(messages)}")
     if config.provider == "chatgpt":
         from services.chatgpt_plan import complete
-        return await complete(config.chatgptAccount, config.chatgptModel, messages, report_model=report_model)
+        return await complete(config.chatgptAccount, config.chatgptModel, _responses_input(messages),
+                              report_model=report_model)
     client = AsyncOpenAI(
         api_key=config.apiKey,
         base_url=config.baseURL,

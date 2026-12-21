@@ -3,6 +3,7 @@ import { target as closeTarget, closeTargets, requireSafeClose, verifyTarget, ty
 import { checking } from "./watchTabs"
 import { apiFetch, ensureApiToken, FASTAPI_URL, upgradeLegacyToken } from "../config/api"
 import { topicTool } from "./topicTool"
+import { steamForum } from "./steamForum"
 import { groupingTool } from "./tabGrouping"
 import { runTabTool } from "./tabTools"
 
@@ -1114,9 +1115,11 @@ async function handleBridgeMessage(
     return
   }
   if (message.type === "tab_tool") {
-    const body = message.body as { action?: string }
+    const body = message.body as { action?: string; url?: string }
     const result = body?.action === "group-preview" || body?.action === "group-apply"
       ? await groupingTool(body as Parameters<typeof groupingTool>[0])
+      : body?.action === "steam-forum"
+      ? await steamForum(body.url)
       : body?.action === "topic"
       ? await topicTool(body as Parameters<typeof topicTool>[0])
       : await runTabTool(message.body as Parameters<typeof runTabTool>[0])

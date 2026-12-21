@@ -542,9 +542,8 @@ function normalizeLiveCaption(value: string): string {
 export function RegionPanelWindow() {
   const [result, setResult] = useState<OcrFlowResult | null>(null)
   const [config, setConfig] = useState<RegionBoxConfig>(DEFAULT_REGION_BOX_CONFIG)
-  const [mode, setMode] = useState<"normal" | "subtitle" | "manga" | "vision">("normal")
-  const vision = mode === "vision"
-  const mangaMode = mode === "manga" || vision
+  const [mode, setMode] = useState<"normal" | "subtitle" | "manga">("normal")
+  const mangaMode = mode === "manga"
   const [setup, setSetup] = useState<"live" | "once" | null>(null)
   const [busy, setBusy] = useState<"translate" | null>(null)
   const [liveMonitoring, setLiveMonitoring] = useState(false)
@@ -725,7 +724,7 @@ export function RegionPanelWindow() {
     setBusy("translate")
     setNotice("正在识别并翻译区域...")
     try {
-      const value = await runRegionTranslate(mangaMode, undefined, vision)
+      const value = await runRegionTranslate(mangaMode)
       setResult(value)
       setNotice(regionNotice(value))
     } catch (err) {
@@ -808,7 +807,7 @@ export function RegionPanelWindow() {
       const monitor = createMangaMonitor({
         current,
         read: regionFrameKey,
-        translate: (key, preview, context) => runRegionTranslate(true, key, vision, preview, context),
+        translate: (key, preview) => runRegionTranslate(true, key, preview),
         publish: page => emit("region-result-updated", page),
         notice: setNotice,
         retryable: setCanRetry,
@@ -947,7 +946,7 @@ export function RegionPanelWindow() {
       active = false
       if (timer) window.clearTimeout(timer)
     }
-  }, [liveMonitoring, mangaMode, vision])
+  }, [liveMonitoring, mangaMode])
 
   useEffect(() => {
     const restore = () => { void emit("region-original", false) }
@@ -1043,7 +1042,6 @@ export function RegionPanelWindow() {
           <option value="normal">普通</option>
           <option value="subtitle">字幕</option>
           <option value="manga">漫画</option>
-          <option value="vision">漫画＋视觉校对</option>
         </select>
         <select disabled={liveMonitoring || !!busy}
           className="tk-select tk-region-select"
@@ -1121,8 +1119,8 @@ export function RegionPanelWindow() {
           else void runTranslate()
         }} />
       </Dialog>}
-      {vision && <div className="mt-1 text-xs text-slate-600">
-        仅将难识别的文字截图发送给已配置的模型，校对失败时保留本地识别结果。
+      {mangaMode && <div className="mt-1 text-xs text-slate-600">
+        仅将难识别的文字截图发送给已配置的模型校对，校对失败时保留本地识别结果。
       </div>}
       {notice && <div className="tk-region-notice">{notice}</div>}
 

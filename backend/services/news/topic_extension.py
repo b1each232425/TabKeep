@@ -45,6 +45,9 @@ async def request(client: str, provider: str, mode: str, **args: Any) -> dict[st
         }), 20 if mode in {"check", "search", "comments"} else 8)
     except (HTTPException, asyncio.TimeoutError) as exc:
         raise RuntimeError(OFFLINE) from exc
+    # 旧扩展不认识只读搜索指令，禁止重试会新建标签的旧指令。
+    if mode == "searchExisting" and isinstance(result, dict) and result.get("state") == "error":
+        return {"state": "closed"}
     if not isinstance(result, dict) or result.get("state") not in {
         "pending", "connected", "verify", "unknown", "signedOut", "closed",
     }:
@@ -71,16 +74,29 @@ async def comments(client: str, provider: str, video: dict[str, Any]) -> list[di
     try:
         result = await request(client, provider, "comments", videoId=video["url"].rstrip("/").split("/")[-1])
     except RuntimeError as exc:
-        raise VideoCommentCollectionError("failed", OFFLINE, True) from exc
+        raise VideoCommentCollectionError("failed", OFFLINE, True, "EXTENSION_UNAVAILABLE") from exc
     if provider == "bilibili":
         from services.news.video_topic_search import _api_like_count, _api_timestamp, _top_liked_comments
 
-        if result["state"] == "verify":
-            raise VideoCommentCollectionError("limited", "B 站要求验证或限制访问，请稍后重试。", True)
-        if result["state"] == "signedOut":
-            raise VideoCommentCollectionError("login_required", "请重新登录 B 站。", True)
         if result["state"] != "connected" or not isinstance(result.get("comments"), list):
-            raise VideoCommentCollectionError("failed", "B 站未返回可用的评论列表。")
+            endpoint = result.get("endpoint")
+            status = result.get("httpStatus")
+            code = result.get("code")
+            details = {
+                "channel": "extension",
+                "endpoint": endpoint if endpoint in ("view", "reply") else "legacy",
+                "http_status": status if type(status) is int and 100 <= status <= 599 else None,
+                "platform_code": code if type(code) is int and abs(code) <= 999999 else None,
+            }
+            if result["state"] == "verify":
+                raise VideoCommentCollectionError("limited", "B 站要求验证或限制访问，请稍后重试。", True,
+                                                 "BILIBILI_RATE_LIMIT" if status == 429 else "BILIBILI_RESTRICTED", details)
+            if result["state"] == "signedOut":
+                raise VideoCommentCollectionError("login_required", "请重新登录 B 站。", True, "BILIBILI_LOGIN", details)
+            reason = result.get("failure")
+            category = reason.upper() if reason in ("timeout", "network", "json", "http") else "RESPONSE"
+            raise VideoCommentCollectionError("failed", "B 站未返回可用的评论列表。",
+                                              error_code=f"BILIBILI_{category}", diagnostics=details)
         rows = []
         seen = set()
         for row in result["comments"][:100]:

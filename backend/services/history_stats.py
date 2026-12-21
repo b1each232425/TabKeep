@@ -1,3 +1,5 @@
+import re
+from urllib.parse import parse_qs, urlsplit
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -46,7 +48,7 @@ def ms(dt: datetime) -> int:
     return int(dt.timestamp()*1000)
 
 
-def aggregate(conn: Connection, f: "Stats") -> dict:
+def aggregate(conn: Connection, f: "Stats", *, pages=False) -> dict:
     tz = zone(f.tz)
     now = datetime.now(tz)
     earliest = conn.execute("SELECT min(at) FROM history_visits").fetchone()[0]
@@ -124,6 +126,8 @@ def aggregate(conn: Connection, f: "Stats") -> dict:
         conditions.append("(instr(lower(p.title),lower(?)) OR instr(lower(p.url),lower(?)))")
         args.extend([f.q.strip()]*2)
     extra = "".join(" AND "+v for v in conditions)
+    if pages:
+        return site_pages(conn, f, lo, hi, until, extra, args)
     firsts = dict(conn.execute("""SELECT p.domain,min(v.at) FROM history_visits v
         JOIN history_pages p ON v.page=p.id GROUP BY p.domain"""))
     periods = [dict(count=0,duration=0,hosts=set()),dict(count=0,duration=0,hosts=set())]
@@ -186,3 +190,77 @@ def aggregate(conn: Connection, f: "Stats") -> dict:
     return dict(current=periods[0], previous=periods[1] if prev<lo and earliest and earliest<=stamp(prev) else None,
                 points=points,heat=heat,unit=unit,labels=labels,categories=categories,merge=merge,
                 sites=ordered[f.offset:f.offset+f.limit],total=len(ordered),**activity.status(conn))
+
+
+def page_identity(url: str, title: str) -> tuple[str, str, str]:
+    """只合并能从网址明确识别的作品，其他页面保留原地址。"""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    path = parsed.path
+    params = parse_qs(parsed.query)
+    key = url
+    kind = "网页"
+    fallback = url
+    if host in {"www.bilibili.com", "m.bilibili.com", "bilibili.com"}:
+        video = re.fullmatch(r"/video/(BV[a-zA-Z0-9]+|av\d+)/?", path)
+        if video:
+            part = params.get("p", ["1"])[0]
+            part = part if re.fullmatch(r"[1-9]\d{0,5}", part) else "1"
+            key = "bili:" + video[1] + ":" + part
+            kind = "视频" if part == "1" else "视频 · P" + part
+            fallback = video[1]
+            title = re.sub(r"[_-]哔哩哔哩(?:_bilibili)?$", "", title, flags=re.I)
+        elif re.fullmatch(r"/bangumi/play/ep\d+/?", path):
+            key, kind = path.rstrip("/"), "剧集"
+    elif host == "search.bilibili.com":
+        kind = "搜索"
+        fallback = params.get("keyword", [url])[0]
+    elif host in {"www.youtube.com", "youtube.com", "m.youtube.com"}:
+        video_id = params.get("v", [""])[0] if path == "/watch" else path.removeprefix("/shorts/") if path.startswith("/shorts/") else ""
+        if re.fullmatch(r"[\w-]{11}", video_id):
+            key, kind, fallback = "youtube:" + video_id, "视频", video_id
+            title = title.removesuffix(" - YouTube")
+    elif host in {"www.pixiv.net", "pixiv.net"}:
+        artwork = re.fullmatch(r"/(?:[a-z]{2}/)?artworks/(\d+)/?", path)
+        if artwork:
+            key, kind, fallback = "pixiv:" + artwork[1], "作品", "作品 " + artwork[1]
+            title = title.removesuffix(" - pixiv")
+    return key, kind, title.strip() or fallback
+
+
+def site_pages(conn, f, lo, hi, until, extra, args):
+    pages = {}
+
+    def add(host, url, title, at, count, duration):
+        if (root(host) if f.merged else host) != f.domain:
+            return
+        key, kind, label = page_identity(url, title)
+        if f.videos and kind != "剧集" and not kind.startswith("视频"):
+            return
+        row = pages.setdefault(key, dict(kind=kind, title=label, url=url, at=at, count=0, duration=0, named=False))
+        row["count"] += count
+        row["duration"] += duration
+        if at >= row["at"]:
+            row.update(url=url, at=at)
+        if title.strip() and (not row["named"] or at >= row["named"]):
+            row.update(title=label, named=at)
+
+    host_filter = " AND (p.domain=? OR p.domain LIKE ?)" if f.merged else " AND p.domain=?"
+    host_args = [f.domain, "%." + f.domain] if f.merged else [f.domain]
+    sql = """SELECT p.domain,p.url,p.title,max(v.at),count(*) FROM history_visits v
+        JOIN history_pages p ON p.id=v.page WHERE v.at>=? AND v.at<?""" + extra
+    for host, url, title, at, n in conn.execute(sql + host_filter + " GROUP BY p.id", [stamp(lo), stamp(hi), *args, *host_args]):
+        add(host, url, title, ms(datetime.fromisoformat(at)), n, 0)
+    # 和排行榜保持同样的跨浏览器重叠扣除顺序，先裁剪再按站点筛选。
+    sql = """SELECT p.domain,p.url,p.title,v.started_at,v.ended_at FROM history_activity v
+        JOIN history_pages p ON p.id=v.page WHERE v.ended_at>? AND v.started_at<?""" + extra
+    last = lo
+    for host, url, title, a, b in conn.execute(sql + " ORDER BY v.started_at,v.id", [lo, until, *args]):
+        a, b = max(a, last), min(b, until)
+        if b > a:
+            last = b
+            add(host, url, title, b, 0, b-a)
+    for row in pages.values():
+        del row["named"]
+    ordered = sorted(pages.values(), key=lambda row: (-row[f.sort], -row["at"]))
+    return dict(total=len(ordered), rows=ordered[f.offset:f.offset+f.limit])

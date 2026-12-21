@@ -109,31 +109,25 @@ for (const flip of [false, true]) {
 console.log("Passed: incremental translation, mid-batch page change and late callback")
 
 {
-  let frame, pairs
+  let frame
+  const calls = []
   const start = () => createMangaMonitor({
     current: () => true, read: async () => frame, notice() {}, retryable() {},
     error: String, publish: async () => {},
-    translate: async (key, _, context) => {
-      pairs = context
-      return { ok: true, translatedText: key, translatedRegions: Array.from({length: 5},
-        (_, i) => ({sourceText: key + i, translatedText: "译" + key + i})) }
+    translate: async (key, preview, ...extra) => {
+      assert.deepEqual(extra, [])
+      calls.push(key)
+      return { ok: true, translatedText: key }
     },
   })
   let reader = start()
   const visit = async key => { frame = key; await reader.scan(); await reader.scan() }
   await visit("ja:a")
-  assert.deepEqual(pairs, [])
   await visit("ja:b")
-  assert.equal(pairs.length, 3)
-  await visit("ja:c")
-  assert.deepEqual(pairs.map(p => p[0]), ["ja:a2","ja:a3","ja:a4","ja:b2","ja:b3","ja:b4"])
   await visit("ja:a")
-  await visit("ja:d")
-  assert.deepEqual(pairs.map(p => p[0]), ["ja:a2","ja:a3","ja:a4"])
-  await visit("en:e")
-  assert.deepEqual(pairs, [])
+  await visit("en:a")
   reader = start()
-  await visit("en:f")
-  assert.deepEqual(pairs, [])
+  await visit("en:a")
+  assert.deepEqual(calls, ["ja:a", "ja:b", "en:a", "en:a"])
 }
-console.log("Passed: dialogue limits, rewind, settings isolation and new session")
+console.log("Passed: no dialogue history sent, cache reuse, settings isolation and new session")

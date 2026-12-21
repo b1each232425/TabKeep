@@ -106,11 +106,12 @@ export function regionFrameKey(): Promise<string> {
   return invoke<string>("region_frame_key")
 }
 
-export async function runRegionTranslate(manga = false, expected?: string, vision = false,
-  preview?: (page: OcrFlowResult) => void, context: [string, string][] = []): Promise<OcrFlowResult> {
+export async function runRegionTranslate(manga = false, expected?: string,
+  preview?: (page: OcrFlowResult) => void): Promise<OcrFlowResult> {
   const updates = new Channel<OcrFlowResult>()
   if (preview) updates.onmessage = preview
-  return invoke<OcrFlowResult>("run_region_translate", { manga, expected, vision, updates, context })
+  // 漫画模式交由后端按文字区域判断是否需要视觉校对。
+  return invoke<OcrFlowResult>("run_region_translate", { manga, expected, vision: manga, updates })
 }
 
 export async function runRegionMonitorOcr(): Promise<OcrFlowResult> {

@@ -19,8 +19,6 @@ import {
 import { useEffect, useRef, useState } from "react"
 
 import { Button } from "./components/ui/button"
-import { IncrementPanel } from "./components/PageKnowledge"
-import { pageKnowledge, type Comparison } from "./services/pageKnowledge"
 import {
   apiFetch,
   saveNote,
@@ -478,19 +476,6 @@ function NotebookPickerModal({
   const [summarizing, setSummarizing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [summaryDraft, setSummaryDraft] = useState("")
-  const [comparison, setComparison] = useState<Comparison | null>()
-  useEffect(() => {
-    if (!content || tab.id === undefined) return
-    let stale = false
-    setComparison(undefined)
-    void chrome.tabs.get(tab.id).then(async current => {
-      if (current.url !== tab.url) throw new Error("页面已跳转")
-      const result = await pageKnowledge(current, content)
-      if (!stale) setComparison(result)
-    }).catch(() => { if (!stale) setComparison(null) })
-    return () => { stale = true }
-  }, [tab.id, tab.url, content])
-
   // 拉笔记本列表(挂载时一次)
   useEffect(() => {
     let cancelled = false
@@ -576,22 +561,12 @@ function NotebookPickerModal({
       source: "tabkeep", mode, title: tab.title ?? "", url: tab.url ?? "",
       contentMarkdown: bodyContent || undefined, favIconUrl: tab.favIconUrl,
       capturedAt: new Date().toISOString(), notebookId: selected!.notebookId,
+      manualFolder: !!proposal && folder !== proposal.folder,
       collectionFolder: proposal && !selected!.docId ? folder : undefined,
       targetDoc: selected!.docId ?? null
     })
     onSaved(true, saveMessage(saved, mode))
   }
-  const saveSelection = async (text: string) => {
-    if (!selected || !text || saving || summarizing) return
-    setSaving(true)
-    try {
-      await postSave(text, "full")
-    } catch (e) {
-      setError(String(e))
-      setSaving(false)
-    }
-  }
-
   // 保存当前全文或已生成的摘要。
   const handleConfirm = async () => {
     if (!selected) return
@@ -744,17 +719,6 @@ function NotebookPickerModal({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {content && !summary && (comparison ? (
-            <IncrementPanel data={comparison} disabled={loadingNotebooks || saving || summarizing}
-              target={selected?.docId}
-              append={notebooks.some(nb => nb.id === "obsidian")
-                ? path => handleSelectDoc("obsidian", path) : undefined}
-              save={saveSelection} canSave={!!selected && !pendingFolder} />
-          ) : (
-            <p className="px-3 py-2 text-xs text-slate-500">
-              {comparison === null ? "知识库对照失败，仍可正常收藏。" : "正在与知识库比对…"}
-            </p>
-          ))}
           {/* ── 全文预览(生成摘要前用户能扫一眼)── */}
           {content && !summary && !summarizing && (
             <details className="border-b bg-amber-50/50">

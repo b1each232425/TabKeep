@@ -37,6 +37,7 @@ from services.sticky_theme import generate_themes
 from services.auth import require_api_token
 from services.knowledge.service import index_saved_note
 from services.note import build_note_adapter
+from services.note.semantic_archive import recommend_folder
 from services.note.siyuan import SiYuanAdapter
 from services.note.siyuan_collection import catalog, SiyuanCatalog
 from services.note.base import DocNode, NotebookInfo, SaveRequest, SaveResult
@@ -169,6 +170,7 @@ async def save_tab(req: SaveRequest) -> SaveResult:
         notebook_id=effective_notebook,
         target_doc=effective_target,
         collection_folder=req.collection_folder,
+        manual_folder=req.manual_folder,
         mode=effective_mode,
     )
     logger.info(
@@ -248,7 +250,8 @@ async def preview_collection(req: CollectionPreview) -> dict:
     if cfg and cfg.provider == "siyuan" and not cfg.defaultTargetDoc:
         try:
             index = await catalog(SiYuanAdapter(cfg), options)
-            return index.preview(options, req.title, req.url, req.content)
+            info = index.preview(options, req.title, req.url, req.content)
+            return await recommend_folder(info, options, req.title, req.content)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(422, str(exc)) from exc
     if not cfg or cfg.provider.lower() != "obsidian" or not cfg.vault or cfg.defaultTargetDoc:
@@ -256,7 +259,8 @@ async def preview_collection(req: CollectionPreview) -> dict:
     try:
         vault = Path(cfg.vault).expanduser()
         choices = folders(vault)
-        return {**recommend(options, req.title, req.url, req.content, choices, vault), "folders": choices}
+        info = {**recommend(options, req.title, req.url, req.content, choices, vault), "folders": choices}
+        return await recommend_folder(info, options, req.title, req.content)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

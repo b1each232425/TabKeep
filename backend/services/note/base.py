@@ -41,6 +41,7 @@ class SaveRequest(BaseModel):
     content: str | None = None       # markdown 正文(全文或 LLM 摘录都走这个字段)
     notebook_id: str                 # 必填,目标笔记本
     collection_folder: str | None = None
+    manual_folder: bool = True
     target_doc: str | None = None    # 目标文档 id;None = 在 notebook 根新建 doc
     mode: str = "link"               # "link" | "full" | "summary"
 

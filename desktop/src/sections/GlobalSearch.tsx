@@ -13,9 +13,9 @@ function highlight(text: string, q: string) {
     i % 2 ? <mark key={i} className="rounded bg-amber-100 text-inherit">{part}</mark> : part)
 }
 
-export function GlobalSearch({ onClose, onWorkspace }: { onClose: () => void; onWorkspace: (id: string) => void }) {
+export function GlobalSearch({ onClose, onWorkspace, initialInput = "" }: { initialInput?: string; onClose: () => void; onWorkspace: (id: string) => void }) {
   const [search] = useState(createSearch)
-  const [input, setInput] = useState("")
+  const [input, setInput] = useState(initialInput)
   const [index, setIndex] = useState(0)
   const [results, setResults] = useState<Awaited<ReturnType<typeof search>>>()
   const [error, setError] = useState("")

@@ -150,6 +150,7 @@ export type TopicSearchItem = {
   url: string | null
 }
 export type TopicSearchResponse = {
+  localTotal?: number | null
   requestId?: string
   query: string
   items: TopicSearchItem[]
@@ -216,7 +217,7 @@ export async function request<T>(
   method: "GET" | "POST" | "DELETE",
   path: string,
   body?: unknown,
-  options: { keepalive?: boolean } = {},
+  options: { keepalive?: boolean; signal?: AbortSignal } = {},
 ): Promise<T> {
   const response = await fetch(path, {
     method,
@@ -224,6 +225,7 @@ export async function request<T>(
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
     keepalive: options.keepalive,
+    signal: options.signal,
   })
   let payload: unknown
   try {
@@ -431,8 +433,8 @@ export function searchNewsTopics(options: {
   providers: TopicSearchProviderId[]
   timeRange: "all" | "24h" | "7d" | "30d"
   cursor?: string | null
-}): Promise<TopicSearchResponse> {
-  return request("POST", "/news/topic-search", options)
+}, signal?: AbortSignal): Promise<TopicSearchResponse> {
+  return request("POST", "/news/topic-search", options, { signal })
 }
 
 export function getTopicSearchComments(taskId: string): Promise<TopicSearchCommentTaskResponse> {

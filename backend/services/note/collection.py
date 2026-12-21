@@ -190,7 +190,7 @@ def recommend_notes(settings: CollectionSettings, title: str, url: str, content:
             scores.append(((weight, specificity, len(name)), path))
     scores.sort(reverse=True)
     if scores and (len(scores) == 1 or scores[0][0] > scores[1][0]):
-        return dict(info, folder=scores[0][1], reason="主题与目录名称相符")
+        return dict(info, folder=scores[0][1], reason="主题与目录名称相符", titleMatch=scores[0][0][0] == 2)
     if settings.similar:
         hits = [(score, rel.rsplit("/", 1)[0]) for score, rel, _ in ranked if "/" in rel and score <= -0.28]
         if hits and not any(folder != hits[0][1] and score < hits[0][0]+0.05 for score, folder in hits):
@@ -276,7 +276,7 @@ def save_organized(vault: Path, default: Path, req: SaveRequest, settings: Colle
                         return SaveResult(ok=True,note_id=rel,duplicate=True)
     text = markdown_note(req.title,req.url,body,req.mode,include_frontmatter=True)
     props = ["type: "+info["kind"],"tabkeep_key: "+key,"tabkeep_body: "+fingerprint]
-    if settings.learn and destination and destination != info["folder"]:
+    if settings.learn and req.manual_folder and destination and destination != info["folder"]:
         props.append("tabkeep_choice: true")
     if info["tags"]:
         props.append("tags: "+json.dumps(info["tags"],ensure_ascii=False))
