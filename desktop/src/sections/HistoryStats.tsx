@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { backendRequest } from "../api/client"
 import { Button, Notice, FilterChip, Skeleton, EmptyState } from "../components"
-import { Search } from "lucide-react"
+import { ChevronRight, Search } from "lucide-react"
 import { Disclosure, SegmentedControl, SelectMenu, ShareBar, Switch } from "../components/controls"
 import type { Filter, Settings } from "./historyData"
 
@@ -32,13 +32,77 @@ const value = (n: number, key: string) => {
   return (n >= 3600000 ? Math.floor(n / 3600000) + " 小时 " : "") + (Math.floor(n / 60000) % 60) + " 分"
 }
 
+type ContentPage = Counts & { kind: string; title: string; url: string; at: number }
+type SiteDetailsProps = {
+  filter: Filter
+  domain: string
+  merged: boolean
+  sort: Metric
+  openPage?: (page: ContentPage) => void
+}
+
+function SiteDetails({ filter, domain, merged, sort, openPage }: SiteDetailsProps) {
+  const [expanded, setExpanded] = useState(false)
+  const [videos, setVideos] = useState(false)
+  const [limit, setLimit] = useState(10)
+  const [result, setResult] = useState<{ rows: ContentPage[]; total: number }>()
+  const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const videoSite = /(^|\.)(bilibili\.com|youtube\.com)$/.test(domain)
+  useEffect(() => {
+    if (!expanded) return
+    let active = true
+    setFailed(false)
+    setResult(undefined)
+    void backendRequest<{ rows: ContentPage[]; total: number }>("POST", "/history/stats/pages",
+      { ...filter, domain, merged, sort, videos, limit: 10, offset: limit - 10 })
+      .then(data => { if (active) setResult(data) })
+      .catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [expanded, filter, domain, merged, sort, videos, limit, retry])
+  return (
+    <details className="tk-disclosure ml-6 text-xs" onToggle={e => setExpanded(e.currentTarget.open)}>
+      <summary><ChevronRight size={14} aria-hidden="true" />{videoSite ? "视频与网页" : "浏览明细"}</summary>
+      <div className="space-y-2 border-l border-slate-200 py-2 pl-3">
+        <div className="flex flex-wrap items-center gap-3 text-muted-foreground">
+          {videoSite && <Switch label="只看视频" checked={videos} onChange={v => { setVideos(v); setLimit(10) }} />}
+          {result && <span>共 {result.total} 条</span>}
+          {videoSite && <span>活跃时长仅统计页面活动，无法确定实际播放进度。</span>}
+        </div>
+        {failed ? <button onClick={() => setRetry(n => n + 1)}>读取失败，点击重试</button>
+          : !result ? <Skeleton rows={2} label="读取浏览明细" />
+          : !result.rows.length ? <p>这段时间没有匹配的记录</p>
+          : result.rows.map(page => (
+            <div key={page.url} className="flex min-w-0 items-center gap-3 py-1">
+              <span className="shrink-0 text-muted-foreground">{page.kind}</span>
+              <button className="min-w-0 flex-1 truncate text-left text-sm enabled:hover:text-blue-700 enabled:hover:underline"
+                disabled={!openPage} title={page.title + "\n" + page.url} onClick={() => openPage?.(page)}>{page.title}</button>
+              <time className="shrink-0 text-muted-foreground" title={new Date(page.at).toLocaleString()}>
+                {new Date(page.at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+              </time>
+              <span className="w-14 text-right tabular-nums">{page.count} 次</span>
+              <span className="w-24 text-right tabular-nums">{page.duration ? value(page.duration, "duration") : "—"}</span>
+            </div>
+          ))}
+        {result && result.total > 10 && <div className="flex items-center gap-3">
+          <Button variant="secondary" disabled={limit === 10} onClick={() => setLimit(limit - 10)}>上一页</Button>
+          <span>{limit / 10} / {Math.ceil(result.total / 10)}</span>
+          <Button variant="secondary" disabled={limit >= result.total} onClick={() => setLimit(limit + 10)}>下一页</Button>
+        </div>}
+      </div>
+    </details>
+  )
+}
+
 export function HistoryStats({
+  openPage,
   filter,
   revision,
   drill,
   icon,
 }: {
   filter: Filter
+  openPage?: SiteDetailsProps["openPage"]
   revision: number
   drill: (patch: Partial<Filter>) => void
   icon: (host: string) => ReactNode
@@ -289,7 +353,8 @@ export function HistoryStats({
                     onChange={(name) => void assign(s.domain, name)}
                   />
                 </div>
-                {data.merge && (s.children.length > 1 || s.children[0]?.domain !== s.domain) && (
+                <SiteDetails filter={filter} domain={s.domain} merged={data.merge} sort={sort} openPage={openPage} />
+                {data.merge && s.children.length > 1 && (
                   <Disclosure className="ml-6 text-xs" title={"子域名 · " + s.children.length}>
                     <div className="border-l border-slate-200 pl-3">
                       {s.children.map((c) => (

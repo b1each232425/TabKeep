@@ -80,14 +80,14 @@ export function OcrComponents({ only, onReady }: { only?: Package["id"]; onReady
       <h2 className="tk-panel-title">{only ? "安装后自动继续识别" : "文字识别组件"}</h2>
       {!only && <span className="text-xs text-muted-foreground">按需安装，可独立使用</span>}
     </div>
-    <div className="tk-panel-body space-y-4">
+    <div className="divide-y divide-slate-200 px-4 [&>div]:py-3 [&>p]:py-3">
       {error && <div role="alert">{error} <Button variant="secondary" onClick={() => void load()}>重试</Button></div>}
-      {only && !error && !visible.length && <p>{pending ? "正在检查组件…" : "当前版本没有可用的组件包"}</p>}
+      {!error && !visible.length && <p>{pending ? "正在检查组件…" : "当前版本没有可用的组件包"}</p>}
       {visible.map(item => {
         const progress = item.size ? Math.floor(100 * (item.received ?? 0) / item.size) : 0
         return <div key={item.id} className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <strong>{componentName(item.id)}</strong>
+            <h3 className="tk-panel-title">{componentName(item.id)}</h3>
             <p className="text-xs text-muted-foreground">{item.id === "paddle" ? "识别普通截图、文档和字幕" : "识别日语漫画中的对白和竖排文字，安装后可离线识别"}</p>
             {item.error && <p role="alert" className="text-sm text-destructive">{item.error}</p>}
           </div>

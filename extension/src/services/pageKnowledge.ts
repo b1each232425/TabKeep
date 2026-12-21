@@ -27,23 +27,3 @@ export async function pageKnowledge(tab: { url?: string; title?: string; incogni
     clearTimeout(timer)
   }
 }
-
-// 选择正文时保留它所在的章节层级，不生成空标题。
-export function selectedMarkdown(parts: Passage[], chosen: Set<number>) {
-  const output: string[] = []
-  const sections: { text: string; level: number; emitted: boolean }[] = []
-  parts.forEach((p, i) => {
-    if (p.heading) {
-      const level = p.text.match(/^#+/)?.[0].length ?? 1
-      while (sections.length && sections[sections.length - 1].level >= level) sections.pop()
-      sections.push({ text: p.text, level, emitted: false })
-    } else if (chosen.has(i)) {
-      for (const section of sections) {
-        if (!section.emitted) output.push(section.text)
-        section.emitted = true
-      }
-      output.push(p.text)
-    }
-  })
-  return output.join("\n\n")
-}

@@ -2,12 +2,15 @@ import { trackedTypes, isTracked } from "./tracking"
 import { useCallback, useEffect, useState } from "react"
 import type { NewsSource } from "../../src/types"
 
-export type NewsCollectionId = "all" | "frontier" | "forums" | "feeds" | NewsSource["sourceType"]
+export type NewsCollectionId = "all" | "frontier" | "forums" | "subscriptions" | NewsSource["sourceType"]
 export const NEWS_COLLECTION_SOURCE_TYPES: Record<NewsCollectionId, NewsSource["sourceType"][] | null> = {
   all: null,
   frontier: trackedTypes,
   forums: ["tieba", "xiaoheihe"],
-  feeds: ["rss"],
+  subscriptions: ["xiaoheihe", "tieba", "nga", "steam_forum", "coolapk", "rss"],
+  coolapk: ["coolapk"],
+  nga: ["nga"],
+  steam_forum: ["steam_forum"],
   web_monitor: ["web_monitor"],
   github: ["github"],
   civitai: ["civitai"],
@@ -35,7 +38,8 @@ function readRoute(): ReaderRoute {
   const params = new URLSearchParams(window.location.search)
   const view = params.get("view")
   const monitor = params.get("monitor")
-  const requested = params.get("collection") ?? "all"
+  const legacy = params.get("collection") ?? "all"
+  const requested = legacy === "feeds" ? "rss" : legacy
   const collection = Object.prototype.hasOwnProperty.call(NEWS_COLLECTION_SOURCE_TYPES, requested)
     ? requested as NewsCollectionId : "all"
   // 独立页面不使用推荐排序，返回订阅时恢复当前历史条目记住的阅读方式。

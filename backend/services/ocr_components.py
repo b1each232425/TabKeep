@@ -1,5 +1,4 @@
 """Owner-initiated installation of the two optional, release-pinned OCR packages."""
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -14,7 +13,18 @@ import httpx
 
 FROZEN = bool(getattr(sys, "frozen", False))
 CATALOG = (Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[2] / ".release") / "ocr-components"
-ROOT = Path(os.getenv("TABKEEP_APP_LOCAL_DATA_DIR") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "com.tabkeep.desktop") / "ocr-components"
+
+
+def component_root() -> Path:
+    if FROZEN:
+        # 正式版后端与桌面程序同目录，不能写入 PyInstaller 临时解包目录。
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parents[2] / "desktop" / "src-tauri" / "target" / "debug"
+    return base / "ocr-components"
+
+
+ROOT = component_root()
 NAMES = ("paddle", "manga")
 _lock = threading.Lock()
 _state = {name: {} for name in NAMES}
@@ -137,8 +147,6 @@ def _install(name, spec):
                 package.extractall(stage)
             if not complete(stage, name):
                 raise ValueError("组件文件不完整，请重新下载")
-            if "consent" in spec:
-                (stage / "consent.json").write_text(json.dumps(spec["consent"]), encoding="utf8")
             with _lock:
                 if dest.exists():
                     if complete(dest, name):
@@ -168,41 +176,10 @@ def _install(name, spec):
             _state[name] = {"error": error}
 
 
-def terms(name, spec=None):
-    """只展示本机随应用提供的条款，不在同意前访问下载地址。"""
-    spec = spec if spec is not None else catalog().get(name, {})
-    root = Path(sys._MEIPASS) / "licenses/ocr" if FROZEN else Path(__file__).resolve().parents[2] / "scripts/ocr-licenses"
-    files = [root / "common/Apache-2.0.txt"]
-    if name == "paddle":
-        text = (
-            "本组件包含微软 Visual C++ 运行库和 Intel 数学库，仅供随 TabKeep 使用。"
-            "除适用法律或权利人许可另有规定外，不得单独复制、修改、转售、出租、转授权或分发这些专有运行库，"
-            "不得逆向工程、反编译、反汇编、移除权利声明或规避其技术限制。"
-            "不得以微软、Intel 或其供应商的名义为产品背书。"
-            "如需再分发 TabKeep，请先取得相应授权，并确保下游分发者和用户接受同等保护条件。"
-            "这些限制不改变开源组件各自许可授予的权利。"
-        )
-        files += [root / name / "Intel-license.txt", root / name / "clipper_ver6.4.2.txt", root / name / "nlohmann.txt"]
-    else:
-        text = "漫画识别模型和检测模型采用 Apache 2.0 许可。再分发时请保留许可和适用的权利声明，并标明修改。"
-        files.append(root / name / "ONNXRuntime-LICENSE")
-    result = {
-        "summary": text,
-        "notice": (root / name / "NOTICE.md").read_text("utf8"),
-        "documents": {f.name: f.read_text("utf-8-sig") for f in files},
-    }
-    raw = json.dumps([name, spec.get("sha256"), result], ensure_ascii=False, sort_keys=True)
-    return {**result, "revision": hashlib.sha256(raw.encode()).hexdigest()}
-
-
-def install(name, accepted_revision):
+def install(name):
     spec = catalog().get(name)
     if not spec:
         raise ValueError("当前版本没有可用的组件包")
-    if not accepted_revision or accepted_revision != terms(name, spec)["revision"]:
-        raise ValueError("请查看并同意当前版本的组件许可条款")
-    spec = {**spec, "consent": {"revision": accepted_revision, "sha256": spec["sha256"],
-                                 "acceptedAt": datetime.now(timezone.utc).isoformat()}}
     with _lock:
         if _state[name].get("busy") or complete(ROOT / name, name):
             return

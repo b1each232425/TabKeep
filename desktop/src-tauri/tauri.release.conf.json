@@ -1,6 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "pnpm --dir ../extension build && pnpm build"
+  },
   "bundle": {
+    "resources": {
+      "../../extension/build/chrome-mv3-prod/": "browser-extension/"
+    },
     "externalBin": [
       "binaries/tabkeep-backend"
     ],

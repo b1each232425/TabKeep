@@ -2,6 +2,7 @@
   "name": "tabkeep-workspace",
   "private": true,
   "scripts": {
+    "release:edge": "pnpm --dir extension build && pwsh -NoProfile -File scripts/release-edge.ps1",
     "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -NoEval",
     "dev:app": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -NoEval",
     "dev:backend:eval": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only backend -EvaluationBackend",

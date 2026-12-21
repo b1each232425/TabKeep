@@ -59,7 +59,7 @@ async def classify(req: ClassifyRequest) -> ClassifyResponse:
     model_config = storage.get_model_config()
     if not model_config or not model_config.model or not model_config.baseURL or not model_config.apiKey:
         logger.warning("classify: modelConfig 不完整")
-        return ClassifyResponse(error="modelConfig 不完整,先在桌面端「模型 API」配置")
+        return ClassifyResponse(error="此功能需要配置模型API服务")
 
 
     try:

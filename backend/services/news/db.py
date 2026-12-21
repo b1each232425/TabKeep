@@ -12,6 +12,8 @@ from threading import Event
 
 from services import history_archive, storage
 from services.news.tieba import parse_forum_name
+from services.news.forums import COOLAPK_ROUTE
+from urllib.parse import urlsplit
 from services.news.url_utils import canonicalize_url
 
 TRACKED_TYPES = ("github", "civitai", "huggingface", "steam")
@@ -487,6 +489,9 @@ def init_db() -> None:
         ).fetchall()
         for source in legacy_sources:
             try:
+                if COOLAPK_ROUTE.fullmatch(urlsplit(str(source["url"])).path):
+                    connection.execute("UPDATE news_sources SET source_type = 'coolapk' WHERE id = ?", (source["id"],))
+                    continue
                 forum_name = parse_forum_name(str(source["url"]))
             except ValueError:
                 continue
@@ -2014,6 +2019,12 @@ def complete_unchanged(
             """,
             (etag, last_modified, timestamp, timestamp, source_id),
         )
+
+
+def set_steam_forum_title(source_id: str, title: str) -> None:
+    with connect() as connection:
+        connection.execute("UPDATE news_sources SET title = ? WHERE id = ? AND source_type = 'steam_forum'",
+                           (title[:180], source_id))
 
 
 def record_failure(source_id: str, timestamp: str, message: str) -> None:

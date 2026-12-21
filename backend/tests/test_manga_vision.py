@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from schemas.ocr import MangaOcrRequest, MangaOcrRegionResult
 from services import manga_vision as vision
@@ -15,7 +15,7 @@ class VisionTest(unittest.IsolatedAsyncioTestCase):
                      for i, text in enumerate(["おいでおいて", "炊飲器"])]
         for name, target in [("model", "storage.get_model_config"), ("images", "_images"),
                              ("chat", "chat_completion")]:
-            mock = patch("services.manga_vision." + target)
+            mock = patch("services.manga_vision." + target, new_callable=AsyncMock if name == "chat" else None)
             setattr(self, name, mock.start())
             self.addCleanup(mock.stop)
         self.images.return_value = []

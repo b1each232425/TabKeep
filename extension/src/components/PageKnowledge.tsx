@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { apiFetch } from "../config/api"
-import { badgeSetting, pageKnowledge, selectedMarkdown, type Comparison, type Match } from "../services/pageKnowledge"
+import { badgeSetting, pageKnowledge, type Comparison, type Match } from "../services/pageKnowledge"
 
 function NotePreview({ note }: { note: Match }) {
   const [body, setBody] = useState("")
@@ -129,60 +129,4 @@ export function RelatedNotes() {
         <Ask title={title} />
       </>)}
   </section>
-}
-
-export function IncrementPanel({ data, append, save, disabled, target, canSave }: {
-  canSave: boolean
-  data: Comparison
-  append?: (path: string) => void
-  save: (text: string) => void
-  disabled: boolean
-  target?: string
-}) {
-  const rows = data.passages
-  const fresh = rows.flatMap((p, i) => !p.heading && !p.coveredBy ? [i] : [])
-  const old = rows.filter(p => p.coveredBy).length
-  const similar = rows.filter(p => p.similarBy).length
-  const [chosen, setChosen] = useState(() => new Set(fresh))
-  if (data.state !== "ready") return <p className="p-2 text-xs text-slate-500">本次未对照知识库，可直接收藏。</p>
-  if (!fresh.length && !old) return null
-  const markdown = selectedMarkdown(rows, chosen)
-  return <fieldset disabled={disabled} className="min-w-0 space-y-1 border-b px-3 py-2 text-xs">
-    <div className="flex items-center justify-between">
-      <strong>增量分析</strong>
-      <span className="text-slate-600">未匹配 {fresh.length - similar} 段 · {similar > 0 && <>相似 {similar} 段 · </>}已收录 {old} 段</span>
-    </div>
-    <p className="text-slate-500">按已同步的段落原文比对，改写内容可能重复。</p>
-    {!!data.matches.length && <details>
-      <summary className="cursor-pointer text-blue-700">相关笔记 {data.matches.length}</summary>
-      <Sources matches={data.matches} append={append} />
-    </details>}
-    <details>
-      <summary className="cursor-pointer py-1">核对并选择段落（已选 {chosen.size} 段）</summary>
-      <div className="max-h-48 overflow-auto">
-        {rows.map((p, i) => p.heading ? <p key={i} className="py-1 font-medium">{p.text}</p> :
-          <label key={i} className="flex items-start gap-2 border-t py-2">
-            <input type="checkbox" checked={chosen.has(i)} onChange={e => {
-              const next = new Set(chosen)
-              if (e.target.checked) next.add(i)
-              else next.delete(i)
-              setChosen(next)
-            }} />
-            <span className="min-w-0 whitespace-pre-wrap break-words">
-              {p.coveredBy && <span className="block text-slate-500">已收录于《{p.coveredBy}》</span>}
-              {p.similarBy && <span className="mb-1 block rounded bg-amber-50 p-1 text-amber-900">
-                《{p.similarBy}》中的相似段落<br />{p.previous}
-              </span>}
-              {p.text}
-            </span>
-          </label>)}
-      </div>
-    </details>
-    {target && <p className="break-all text-blue-800">将追加到　{target}</p>}
-    {!fresh.length && <p>全部段落已有原文，可取消收藏或手动选段。</p>}
-    <button type="button" disabled={!markdown || !canSave} onClick={() => save(markdown)}
-      className="rounded border border-blue-200 px-2 py-1 text-blue-700 disabled:opacity-50">
-      {target ? "追加所选段落" : "仅保存所选段落"}（{chosen.size}）
-    </button>
-  </fieldset>
 }

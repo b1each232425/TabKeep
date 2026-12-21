@@ -23,7 +23,7 @@ API = "https://api.openai.com/v1"
 TOKEN = AUTH + "/api/accounts/oauth/token"
 SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 lock = threading.RLock()
-pending = False
+pending: threading.Event | None = None
 notice = ""
 recent = ""
 
@@ -62,7 +62,7 @@ def status():
     with lock:
         accounts = [{"id": key, "label": value["label"], "connected": bool(value.get("refresh"))}
                     for key, value in read()["accounts"].items()]
-        return dict(accounts=accounts, pending=pending, notice=notice, recent=recent)
+        return dict(accounts=accounts, pending=pending is not None, notice=notice, recent=recent)
 
 
 def discovery(field):
@@ -108,16 +108,30 @@ def login(account):
         if account and account not in data["accounts"]:
             raise ValueError("账号不存在")
         save(data)
-        pending, notice, recent = True, "", ""
-    threading.Thread(target=authorize, args=(data["host"], account), daemon=True).start()
+        pending = attempt = threading.Event()
+        notice, recent = "", ""
+        try:
+            threading.Thread(target=authorize, args=(data["host"], account, attempt), daemon=True).start()
+        except Exception:
+            pending = None
+            raise
 
 
-def authorize(host, account):
+def cancel_login():
+    global pending, notice
+    with lock:
+        if pending is not None:
+            pending.set()
+            pending = None
+            notice = "已取消本次授权。"
+
+
+def authorize(host, account, attempt=None):
     global pending, notice, recent
     state, verifier, nonce = (secrets.token_urlsafe(48) for _ in range(3))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     callback = {}
-    done = threading.Event()
+    done = attempt or threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -151,14 +165,19 @@ def authorize(host, account):
                           code_challenge=challenge, code_challenge_method="S256", ext_agent_host_id=host)
             if not account:
                 params["agent_name_hint"] = "TabKeep"
+            if done.is_set():
+                return
             os.startfile(AUTH + "/api/accounts/authorize?" + urlencode(params))
             server.timeout = 0.25
             deadline = time.monotonic() + 180
             while not done.is_set() and time.monotonic() < deadline:
                 server.handle_request()
-        if "error" in callback or "code" not in callback:
-            notice = "授权已取消或超时，请重新登录。"
-            return
+        with lock:
+            if pending is not attempt:
+                return
+            if "error" in callback or "code" not in callback:
+                notice = "授权已取消或超时，请重新登录。"
+                return
         client = callback.get("client_id", [account])[0]
         if not client or client == "dynamic_agent_client" or (account and client != account):
             raise ValueError()
@@ -166,6 +185,8 @@ def authorize(host, account):
                               code_verifier=verifier, redirect_uri=redirect)
         claims = verify(token, client, nonce)
         with lock:
+            if pending is not attempt:
+                return
             data = read()
             old = data["accounts"].get(client)
             if not tokens["refresh"] or (old and old["sub"] != claims["sub"]):
@@ -174,10 +195,15 @@ def authorize(host, account):
             data["accounts"][client] = dict(tokens, label=label, sub=claims["sub"])
             save(data)
             recent = client
+            pending = None
     except Exception:
-        notice = "授权失败，请检查网络、账号资格和订阅使用权限后重试。"
+        with lock:
+            if pending is attempt:
+                notice = "授权失败，请检查网络、账号资格和订阅使用权限后重试。"
     finally:
-        pending = False
+        with lock:
+            if pending is attempt:
+                pending = None
 
 
 def logout(account):

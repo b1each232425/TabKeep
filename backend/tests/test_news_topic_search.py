@@ -320,8 +320,121 @@ class TopicSearchTests(unittest.TestCase):
             result = asyncio.run(topic_search._search_provider("bilibili", "测试", 1, True))
             self.assertTrue(result.use_authenticated)
             self.assertEqual(result.items[0]["providerId"], "BV123")
-            send.assert_awaited_with("edge1", "bilibili", "search", query="测试", page=1)
+            send.assert_awaited_with("edge1", "bilibili", "searchExisting", query="测试", page=1)
             self.assertIsNone(sessions._playwright)
+
+    def test_douyin_reconnect_after_verification(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin")
+        with (
+            patch.object(topic_search.topic_extension, "select_client", return_value="edge1"),
+            patch.object(topic_search.topic_extension, "request", side_effect=[
+                {"state":"pending", "tabId":42}, {"state":"verify"}, {"state":"connected"},
+            ]),
+        ):
+            asyncio.run(sessions.start_login("douyin", "edge"))
+            client, tab, started = sessions._pending_tabs["douyin"]
+            sessions._pending_tabs["douyin"] = (client, tab, started - 200)
+            pending = asyncio.run(sessions.complete_login("douyin"))
+            self.assertEqual(pending["state"], "connecting")
+            self.assertIn("安全验证", pending["message"])
+            self.assertTrue(asyncio.run(sessions.complete_login("douyin"))["connected"])
+
+    def test_bilibili_timeout_records_interrupted_stage(self) -> None:
+        video = topic_search.video_topic_search
+
+        async def interrupt() -> None:
+            task = asyncio.create_task(video.timed_search_step("bilibili", "12345678", "navigation", asyncio.sleep(60)))
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        with patch.object(video, "log_topic_search_diagnostic") as log:
+            asyncio.run(interrupt())
+            self.assertEqual(log.call_args.kwargs["stage"], "navigation")
+            self.assertEqual(log.call_args.kwargs["state"], "cancelled")
+
+    def test_bilibili_text_search_keeps_scripts_and_restricts_navigation(self) -> None:
+        async def check() -> None:
+            page = MagicMock()
+            page.route = AsyncMock()
+            await topic_search.video_topic_search._install_platform_navigation_guard(page, "bilibili", text_only=True)
+            guard = page.route.await_args.args[1]
+            for kind in ("image", "media", "font", "script", "xhr", "document"):
+                route = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                route.request.resource_type = kind
+                route.request.is_navigation_request.return_value = kind == "document"
+                route.request.frame = page.main_frame
+                route.request.url = "https://example.invalid/"
+                await guard(route)
+                self.assertEqual(route.continue_.await_count, int(kind in {"script", "xhr"}))
+                self.assertEqual(route.abort.await_count, int(kind not in {"script", "xhr"}))
+
+        asyncio.run(check())
+
+    def test_bilibili_comment_diagnostics_and_limit(self) -> None:
+        from services.news.video_comment_jobs import VideoCommentJobManager
+
+        async def check() -> None:
+            jobs = VideoCommentJobManager()
+            items = [dict(provider="bilibili", key=f"key{i}", title="测试",
+                          url=f"https://www.bilibili.com/video/BV{i:010d}") for i in range(15)]
+            try:
+                task = await jobs.create(items, AsyncMock(return_value=[]))
+                self.assertEqual(len(jobs.get(task)["items"]), 10)
+            finally:
+                await jobs.close()
+
+        asyncio.run(check())
+        for fields, expected in [
+            ({"httpStatus": 429, "endpoint": "reply"}, "http_status=429"),
+            ({"httpStatus": 200, "endpoint": "view", "code": -352}, "platform_code=-352"),
+            ({"code": -412}, "endpoint=legacy"),
+        ]:
+            from services.news import topic_search_diagnostics as logs
+            with patch.object(topic_search.topic_extension, "request", return_value={
+                **fields, "state": "verify", "message": "private",
+            }), patch.object(logs, "_write_line") as write:
+                with self.assertRaises(topic_search.VideoCommentCollectionError) as caught:
+                    asyncio.run(topic_search.topic_extension.comments("edge", "bilibili", {"url": "private/BV1"}))
+                error = caught.exception
+                logs.log_topic_search_diagnostic("video_comment_task", error_code=error.error_code, **error.diagnostics)
+                line = write.call_args.args[0]
+                self.assertIn(expected, line)
+                self.assertNotIn("private", line)
+
+    def test_bilibili_limited_comments_pause_between_searches(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("bilibili", "edge1")
+        storage.set_news_search_preference("bilibili", True)
+        limited = topic_search.VideoCommentCollectionError("limited", "平台限制", True)
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search, "_search_provider", return_value=topic_search.ProviderResult([], "success", use_authenticated=True)),
+            patch.object(topic_search.video_comment_jobs, "create", new_callable=AsyncMock) as create,
+            patch.object(topic_search.topic_extension, "comments", side_effect=limited) as comments,
+        ):
+            for _ in range(2):
+                asyncio.run(topic_search.search_topics("测试", ["bilibili"], "all", None))
+                with self.assertRaises(topic_search.VideoCommentCollectionError):
+                    asyncio.run(create.await_args.args[1]("bilibili", {}))
+            comments.assert_awaited_once()
+
+    def test_search_without_open_tab_uses_public_results(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("bilibili")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request", return_value={"state": "closed"}) as send,
+            patch.object(topic_search, "_anonymous_search", return_value=topic_search.ProviderResult([], "empty")) as public,
+        ):
+            result = asyncio.run(topic_search._search_provider("bilibili", "测试", 1, True))
+            send.assert_awaited_once()
+            self.assertEqual(send.await_args.args[2], "searchExisting")
+            public.assert_awaited_once()
+            self.assertFalse(result.use_authenticated)
+            self.assertTrue(sessions._has_saved_login("bilibili"))
 
     def test_platform_restriction_does_not_expire_login_or_retry_anonymously(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
@@ -463,6 +576,24 @@ class TopicSearchTests(unittest.TestCase):
         self.assertTrue(all(result is browser for result in results))
         start.assert_awaited_once()
         launch.assert_awaited_once_with(channel="msedge", headless=True)
+
+    def test_month_local_pages(self) -> None:
+        rows = [{"id": str(i), "title": "topic", "url": f"https://example.org/{i}"} for i in range(705)]
+        rows[1]["url"] = rows[0]["url"]
+        def search(query: str, after: str, limit: int, offset: int) -> tuple[list[dict], int]:
+            self.assertTrue(after)
+            self.assertEqual(limit, 100)
+            return rows[offset:offset + limit], len(rows)
+
+        with patch.object(topic_search.db, "search_items", side_effect=search):
+            cursor = None
+            for size in [99, 100, 100, 100, 100, 100, 100, 5]:
+                page = asyncio.run(topic_search.search_topics("topic", ["local"], "30d", cursor))
+                self.assertEqual(page["localTotal"], 705)
+                self.assertEqual(len(page["items"]), size)
+                cursor = page["nextCursor"]
+                self.assertLessEqual(len(cursor or ""), 24000)
+            self.assertIsNone(cursor)
 
     def test_cursor_rejects_other_query_and_retains_seen_keys(self) -> None:
         digest = topic_search._query_hash("python", ["local", "tieba"], "7d")

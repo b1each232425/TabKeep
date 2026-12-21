@@ -58,6 +58,9 @@ importers:
       clsx:
         specifier: ^2.1.1
         version: 2.1.1
+      linkedom:
+        specifier: 0.18.12
+        version: 0.18.12
       defuddle:
         specifier: ^0.19.1
         version: 0.19.13

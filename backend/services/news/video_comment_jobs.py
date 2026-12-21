@@ -16,6 +16,7 @@ from services.news.topic_search_diagnostics import log_topic_search_diagnostic
 
 MAX_RETAINED_TASKS = 20
 MAX_COMMENTS_PER_VIDEO = 10
+MAX_BILIBILI_VIDEOS = 10
 MAX_PROVIDER_CONCURRENCY = 2
 MIN_VIDEO_INTERVAL_SECONDS = 1.0
 ACTIVE_TASK_TTL_SECONDS = 15 * 60
@@ -79,11 +80,16 @@ class VideoCommentJobManager:
     ) -> str | None:
         """筛选并复制评论任务所需字段，然后立即启动短期评论任务。"""
         videos: list[dict[str, Any]] = []
+        bilibili_count = 0
         for item in items:
             provider = str(item.get("provider") or "")
             key = str(item.get("key") or "").strip()
             if provider not in COMMENT_PROVIDER_DOMAINS or not key:
                 continue
+            if provider == "bilibili":
+                if bilibili_count >= MAX_BILIBILI_VIDEOS:
+                    continue
+                bilibili_count += 1
             videos.append(
                 {
                     "key": key[:320],
@@ -225,7 +231,7 @@ class VideoCommentJobManager:
                 mark_provider_paused(video, provider, video_hash)
                 return
 
-            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe"} else MAX_PROVIDER_CONCURRENCY))
+            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe", "bilibili"} else MAX_PROVIDER_CONCURRENCY))
             pacing_lock = self._provider_pacing_locks.setdefault(provider, asyncio.Lock())
             async with semaphore:
                 # 等待并发名额期间，平台上的其他视频可能已经触发了限流或登录墙。

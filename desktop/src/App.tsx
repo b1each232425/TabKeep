@@ -46,7 +46,6 @@ import type {
 } from "./types"
 import { Button } from "./components/primitives"
 import { errorMessage } from "./lib/errors"
-import { KnowledgeSection } from "./sections/KnowledgeSection"
 import { OcrDebugSection } from "./sections/OcrDebugSection"
 import {
   CaptureOverlay,
@@ -57,7 +56,7 @@ import {
 } from "./sections/OcrWindows"
 import { OverviewSection } from "./sections/OverviewSection"
 import { NewsLauncherSection } from "./sections/NewsLauncherSection"
-import { SettingsSection } from "./sections/SettingsSections"
+import { SettingsSection, TabGroupingSettings } from "./sections/SettingsSections"
 import { useUpdates } from "./sections/Updates"
 import { StickyNotesSection } from "./sections/StickyNotesSection"
 import { TabManagement, type TabView } from "./sections/TabManagement"
@@ -83,7 +82,10 @@ const importMetaEnv = (import.meta as ImportMeta & {
   env?: Record<string, string | boolean | undefined>
 }).env
 const SHOW_DEVELOPMENT_TOOLS = importMetaEnv?.DEV === true
-const KnowledgeGraphSection = import.meta.env.VITE_SHOW_KNOWLEDGE_GRAPH === "true"
+const KnowledgeSection = import.meta.env.DEV
+  ? lazy(() => import("./sections/KnowledgeSection").then(m => ({ default: m.KnowledgeSection })))
+  : null
+const KnowledgeGraphSection = import.meta.env.DEV && import.meta.env.VITE_SHOW_KNOWLEDGE_GRAPH === "true"
   ? lazy(() => import("./sections/KnowledgeGraphSection").then(m => ({ default: m.KnowledgeGraphSection })))
   : null
 
@@ -107,13 +109,13 @@ function App() {
 
 function DesktopApp() {
   const updates = useUpdates()
-  const [palette,setPalette]=useState(false)
+  const [palette, setPalette] = useState<"all" | "notes" | null>(null)
   useEffect(()=>{
     function handleCommand(event:KeyboardEvent) {
       if(event.isComposing||event.repeat||event.altKey||event.shiftKey||!(event.ctrlKey||event.metaKey)||event.key.toLowerCase()!=="k") return
       if(document.querySelector("dialog[open]") || (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable=true]')))return
       event.preventDefault()
-      setPalette(true)
+      setPalette("all")
     }
     window.addEventListener("keydown",handleCommand)
     return ()=>window.removeEventListener("keydown",handleCommand)
@@ -321,6 +323,7 @@ function DesktopApp() {
     SHOW_DEVELOPMENT_TOOLS
       ? [
           ...(ModelDebug ? [{ id: "modelDebug" as const, label: "模型调用", icon: Activity }] : []),
+          ...(KnowledgeSection ? [{ id: "knowledge" as const, label: "知识库", icon: Database }] : []),
           { id: "vectorDebug", label: "向量库", icon: Database },
           ...(ComponentPreview ? [{id:"componentPreview" as const,label:"组件预览",icon:PanelsTopLeft}] : []),
           { id: "ocrDebug", label: "OCR 调试", icon: Settings2 },
@@ -354,7 +357,7 @@ function DesktopApp() {
           </div>
         </div>
 
-        <button type="button" className="tk-nav-item tk-command-launch" aria-label="全局搜索" aria-keyshortcuts="Control+k" onClick={()=>setPalette(true)}>
+        <button type="button" className="tk-nav-item tk-command-launch" aria-label="全局搜索" aria-keyshortcuts="Control+k" onClick={()=>setPalette("all")}>
           <Search size={16}/><span>全局搜索</span><kbd>Ctrl K</kbd>
         </button>
         <nav className="tk-sidebar-nav" aria-label="主导航">
@@ -411,7 +414,7 @@ function DesktopApp() {
         </div>
         </aside>
 
-        {palette && <GlobalSearch onClose={() => setPalette(false)} onWorkspace={workspaceId => {
+        {palette && <GlobalSearch initialInput={palette === "notes" ? "@笔记 " : ""} onClose={() => setPalette(null)} onWorkspace={workspaceId => {
           setTabTarget(old => ({ view: "工作空间", workspaceId, request: (old.request ?? 0) + 1 }))
           setSection("tabArchives")
         }} />}
@@ -420,7 +423,7 @@ function DesktopApp() {
           <Suspense fallback={<Skeleton/>}><ComponentPreview/></Suspense>}
         {section === "overview" && (
           <OverviewSection
-            onNavigate={navigate}
+            onNavigate={target => target === "noteSearch" ? setPalette("notes") : navigate(target)}
             onTabs={(view, workspaceId) => { setTabTarget({ view, workspaceId }); setSection("tabArchives") }}
             onDaily={() => void openNewsReader(true)}
             openingNews={openingNewsReader}
@@ -441,12 +444,21 @@ function DesktopApp() {
             onOpen={() => void openNewsReader()}
           />
         )}
-        {section === "tabArchives" && <TabManagement key={tabTarget.request} initialView={tabTarget.view} workspaceId={tabTarget.workspaceId} />}
+        {section === "tabArchives" && (
+          <TabManagement
+            key={tabTarget.request}
+            initialView={tabTarget.view}
+            workspaceId={tabTarget.workspaceId}
+            grouping={<TabGroupingSettings categories={tabCategories} setCategories={setTabCategories} />}
+          />
+        )}
         {section === "stickyNotes" && (
           <StickyNotesSection reminderFocusKey={stickyReminderFocusKey} />
         )}
-        {section === "translate" && <TranslateSection entries={translations} onHistory={setTranslations} onSettings={() => openSettings()} />}
-        {section === "knowledge" && <KnowledgeSection onSettings={() => openSettings()} />}
+        {section === "translate" && <TranslateSection entries={translations} onHistory={setTranslations} />}
+        {section === "knowledge" && KnowledgeSection && (
+          <Suspense fallback={<Skeleton />}><KnowledgeSection onSettings={() => openSettings("note-settings")} /></Suspense>
+        )}
         {section === "graph" && KnowledgeGraphSection && (
           <Suspense fallback={<Skeleton />}><KnowledgeGraphSection noteAdapter={noteAdapter} /></Suspense>
         )}
@@ -454,10 +466,7 @@ function DesktopApp() {
           <SettingsSection
             updates={updates}
             noteConfigured={noteConfigured}
-            onKnowledge={() => setSection("knowledge")}
             initialTarget={settingsTarget}
-            categories={tabCategories}
-            setCategories={setTabCategories}
             modelConfig={modelConfig}
             setModelConfig={setModelConfig}
             noteAdapter={noteAdapter}

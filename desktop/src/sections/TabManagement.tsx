@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { Pin, RefreshCw, Trash2 } from "lucide-react"
 import { backendRequest } from "../api/client"
 import {
@@ -41,29 +41,38 @@ const idleThresholds = [
   { hours: 24, label: "1 天" },
   { hours: 168, label: "7 天" },
 ]
-type Row = { id: number; title: string; url: string; kind: keyof typeof categories; idleHours: number }
-type Result = { rows?: Row[]; undo?: boolean; error?: string; message?: string }
+type Row = { id: number; title: string; url: string; kind: keyof typeof categories; idleHours: number; group?: string; sleeping?: boolean }
+type Result = { rows?: Row[]; skipped?: Record<string, number>; undo?: boolean; error?: string; message?: string }
 const pageSize = 15
 const date = (s: string) => new Date(s).toLocaleString("zh-CN")
 const toggle = <T,>(list: T[], id: T) => (list.includes(id) ? list.filter((i) => i !== id) : [...list, id])
 
-const views = ["标签归档", "工作空间", "稍后再看", "智能清理标签页", "浏览记录"] as const
+const views = ["标签归档", "标签分组", "工作空间", "稍后再看", "智能清理标签页", "浏览记录"] as const
 export type TabView = typeof views[number]
 
-export function TabManagement({ initialView, workspaceId }: { initialView: TabView; workspaceId?: string }) {
+export function TabManagement({ initialView, workspaceId, grouping }: {
+  initialView: TabView
+  workspaceId?: string
+  grouping: ReactNode
+}) {
+  const [visitedGrouping, setVisitedGrouping] = useState(initialView === "标签分组")
   const [view, setView] = useState<string>(initialView)
   return (
     <div className="tk-tabs-page space-y-4">
       <Tabs
         label="标签管理"
         value={view}
-        onChange={setView}
+        onChange={next => {
+          if (next === "标签分组") setVisitedGrouping(true)
+          setView(next)
+        }}
         tabs={views.map((label) => ({
           label,
           value: label,
         }))}
       >
-        {view === "标签归档" ? (
+        {visitedGrouping && <div hidden={view !== "标签分组"}>{grouping}</div>}
+        {view === "标签分组" ? null : view === "标签归档" ? (
           <TabGroupArchivesSection />
         ) : view === "工作空间" ? (
           <Workspaces initialId={workspaceId} />
@@ -90,6 +99,7 @@ function Tools({ view }: { view: string }) {
   const [kinds, setKinds] = useState<string[]>([])
   const [idleHours, setIdleHours] = useState(168)
   const [rows, setRows] = useState<Row[]>([])
+  const [skipped, setSkipped] = useState<Record<string, number>>({})
   const [selected, setSelected] = useState<number[]>([])
   const [undo, setUndo] = useState(false)
   const [busy, setBusy] = useState(true)
@@ -123,6 +133,7 @@ function Tools({ view }: { view: string }) {
   }
   const refresh = async (target = client, threshold = idleHours) => {
     setRows([])
+    setSkipped({})
     setSelected([])
     setSaved([])
     setUndo(false)
@@ -137,6 +148,7 @@ function Tools({ view }: { view: string }) {
       const found = result.rows || []
       setUndo(!!result.undo)
       setRows(found)
+      setSkipped(result.skipped ?? {})
       setSelected(
         found.filter((r) => inScope(r) && r.kind !== "dead" && r.kind !== "similar").map((r) => r.id),
       )
@@ -434,7 +446,7 @@ function Tools({ view }: { view: string }) {
               </Button>
             </BulkActionBar>
             <p className="text-muted-foreground">
-              跳过待加载页及工作空间恢复后 10 分钟内的网页。仅在同一窗口内查重。闲置页先存入稍后再看，其他所选页面将直接关闭。
+              分组和休眠标签页也会参与扫描。工作空间恢复后保护 10 分钟。仅在同一窗口内查重，闲置页先存入稍后再看，其他所选页面直接关闭。
             </p>
             {!!kinds.length && (
               <div className="flex flex-wrap gap-2">
@@ -450,7 +462,15 @@ function Tools({ view }: { view: string }) {
             {busy ? (
               <Skeleton label="正在扫描标签页" />
             ) : (
-              client && !error && !rows.some(inScope) && <EmptyState title="暂无符合条件的标签页" />
+              client && !error && !rows.some(inScope) && (
+                <div>
+                  <EmptyState title={rows.length ? "当前类型没有匹配的标签页" : "暂无符合条件的标签页"} />
+                  <p className="text-center text-sm text-muted-foreground">
+                    {rows.length ? `其他类型有 ${rows.length} 个候选页` :
+                      Object.entries(skipped).map(([reason, count]) => `${reason} ${count} 页`).join(" · ")}
+                  </p>
+                </div>
+              )
             )}
             {Object.entries(categories).map(([kind, name]) => {
               if (kinds.length && !kinds.includes(kind)) return null
@@ -489,6 +509,10 @@ function Tools({ view }: { view: string }) {
                       />
                       <span className="min-w-0">
                         <span className="block truncate">{r.title}</span>
+                        <span className="block text-xs text-muted-foreground">
+                          {[r.idleHours ? `闲置 ${r.idleHours} 小时` : "闲置不足 1 小时",
+                            r.group && `分组「${r.group}」`, r.sleeping && "休眠或待加载"].filter(Boolean).join(" · ")}
+                        </span>
                         <span className="block break-all text-xs text-muted-foreground">{r.url}</span>
                       </span>
                     </label>

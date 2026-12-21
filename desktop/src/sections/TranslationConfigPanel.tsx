@@ -28,7 +28,10 @@ export function TranslationConfigPanel() {
     getTranslateProviderConfig()
       .then((value) => {
         if (!cancelled) {
-          setTranslateProviderConfigState(value)
+          setTranslateProviderConfigState({
+            ...value,
+            provider: value.provider === "baidu" || value.provider === "volcengine" ? value.provider : "unconfigured",
+          })
           setReady(true)
         }
       })
@@ -84,21 +87,21 @@ export function TranslationConfigPanel() {
             <SelectMenu<TranslateProvider>
               label="服务"
               value={translateProviderConfig.provider}
-              onChange={(provider) =>
+              disabled={translateProviderSaving || translateProviderTesting}
+              onChange={(provider) => {
+                setStatus(null)
+                setTranslateProviderTest(null)
                 setTranslateProviderConfigState({ ...translateProviderConfig, provider })
-              }
+              }}
               options={[
-                { value: "openai_compatible", label: "使用主模型" },
+                ...(translateProviderConfig.provider === "unconfigured"
+                  ? [{ value: "unconfigured" as const, label: "请选择翻译服务" }]
+                  : []),
                 { value: "baidu", label: "百度翻译" },
                 { value: "volcengine", label: "火山翻译" },
               ]}
             />
           </FormRow>
-          {translateProviderConfig.provider === "openai_compatible" && (
-            <p className="col-span-full text-sm leading-6 text-muted-foreground">
-              翻译将使用已保存的主模型和 API Key。修改模型配置后，请先保存主模型，再测试翻译连接。
-            </p>
-          )}
           {translateProviderConfig.provider === "baidu" && (
             <>
               <TextField
@@ -155,17 +158,18 @@ export function TranslationConfigPanel() {
                 placeholder="Secret Access Key"
               />
               <Disclosure title="服务区域" className="text-sm">
-              <TextField
-                label="区域代码"
-                value={translateProviderConfig.volcengineRegion}
-                onChange={(value) =>
-                  setTranslateProviderConfigState({
-                    ...translateProviderConfig,
-                    volcengineRegion: value,
-                  })
-                }
-                placeholder="cn-north-1"
-              />
+                <p className="mb-2 text-muted-foreground">用于火山翻译请求签名，通常保留默认值 cn-north-1 即可。</p>
+                <TextField
+                  label="区域代码"
+                  value={translateProviderConfig.volcengineRegion}
+                  onChange={(value) =>
+                    setTranslateProviderConfigState({
+                      ...translateProviderConfig,
+                      volcengineRegion: value,
+                    })
+                  }
+                  placeholder="cn-north-1"
+                />
               </Disclosure>
             </>
           )}
@@ -173,13 +177,13 @@ export function TranslationConfigPanel() {
       </div>
         {resetPending && <Notice>保存后将清除原有的百度和火山翻译凭据。</Notice>}
       <div className="tk-command-bar">
-        <Button onClick={saveTranslateProviderSettings} disabled={translateProviderSaving}>
+        <Button onClick={saveTranslateProviderSettings} disabled={translateProviderSaving || (!resetPending && translateProviderConfig.provider === "unconfigured")}>
           {translateProviderSaving ? "保存中..." : "保存翻译服务"}
         </Button>
         <Button
           variant="secondary"
           onClick={testCurrentTranslateProvider}
-          disabled={translateProviderTesting}
+          disabled={translateProviderTesting || translateProviderConfig.provider === "unconfigured"}
         >
           <PlugZap className={`h-4 w-4 ${translateProviderTesting ? "animate-pulse" : ""}`} />
           {translateProviderTesting ? "测试中..." : "测试连接"}

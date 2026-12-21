@@ -38,6 +38,14 @@ fn origin() -> String {
     "chrome-extension://gldmoicgbddcogkdkmmopfijlckmgifm/".into()
 }
 
+fn allowed_origins(store: Option<&str>) -> Vec<String> {
+    let mut origins = vec![origin()];
+    if let Some(id) = store.filter(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))) {
+        origins.push(format!("chrome-extension://{id}/"));
+    }
+    origins
+}
+
 pub fn register(dir: PathBuf) -> anyhow::Result<()> {
     let name = if cfg!(debug_assertions) {
         "com.tabkeep.desktop.dev"
@@ -48,7 +56,7 @@ pub fn register(dir: PathBuf) -> anyhow::Result<()> {
     let path = dir.join(format!("{name}.json"));
     let manifest = json!({
         "name": name, "description": "TabKeep", "type": "stdio",
-        "path": env::current_exe()?, "allowed_origins": [origin()]
+        "path": env::current_exe()?, "allowed_origins": allowed_origins(super::extension_setup::edge_id())
     });
     fs::write(&path, serde_json::to_vec(&manifest)?)?;
     for browser in [r"Google\Chrome", r"Microsoft\Edge"] {
@@ -67,7 +75,7 @@ struct Pair {
 }
 
 fn read_pair(mut input: impl Read, caller: &str) -> Option<Pair> {
-    if caller != origin() {
+    if !allowed_origins(super::extension_setup::edge_id()).iter().any(|value| value == caller) {
         return None;
     }
     let mut header = [0; 4];
@@ -180,6 +188,15 @@ pub fn handle_invocation() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_origin_is_explicit_and_exact() {
+        assert_eq!(allowed_origins(Some("*")), vec![origin()]);
+        assert_eq!(allowed_origins(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/")), vec![origin()]);
+        let origins = allowed_origins(Some("abcdefghijklmnopabcdefghijklmnop"));
+        assert_eq!(origins[1], "chrome-extension://abcdefghijklmnopabcdefghijklmnop/");
+        #[cfg(debug_assertions)]
+        assert_eq!(super::super::extension_setup::edge_id(), None);
+    }
     #[test]
     fn only_accept_expected_origin_and_bounded_digest() {
         let input = format!(r#"{{"browser":"edge","digest":"{}"}}"#, "a".repeat(64));

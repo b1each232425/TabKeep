@@ -45,7 +45,7 @@ class NewsSource(BaseModel):
     url: str
     title: str
     iconUrl: str | None = None
-    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "huggingface", "steam", "web_monitor"] = "rss"
+    sourceType: Literal["rss", "tieba", "xiaoheihe", "nga", "steam_forum", "coolapk", "github", "civitai", "huggingface", "steam", "web_monitor"] = "rss"
     xiaoheiheSection: Literal["news", "discount", "topic"] | None = None
     xiaoheihePlatform: Literal["pc", "switch", "psn", "xbox"] | None = None
     xiaoheiheTopicId: str | None = None
@@ -375,6 +375,7 @@ class TopicSearchProviderState(BaseModel):
 
 
 class TopicSearchResponse(BaseModel):
+    localTotal: int | None = None
     requestId: str
     query: str
     items: list[TopicSearchItem]

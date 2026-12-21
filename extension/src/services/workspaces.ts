@@ -3,7 +3,21 @@ import { checking } from "./watchTabs"
 
 type Group = { title: string; color: chrome.tabGroups.TabGroup["color"]; collapsed: boolean }
 export const cleanupGraceKey = (id: number) => "tk.workspace.grace." + id
-type Page = { title: string; url: string; active: boolean; pinned: boolean; group: number }
+type Page = { title: string; url: string; active: boolean; pinned: boolean; group: number; lastVisitedAt?: number | null }
+export const visitKey = (id: number) => "tk.page." + id
+export const seenKey = (url: string) => "tk.seen." + url
+export function browserVisit(tab: chrome.tabs.Tab & { lastAccessed?: number }) {
+  return tab.lastAccessed
+}
+
+// 创建窗口会先触发首个标签的激活事件，不能把它当成用户访问。
+const creating = new Set<Promise<chrome.windows.Window>>()
+const restoring = new Set<number>()
+export async function restoringWindow(id: number) {
+  if (restoring.has(id)) return true
+  const pending = await Promise.allSettled([...creating])
+  return pending.some(result => result.status === "fulfilled" && result.value.id === id)
+}
 export type WorkspaceWindow = { focused: boolean; groups: Group[]; tabs: Page[] }
 
 function safeUrl(value: string) {
@@ -19,6 +33,7 @@ export async function captureWindows(only?: number[]) {
   const all = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] })
   const groups = new Map((await chrome.tabGroups.query({})).map((g) => [g.id, g]))
   const windows: WorkspaceWindow[] = []
+  const tracked: { page: Page; id: number; lastAccessed?: number }[] = []
   const windowIds: number[] = []
   let skipped = 0
   for (const win of all) {
@@ -44,11 +59,19 @@ export async function captureWindows(only?: number[]) {
         pinned: tab.pinned,
         group: indexes.get(tab.groupId) ?? -1,
       })
+      tracked.push({ page: item.tabs[item.tabs.length - 1], id: tab.id, lastAccessed: browserVisit(tab) })
     }
     if (item.tabs.length) {
       windows.push(item)
       windowIds.push(win.id)
     }
+  }
+  const visits = await chrome.storage.session.get(tracked.map(t => visitKey(t.id)))
+  const seen = await chrome.storage.local.get(tracked.map(t => seenKey(t.page.url)))
+  for (const { page, id, lastAccessed } of tracked) {
+    const visit = visits[visitKey(id)]
+    const time = visit?.url === page.url ? visit.time : seen[seenKey(page.url)] ?? lastAccessed
+    if (time > 0) page.lastVisitedAt = Math.floor(time)
   }
   return { windows, skipped, windowIds }
 }
@@ -65,6 +88,7 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
   let opened = 0
   let incomplete = 0
   for (const win of windows) {
+    let restoringId: number | undefined
     try {
       // 新窗口总会激活首个标签。先把当前页放到最前面，创建后移回原位。
       const active = Math.max(
@@ -73,13 +97,17 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
       )
       const urls = win.tabs.map((t, i) => resolve(t, i === active))
       if (active) urls.unshift(...urls.splice(active, 1))
-      const created = await chrome.windows.create({
+      const creation = chrome.windows.create({
         type: "normal",
         focused: false,
         url: urls,
       })
+      creating.add(creation)
+      const created = await creation.finally(() => creating.delete(creation))
       const windowId = created.id
       if (windowId === undefined) throw new Error()
+      restoringId = windowId
+      restoring.add(windowId)
       createdIds.push(windowId)
       opened++
       if (win.focused || focus === undefined) focus = windowId
@@ -87,11 +115,21 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
       if (tabs.length !== win.tabs.length || tabs.some((t) => t.id === undefined)) throw new Error()
       const ids = tabs.map((t) => t.id!)
       const until = Date.now() + 10 * 60_000
-      await chrome.storage.session.set(Object.fromEntries(ids.map(id => [cleanupGraceKey(id), until])))
       if (active) {
         await chrome.tabs.move(ids[0], { index: active })
         ids.splice(active, 0, ids.shift()!)
       }
+      const seen = await chrome.storage.local.get(win.tabs.map(t => seenKey(t.url)))
+      const state: Record<string, unknown> = {}
+      const initial: Record<string, number> = {}
+      for (const [i, t] of win.tabs.entries()) {
+        state[cleanupGraceKey(ids[i])] = until
+        const time = Math.min(Date.now(), t.lastVisitedAt || seen[seenKey(t.url)] || Date.now())
+        state[visitKey(ids[i])] = { url: t.url, time }
+        if (!seen[seenKey(t.url)]) initial[seenKey(t.url)] = time
+      }
+      await chrome.storage.session.set(state)
+      if (Object.keys(initial).length) await chrome.storage.local.set(initial)
       for (const [i, t] of win.tabs.entries()) {
         if (t.pinned) await chrome.tabs.update(ids[i], { pinned: true })
       }
@@ -107,6 +145,8 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
       }
     } catch {
       incomplete++
+    } finally {
+      if (restoringId !== undefined) restoring.delete(restoringId)
     }
   }
   if (focus !== undefined) await chrome.windows.update(focus, { focused: true }).catch(() => undefined)

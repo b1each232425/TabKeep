@@ -21,6 +21,12 @@ class WorkspaceProtectionTests(unittest.TestCase):
                      active=i == 0, group=-1, pinned=False)
                 for i in range(size)]) for w in range(windows)]})
 
+    def test_last_visit_survives_workspace_round_trip(self) -> None:
+        snapshot = self.sample(2)
+        snapshot.windows[0].tabs[1].lastVisitedAt = 1700000000000
+        key = workspaces.change(snapshot)["id"]
+        self.assertEqual(workspaces.read(key, 1), snapshot)
+
     def test_large_drop_retains_full_version_after_rotation(self) -> None:
         key = workspaces.change(self.sample(65))["id"]
         full = self.sample(66)

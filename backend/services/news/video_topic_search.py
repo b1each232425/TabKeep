@@ -6,8 +6,10 @@ import html
 import re
 import secrets
 import time
+from collections.abc import Awaitable
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from playwright.async_api import BrowserContext, Page, Route, TimeoutError as PlaywrightTimeoutError
@@ -28,6 +30,10 @@ COMMENT_PAGE_INTERVAL_SECONDS = 0.5
 API_RESPONSE_WAIT_MS = 5_000
 BILIBILI_API_ORIGIN = "https://api.bilibili.com"
 DOUYIN_SEARCH_API_PATH = "/aweme/v1/web/general/search/single/"
+DOUYIN_COMMENT_API_PATH = "/aweme/v1/web/comment/list/"
+DOUYIN_API_ORIGIN = "https://www.douyin.com"
+DOUYIN_SIGNER_PATH = Path(__file__).with_name("vendor") / "douyin_sign.js"
+DOUYIN_ARGUS_HEADER_VALUE = "1"
 BILIBILI_WBI_MIXIN_KEY_ORDER = (
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
     27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
@@ -92,12 +98,14 @@ class VideoTopicSearchError(Exception):
         *,
         state: str = "error",
         http_status: int | None = None,
+        platform_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = " ".join(message.split())[:240]
         self.error_code = error_code[:80]
         self.state = state if state in {"error", "timeout", "login_required"} else "error"
         self.http_status = http_status
+        self.platform_code = platform_code
 
 
 def _search_url(provider: str, query: str, page_number: int) -> str:
@@ -149,10 +157,13 @@ def _search_target(provider: str, query: str, page_number: int) -> str | None:
     return target if _safe_search_url(provider, target) else None
 
 
-async def _install_platform_navigation_guard(page: Page, provider: str) -> None:
-    """只允许主框架在对应平台域名间导览，不拦截 CDN 子资源。"""
+async def _install_platform_navigation_guard(page: Page, provider: str, *, text_only: bool = False) -> None:
+    """限制主框架导航，文字搜索页无需下载封面、字体和视频。"""
     async def guard(route: Route) -> None:
         request = route.request
+        if text_only and request.resource_type in {"image", "media", "font"}:
+            await route.abort()
+            return
         if request.is_navigation_request() and request.frame == page.main_frame:
             if _safe_platform_url(provider, request.url) is None:
                 await route.abort()
@@ -544,17 +555,19 @@ async def _bilibili_api_json(
         raise VideoTopicSearchError("B 站接口响应格式无法识别。", "API_SCHEMA_ERROR", http_status=status)
     code = payload.get("code", 0)
     if code not in (None, 0, "0"):
+        numeric_code = int(code) if re.fullmatch(r"-?[0-9]{1,6}", str(code)) else None
         if str(code) == "-101":
             raise VideoTopicSearchError(
-                "B 站要求登录后才能继续。", "API_LOGIN_REQUIRED", state="login_required", http_status=status
+                "B 站要求登录后才能继续。", "API_LOGIN_REQUIRED", state="login_required", http_status=status, platform_code=numeric_code
             )
-        if str(code) in {"-412", "-352"}:
+        if str(code) in {"-412", "-352", "-429", "-403", "-509"}:
             raise VideoTopicSearchError(
                 "B 站限制了本次访问；TabKeep 不会绕过平台验证。",
                 "API_PLATFORM_LIMITED",
                 http_status=status,
+                platform_code=numeric_code,
             )
-        raise VideoTopicSearchError("B 站接口暂时未能完成请求。", "API_PLATFORM_ERROR", http_status=status)
+        raise VideoTopicSearchError("B 站接口暂时未能完成请求。", "API_PLATFORM_ERROR", http_status=status, platform_code=numeric_code)
     return status, payload
 
 
@@ -819,6 +832,33 @@ async def _search_douyin_api(
             pass
 
 
+_Result = TypeVar("_Result")
+
+
+async def timed_search_step(provider: str, request_id: str | None, stage: str, operation: Awaitable[_Result]) -> _Result:
+    """记录单步耗时，包括外层超时取消时正在等待的步骤。"""
+    if provider != "bilibili":
+        return await operation
+    started = time.perf_counter()
+    state = "completed"
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        state = "cancelled"
+        raise
+    except (PlaywrightTimeoutError, asyncio.TimeoutError):
+        state = "timeout"
+        raise
+    except Exception:
+        state = "error"
+        raise
+    finally:
+        log_topic_search_diagnostic(
+            "video_search_dom", provider=provider, request_id=request_id, stage=stage, state=state,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+
+
 async def _search_bilibili_api(
     query: str,
     page_number: int,
@@ -830,28 +870,30 @@ async def _search_bilibili_api(
         raise VideoTopicSearchError("B 站搜索地址校验失败。", "SEARCH_URL_INVALID")
     started = time.perf_counter()
     try:
-        page = await context.new_page()
+        page = await timed_search_step("bilibili", request_id, "page_create", context.new_page())
     except Exception as exc:
         raise VideoTopicSearchError("无法打开 B 站搜索页面。", "PAGE_CREATE_FAILED") from exc
     try:
-        await _install_platform_navigation_guard(page, "bilibili")
+        await _install_platform_navigation_guard(page, "bilibili", text_only=True)
         try:
-            response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
+            response = await timed_search_step("bilibili", request_id, "navigation",
+                page.goto(target_url, wait_until="domcontentloaded", timeout=9000))
         except PlaywrightTimeoutError as exc:
             raise VideoTopicSearchError("B 站搜索页面加载超时。", "PAGE_NAVIGATION_TIMEOUT", state="timeout") from exc
         except Exception as exc:
             raise VideoTopicSearchError("无法连接 B 站搜索页面。", "PAGE_NAVIGATION_FAILED") from exc
         navigation_status = response.status if response else None
-        body = await _page_body(page)
+        body = await timed_search_step("bilibili", request_id, "page_text", _page_body(page))
         access_error = _access_error("bilibili", navigation_status, page.url, body)
         if access_error is not None:
             return [], body, page.url, navigation_status
         # 匿名浏览器可直接读取公开的视频卡片，无需查询登录信息。
         try:
-            await page.locator(".bili-video-card__info--tit, .video-list .video-item").first.wait_for(timeout=3500)
+            await timed_search_step("bilibili", request_id, "wait_cards",
+                page.locator(".bili-video-card__info--tit, .video-list .video-item").first.wait_for(timeout=3500))
         except PlaywrightTimeoutError:
             pass
-        cards, _ = await _extract_video_items(page, "bilibili")
+        cards, _ = await timed_search_step("bilibili", request_id, "read_cards", _extract_video_items(page, "bilibili"))
         if cards:
             return cards, body, page.url, navigation_status
         user_agent = str(await page.evaluate("() => navigator.userAgent"))
@@ -860,8 +902,9 @@ async def _search_bilibili_api(
             "Referer": target_url,
             "User-Agent": user_agent,
         }
-        _nav_status, img_key, sub_key = await _bilibili_wbi_keys(context, headers)
-        status, payload = await _bilibili_api_json(
+        _nav_status, img_key, sub_key = await timed_search_step("bilibili", request_id, "search_metadata",
+            _bilibili_wbi_keys(context, headers))
+        status, payload = await timed_search_step("bilibili", request_id, "search_api", _bilibili_api_json(
             context,
             "/x/web-interface/wbi/search/type",
             {
@@ -875,7 +918,7 @@ async def _search_bilibili_api(
             },
             headers,
             wbi_keys=(img_key, sub_key),
-        )
+        ))
         data = payload.get("data")
         try:
             items = _extract_bilibili_api_items(data)
@@ -909,7 +952,7 @@ async def _search_bilibili_api(
         raise
     finally:
         try:
-            await page.close()
+            await timed_search_step("bilibili", request_id, "page_close", page.close())
         except Exception:
             pass
 
@@ -1078,6 +1121,91 @@ async def _extract_first_level_comments(page: Page, provider: str) -> tuple[list
     return comments, comment_node_count
 
 
+def _extract_douyin_api_comments(payload: Any) -> list[dict[str, Any]]:
+    api_error = _douyin_payload_error(payload, "抖音")
+    if api_error is not None:
+        raise api_error
+    rows = payload.get("comments")
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise VideoTopicSearchError("抖音评论接口响应格式无法识别。", "API_SCHEMA_ERROR")
+    comments: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        content = _normalize_api_text(row.get("text"), 4000)
+        if not content or content in seen:
+            continue
+        user = row.get("user") or row.get("user_info")
+        author = _normalize_api_text(user.get("nickname"), 160) if isinstance(user, dict) else ""
+        comment_id = str(row.get("cid") or index)
+        raw_like_count = row.get("digg_count")
+        if raw_like_count is None:
+            raw_like_count = row.get("like_count")
+        seen.add(content)
+        comments.append({
+            "key": f"douyin:{comment_id}",
+            "author": author or None,
+            "content": content,
+            "publishedAt": _api_timestamp(row.get("create_time")),
+            "likeCount": _api_like_count(raw_like_count),
+            "url": None,
+        })
+    return comments
+
+
+def _douyin_comment_params(video_id: str, ms_token: str, cursor: int = 0) -> dict[str, str]:
+    """按 MediaCrawler 当前 Web 评论接口顺序构造签名参数。"""
+    return {
+        "aweme_id": video_id,
+        "cursor": str(cursor),
+        "count": str(COMMENT_PAGE_SIZE),
+        "item_type": "0",
+        "device_platform": "webapp",
+        "aid": "6383",
+        "channel": "channel_pc_web",
+        "version_code": "190600",
+        "version_name": "19.6.0",
+        "update_version_code": "170400",
+        "pc_client_type": "1",
+        "cookie_enabled": "true",
+        "browser_language": "zh-CN",
+        "browser_platform": "MacIntel",
+        "browser_name": "Chrome",
+        "browser_version": "125.0.0.0",
+        "browser_online": "true",
+        "engine_name": "Blink",
+        "os_name": "Mac OS",
+        "os_version": "10.15.7",
+        "cpu_core_num": "8",
+        "device_memory": "8",
+        "engine_version": "109.0",
+        "platform": "PC",
+        "screen_width": "2560",
+        "screen_height": "1440",
+        "effective_type": "4g",
+        "round_trip_time": "50",
+        "webid": str(10**18 + secrets.randbelow(9 * 10**18)),
+        "msToken": ms_token,
+    }
+
+
+async def _douyin_uifid(context: BrowserContext) -> str | None:
+    """只在请求构造时读取 UIFID，不写入日志或持久化存储。"""
+    try:
+        cookies = await context.cookies([DOUYIN_API_ORIGIN, "https://douyin.com"])
+    except Exception:
+        return None
+    for cookie in cookies:
+        if str(cookie.get("name") or "") in {"UIFID", "UIFID_TEMP"}:
+            value = str(cookie.get("value") or "").strip()
+            if value:
+                return value
+    return None
+
+
 def _extract_bilibili_api_comments(data: Any) -> list[dict[str, Any]]:
     if not isinstance(data, dict):
         raise VideoTopicSearchError("B 站评论接口响应格式无法识别。", "API_SCHEMA_ERROR")
@@ -1124,6 +1252,228 @@ def _extract_bilibili_api_comments(data: Any) -> list[dict[str, Any]]:
     return comments
 
 
+async def _collect_douyin_api_comments(
+    video_id: str,
+    target_url: str,
+    context: BrowserContext,
+) -> list[dict[str, Any]]:
+    started = time.perf_counter()
+    try:
+        page = await context.new_page()
+    except Exception as exc:
+        raise VideoCommentCollectionError("failed", "无法打开抖音视频页面。", error_code="PAGE_CREATE_FAILED") from exc
+    body = ""
+    navigation_status: int | None = None
+    api_status: int | None = None
+    api_requested = 0
+    response_received = 0
+    comments: list[dict[str, Any]] = []
+    seen_comment_keys: set[str] = set()
+    seen_content: set[str] = set()
+
+    def diagnostics() -> dict[str, str | int | bool | None]:
+        return {
+            "host_class": "platform",
+            "http_status": api_status if api_status is not None else navigation_status,
+            "body_chars": len(body),
+            "request_count": api_requested,
+            "target_request_count": api_requested,
+            "matched_response_count": response_received,
+            "request_host_class": "platform" if api_requested else "unknown",
+        }
+
+    try:
+        await _install_platform_navigation_guard(page, "douyin")
+        try:
+            response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
+            navigation_status = response.status if response else None
+        except PlaywrightTimeoutError as exc:
+            raise VideoCommentCollectionError("failed", "抖音视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT") from exc
+        except Exception as exc:
+            raise VideoCommentCollectionError("failed", "无法连接抖音视频页面。", error_code="PAGE_NAVIGATION_FAILED") from exc
+        body = await _page_body(page)
+        access_error = _access_error("douyin", navigation_status, page.url, body)
+        if access_error is not None:
+            raise access_error
+        if (urlsplit(page.url).hostname or "").casefold() != "www.douyin.com":
+            try:
+                response = await page.goto(
+                    f"{DOUYIN_API_ORIGIN}/video/{video_id}",
+                    wait_until="domcontentloaded",
+                    timeout=SEARCH_TIMEOUT_MS,
+                )
+                navigation_status = response.status if response else navigation_status
+                body = await _page_body(page)
+            except PlaywrightTimeoutError as exc:
+                raise VideoCommentCollectionError(
+                    "failed", "抖音视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT", diagnostics=diagnostics()
+                ) from exc
+            except Exception as exc:
+                raise VideoCommentCollectionError(
+                    "failed", "无法连接抖音视频页面。", error_code="PAGE_NAVIGATION_FAILED", diagnostics=diagnostics()
+                ) from exc
+            access_error = _access_error("douyin", navigation_status, page.url, body)
+            if access_error is not None:
+                raise access_error
+
+        try:
+            browser_state = await page.evaluate(
+                """() => ({ userAgent: navigator.userAgent, msToken: localStorage.getItem('xmst') || '' })"""
+            )
+            user_agent = str(browser_state.get("userAgent") or "") if isinstance(browser_state, dict) else ""
+            ms_token = str(browser_state.get("msToken") or "") if isinstance(browser_state, dict) else ""
+            if not user_agent:
+                raise RuntimeError("browser user agent unavailable")
+            await page.add_script_tag(path=str(DOUYIN_SIGNER_PATH))
+        except Exception as exc:
+            raise VideoCommentCollectionError(
+                "failed",
+                "抖音评论请求签名未能生成。",
+                error_code="DOUYIN_SIGNER_FAILED",
+                diagnostics=diagnostics(),
+            ) from exc
+
+        request_headers = {"Accept": "application/json, text/plain, */*", "x-tt-argus": DOUYIN_ARGUS_HEADER_VALUE}
+        uifid = await _douyin_uifid(context)
+        if uifid:
+            request_headers["uifid"] = uifid
+
+        cursor = 0
+        seen_cursors = {cursor}
+        for page_index in range(COMMENT_MAX_PAGES):
+            try:
+                query_string = urlencode(_douyin_comment_params(video_id, ms_token, cursor))
+                signature = await page.evaluate(
+                    "([params, userAgent]) => window.sign_datail(params, userAgent)",
+                    [query_string, user_agent],
+                )
+                if not isinstance(signature, str) or not signature:
+                    raise RuntimeError("signature unavailable")
+            except Exception as exc:
+                error = VideoCommentCollectionError(
+                    "failed",
+                    "抖音评论请求签名未能生成。",
+                    error_code="DOUYIN_SIGNER_FAILED",
+                    diagnostics=diagnostics(),
+                )
+                raise _with_partial_liked_comments(error, comments) from exc
+
+            api_url = (
+                f"{DOUYIN_API_ORIGIN}{DOUYIN_COMMENT_API_PATH}?{query_string}"
+                f"&a_bogus={quote(signature, safe='')}"
+            )
+            api_requested += 1
+            try:
+                api_response = await asyncio.wait_for(
+                    page.evaluate(
+                        """async ({ url, headers }) => {
+                          const response = await fetch(url, {
+                            method: 'GET',
+                            credentials: 'include',
+                            cache: 'no-store',
+                            headers
+                          });
+                          let payload = null;
+                          try { payload = await response.json(); } catch (_) {}
+                          return { status: response.status, payload };
+                        }""",
+                        {"url": api_url, "headers": request_headers},
+                    ),
+                    timeout=SEARCH_TIMEOUT_MS / 1000,
+                )
+            except asyncio.TimeoutError as exc:
+                error = VideoCommentCollectionError(
+                    "failed", "抖音评论接口请求超时。", error_code="COMMENT_API_TIMEOUT", diagnostics=diagnostics()
+                )
+                raise _with_partial_liked_comments(error, comments) from exc
+            except Exception as exc:
+                error = VideoCommentCollectionError(
+                    "failed", "抖音评论接口请求未完成。", error_code="COMMENT_API_REQUEST_FAILED", diagnostics=diagnostics()
+                )
+                raise _with_partial_liked_comments(error, comments) from exc
+            if not isinstance(api_response, dict):
+                error = VideoCommentCollectionError(
+                    "failed", "抖音评论接口响应格式无法识别。", error_code="API_SCHEMA_ERROR", diagnostics=diagnostics()
+                )
+                raise _with_partial_liked_comments(error, comments)
+
+            response_received += 1
+            status = api_response.get("status")
+            api_status = status if isinstance(status, int) else None
+            http_error = _api_http_error(api_status, "抖音")
+            if http_error is not None:
+                converted = _comment_api_error("douyin", http_error, body_chars=len(body))
+                converted.diagnostics.update(diagnostics())
+                raise _with_partial_liked_comments(converted, comments)
+            try:
+                page_comments = _extract_douyin_api_comments(api_response.get("payload"))
+            except VideoTopicSearchError as exc:
+                if exc.http_status is None:
+                    exc.http_status = api_status
+                converted = _comment_api_error("douyin", exc, body_chars=len(body))
+                converted.diagnostics.update(diagnostics())
+                raise _with_partial_liked_comments(converted, comments) from exc
+
+            for comment in page_comments:
+                comment_key = str(comment.get("key") or "")
+                content = str(comment.get("content") or "")
+                if not content or comment_key in seen_comment_keys or content in seen_content:
+                    continue
+                seen_comment_keys.add(comment_key)
+                seen_content.add(content)
+                comments.append(comment)
+                if len(comments) >= COMMENT_SCAN_LIMIT:
+                    break
+
+            payload = api_response.get("payload")
+            if not isinstance(payload, dict) or len(comments) >= COMMENT_SCAN_LIMIT or not _api_has_more(payload.get("has_more")):
+                break
+            next_cursor = _api_like_count(payload.get("cursor"))
+            if next_cursor is None or next_cursor == cursor or next_cursor in seen_cursors or not page_comments:
+                break
+            cursor = next_cursor
+            seen_cursors.add(cursor)
+            if page_index + 1 < COMMENT_MAX_PAGES:
+                await asyncio.sleep(COMMENT_PAGE_INTERVAL_SECONDS)
+
+        ranked_comments = _top_liked_comments(comments)
+        _log_video_api(
+            "douyin",
+            "comment_response",
+            "completed" if ranked_comments else "empty",
+            video_id=video_id,
+            http_status=api_status,
+            comment_count=len(ranked_comments),
+            scanned_comment_count=len(comments),
+            request_count=api_requested,
+            target_request_count=api_requested,
+            matched_response_count=response_received,
+            request_host_class="platform",
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+        return ranked_comments
+    except VideoCommentCollectionError as exc:
+        _log_video_api(
+            "douyin",
+            "comment_response",
+            exc.state,
+            video_id=video_id,
+            http_status=exc.diagnostics.get("http_status") if isinstance(exc.diagnostics.get("http_status"), int) else None,
+            error_code=exc.error_code,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+            request_count=exc.diagnostics.get("request_count") if isinstance(exc.diagnostics.get("request_count"), int) else None,
+            target_request_count=exc.diagnostics.get("target_request_count") if isinstance(exc.diagnostics.get("target_request_count"), int) else None,
+            matched_response_count=exc.diagnostics.get("matched_response_count") if isinstance(exc.diagnostics.get("matched_response_count"), int) else None,
+            request_host_class=exc.diagnostics.get("request_host_class") if isinstance(exc.diagnostics.get("request_host_class"), str) else None,
+        )
+        raise
+    finally:
+        try:
+            await page.close()
+        except Exception:
+            pass
+
+
 async def _collect_bilibili_api_comments(
     video_id: str,
     target_url: str,
@@ -1161,6 +1511,7 @@ async def _collect_bilibili_api_comments(
             "User-Agent": user_agent,
         }
         try:
+            endpoint = "view"
             if api_video_id is not None and api_video_id.isdigit():
                 aid = int(api_video_id)
             elif video_id.casefold().startswith("av") and video_id[2:].isdigit():
@@ -1181,62 +1532,46 @@ async def _collect_bilibili_api_comments(
             # 公开卡片仅携带 BV 号，读取公开评论预览。账号评论由扩展独立处理。
             public_preview = not api_video_id
             if not public_preview:
+                endpoint = "nav"
                 _nav_status, img_key, sub_key = await _bilibili_wbi_keys(context, headers)
-            cursor = 0
-            seen_cursors = {cursor}
-            for page_index in range(COMMENT_MAX_PAGES):
-                request_count += 1
-                if public_preview:
-                    comment_status, comment_payload = await _bilibili_api_json(
-                        context, "/x/v2/reply", {"oid": aid, "type": 1, "sort": 2, "ps": COMMENT_PAGE_SIZE, "pn": 1}, headers,
-                    )
-                else:
-                    comment_status, comment_payload = await _bilibili_api_json(
-                        context,
-                        "/x/v2/reply/wbi/main",
-                        {"oid": aid, "mode": 3, "type": 1, "ps": COMMENT_PAGE_SIZE, "next": cursor},
-                        headers,
-                        wbi_keys=(img_key, sub_key),
-                    )
-                response_count += 1
-                comment_data = comment_payload.get("data")
-                try:
-                    page_comments = _extract_bilibili_api_comments(comment_data)
-                except VideoTopicSearchError as exc:
-                    if exc.http_status is None:
-                        exc.http_status = comment_status
-                    raise
-                for comment in page_comments:
-                    comment_key = str(comment.get("key") or "")
-                    content = str(comment.get("content") or "")
-                    if not content or comment_key in seen_comment_keys or content in seen_content:
-                        continue
-                    seen_comment_keys.add(comment_key)
-                    seen_content.add(content)
-                    comments.append(comment)
-                    if len(comments) >= COMMENT_SCAN_LIMIT:
-                        break
-
-                if public_preview:
+            endpoint = "reply"
+            request_count = 1
+            if public_preview:
+                comment_status, comment_payload = await _bilibili_api_json(
+                    context, "/x/v2/reply", {"oid": aid, "type": 1, "sort": 2, "ps": COMMENT_PAGE_SIZE, "pn": 1}, headers,
+                )
+            else:
+                comment_status, comment_payload = await _bilibili_api_json(
+                    context,
+                    "/x/v2/reply/wbi/main",
+                    {"oid": aid, "mode": 3, "type": 1, "ps": COMMENT_PAGE_SIZE, "next": 0},
+                    headers,
+                    wbi_keys=(img_key, sub_key),
+                )
+            response_count += 1
+            comment_data = comment_payload.get("data")
+            try:
+                page_comments = _extract_bilibili_api_comments(comment_data)
+            except VideoTopicSearchError as exc:
+                if exc.http_status is None:
+                    exc.http_status = comment_status
+                raise
+            for comment in page_comments:
+                comment_key = str(comment.get("key") or "")
+                content = str(comment.get("content") or "")
+                if not content or comment_key in seen_comment_keys or content in seen_content:
+                    continue
+                seen_comment_keys.add(comment_key)
+                seen_content.add(content)
+                comments.append(comment)
+                if len(comments) >= COMMENT_PAGE_SIZE:
                     break
-                cursor_info = comment_data.get("cursor") if isinstance(comment_data, dict) else None
-                if (
-                    len(comments) >= COMMENT_SCAN_LIMIT
-                    or not page_comments
-                    or not isinstance(cursor_info, dict)
-                    or _api_has_more(cursor_info.get("is_end"))
-                ):
-                    break
-                next_cursor = _api_like_count(cursor_info.get("next"))
-                if next_cursor is None or next_cursor == cursor or next_cursor in seen_cursors:
-                    break
-                cursor = next_cursor
-                seen_cursors.add(cursor)
-                if page_index + 1 < COMMENT_MAX_PAGES:
-                    await asyncio.sleep(COMMENT_PAGE_INTERVAL_SECONDS)
         except VideoTopicSearchError as exc:
             converted = _comment_api_error("bilibili", exc, body_chars=len(body))
             converted.diagnostics.update({
+                "endpoint": endpoint,
+                "channel": "public",
+                "platform_code": exc.platform_code,
                 "request_count": request_count,
                 "target_request_count": request_count,
                 "matched_response_count": response_count,
@@ -1295,6 +1630,10 @@ async def collect_video_comments(
     video_id_match = PROVIDER_VIDEO_ID_PATTERNS[provider].search(urlsplit(target_url).path)
     if video_id_match is None:
         raise VideoCommentCollectionError("failed", "视频链接格式无法识别。")
+    if provider == "douyin":
+        if not DOUYIN_SIGNER_PATH.is_file():
+            raise VideoCommentCollectionError("failed", "当前版本未包含抖音评论组件。", error_code="COMPONENT_UNAVAILABLE")
+        return await _collect_douyin_api_comments(video_id_match.group(1), target_url, context)
     if provider == "bilibili":
         api_video_id = str(video_item.get("apiVideoId") or "").strip() or None
         return await _collect_bilibili_api_comments(video_id_match.group(1), target_url, context, api_video_id)

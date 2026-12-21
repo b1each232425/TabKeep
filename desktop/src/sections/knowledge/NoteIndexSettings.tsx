@@ -12,7 +12,7 @@ type Status = {
   semantic: boolean
 }
 
-export function NoteIndexSettings({ onOpen }: { onOpen: () => void }) {
+export function NoteIndexSettings() {
   const [state, setState] = useState<Status>()
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
@@ -47,13 +47,13 @@ export function NoteIndexSettings({ onOpen }: { onOpen: () => void }) {
   }
 
   return (
-    <SettingsGroup title="智能笔记关联" actions={<Button variant="ghost" onClick={onOpen}>搜索与高级设置</Button>}>
+    <SettingsGroup title="智能笔记关联">
       <div className="tk-panel-body space-y-3">
         <div className="tk-actions-row">
           <p className="tk-muted text-sm">
             {state ? state.enabled
               ? "已收录 " + state.documents + " 篇笔记 · " + (state.pending ? "待处理 " + state.pending + " 项" : "自动同步收藏和指定目录")
-              : "已暂停，可在高级设置中启用。"
+              : "笔记同步已暂停。"
               : unavailable ? "暂时无法获取笔记状态，请检查桌面服务。" : "正在获取笔记状态…"}
           </p>
           {state?.enabled && <Button variant="secondary" disabled={busy} onClick={() => void update()}>立即同步</Button>}

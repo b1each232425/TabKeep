@@ -45,10 +45,7 @@ import { Updates, type useUpdates } from "./Updates"
 export function SettingsSection({
   updates,
   noteConfigured,
-  onKnowledge,
   initialTarget,
-  categories,
-  setCategories,
   modelConfig,
   setModelConfig,
   noteAdapter,
@@ -56,10 +53,7 @@ export function SettingsSection({
 }: {
   updates: ReturnType<typeof useUpdates>
   initialTarget?: "model-settings" | "note-settings" | "updates"
-  onKnowledge: () => void
   noteConfigured: boolean
-  categories: TabCategory[]
-  setCategories: (categories: TabCategory[]) => void
   modelConfig: ModelConfig
   setModelConfig: (config: ModelConfig) => void
   noteAdapter: NoteAdapterConfig
@@ -73,7 +67,7 @@ export function SettingsSection({
         label="设置分组"
         value={tab}
         onChange={setTab}
-        tabs={["通用", "模型与服务", "标签分组", "标签页恢复", "笔记集成", "智能归档", "网页摘要", "关于与更新"].map((label) => ({ label, value: label }))}
+        tabs={["通用", "模型与服务", "标签页恢复", "笔记集成", "网页摘要", "关于与更新"].map((label) => ({ label, value: label }))}
       >
         <div hidden={tab !== "模型与服务"} className="space-y-4">
           <div className="tk-settings-columns">
@@ -81,20 +75,15 @@ export function SettingsSection({
             <TranslationConfigPanel />
           </div>
         </div>
-        <div hidden={tab !== "标签分组"} className="space-y-4">
-          <CategoriesConfigPanel categories={categories} setCategories={setCategories} />
-          <GroupStyleSettings />
-        </div>
-        <div hidden={tab !== "智能归档"}>
-          <CollectionPanel active={tab === "智能归档"} note={noteConfigured ? noteAdapter : null} onSettings={() => setTab("笔记集成")} />
-        </div>
         <div hidden={tab !== "网页摘要"}>
           <SummarySettings modelReady={Boolean(modelConfig.enabled !== false && (modelConfig.provider === "chatgpt" ? modelConfig.chatgptAccount && modelConfig.chatgptModel : modelConfig.model.trim() && modelConfig.baseURL.trim() && modelConfig.apiKey))} onModel={() => setTab("模型与服务")} />
         </div>
         {tab === "标签页恢复" && <RestoreSettings />}
         <div hidden={tab !== "笔记集成"} className="space-y-4">
           <NotesConfigPanel active={tab === "笔记集成"} config={noteAdapter} setConfig={setNoteAdapter} />
-          {tab === "笔记集成" && <NoteIndexSettings key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook])} onOpen={onKnowledge} />}
+          {noteConfigured && <CollectionPanel active={tab === "笔记集成"} note={noteAdapter}
+            key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook, noteAdapter.defaultTargetDoc])} />}
+          {tab === "笔记集成" && <NoteIndexSettings key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook])} />}
         </div>
         <div hidden={tab !== "通用"} className="space-y-4">
           {tab === "通用" && <StartupSettings />}
@@ -259,6 +248,7 @@ function ModelApiConfigPanel({
     pending: boolean; notice: string; recent: string
   }
   const plan = draft.provider === "chatgpt"
+  const [adding, setAdding] = useState(false)
   const account = draft.chatgptAccount || ""
   const [session, setSession] = useState<PlanStatus>()
   const [models, setModels] = useState<{ id: string; name: string }[]>([])
@@ -279,7 +269,8 @@ function ModelApiConfigPanel({
         if (info.pending) timer = window.setTimeout(poll, 1200)
         else if (info.notice) setStatus(info.notice)
         else if (info.recent && info.accounts.some(a => a.id === info.recent && a.connected)) {
-          setDraft(prev => prev.chatgptAccount ? prev : { ...prev, chatgptAccount: info.recent })
+          setDraft(prev => prev.chatgptAccount && !adding ? prev : { ...prev, chatgptAccount: info.recent, chatgptModel: "" })
+          setAdding(false)
         }
       } catch (error) {
         if (!cancelled) setStatus(errorMessage(error))
@@ -287,7 +278,7 @@ function ModelApiConfigPanel({
     }
     void poll()
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [plan, revision])
+  }, [plan, revision, adding])
 
   useEffect(() => {
     setModels([])
@@ -303,13 +294,13 @@ function ModelApiConfigPanel({
     return () => { cancelled = true }
   }, [account, connected, plan, revision, session?.pending])
 
-  async function authorize(action: "login" | "logout", id: string) {
+  async function authorize(action: "login" | "logout" | "cancel", id: string) {
     setBusy(true)
     setStatus(null)
     try {
       const info = await backendRequest<PlanStatus>("POST", "/chatgpt/" + action, { account: id })
       setSession(info)
-      if (action === "login" && !id) setDraft(prev => ({ ...prev, chatgptAccount: "", chatgptModel: "" }))
+      setAdding(action === "login" && !id)
       refresh(n => n + 1)
     } catch (error) { setStatus(errorMessage(error)) }
     finally { setBusy(false) }
@@ -387,11 +378,16 @@ function ModelApiConfigPanel({
               onChange={id => setDraft({ ...draft, chatgptModel: id })} />
           </FormRow>}
           <div className="flex flex-wrap gap-2">
-            <Button disabled={blocked} onClick={() => void authorize("login", account)}>
-              {session?.pending ? "请在浏览器中完成授权…" : account ? "重新登录" : "使用 ChatGPT 登录"}
-            </Button>
-            {account && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("login", "")}>添加账号</Button>}
-            {connected && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("logout", account)}>退出登录</Button>}
+            {session?.pending ? <>
+              <p className="w-full text-sm text-muted-foreground">正在等待浏览器授权。如果已关闭授权页，请取消后重新登录。</p>
+              <Button disabled={busy || saving} onClick={() => void authorize("cancel", "")}>取消授权</Button>
+            </> : <>
+              <Button disabled={blocked} onClick={() => void authorize("login", account)}>
+                {account ? "重新登录" : "使用 ChatGPT 登录"}
+              </Button>
+              {account && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("login", "")}>添加账号</Button>}
+              {connected && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("logout", account)}>退出登录</Button>}
+            </>}
             <Button variant="ghost" disabled={busy || saving} onClick={() => { setStatus(null); refresh(n => n + 1) }}>刷新</Button>
             <Button variant="ghost" onClick={() => void invoke("open_external_target", {
               target: "https://chatgpt.com/settings/usage"
@@ -461,6 +457,18 @@ function ModelApiConfigPanel({
         </Button>
       </div>
     </SettingsGroup>
+  )
+}
+
+export function TabGroupingSettings(props: {
+  categories: TabCategory[]
+  setCategories: (categories: TabCategory[]) => void
+}) {
+  return (
+    <div className="tk-preferences space-y-4 [&_.tk-field]:block">
+      <CategoriesConfigPanel {...props} />
+      <GroupStyleSettings />
+    </div>
   )
 }
 

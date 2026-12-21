@@ -68,7 +68,7 @@ export function ConnectionPanel({ onHistory, onRefresh }: {
     <details>
       <summary className="cursor-pointer py-1 font-medium">连接与隐私 · {data ? connected ? "扩展已连接" : "扩展未连接" : "暂未确认连接"}</summary>
       <div className="space-y-3 py-2">
-        {data && !connected && <p>在 Chrome 或 Edge 打开 TabKeep 扩展，点击「连接桌面端」即可。只有扩展显示备用配对码时，才需要在这里确认。</p>}
+        {data && !connected && <p>请在浏览器中打开 TabKeep 扩展，点击「连接桌面端」。</p>}
         {connected && <p>初次使用可用两个普通网页建组，在「标签管理 → 标签归档」试试收纳和恢复。收纳会关闭组内标签页。</p>}
         {data?.legacy && <p>旧版扩展已连接，正在使用原有授权。</p>}
         {data?.browsers.map(b => <div className="flex items-center gap-3" key={b.id}>

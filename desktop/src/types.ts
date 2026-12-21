@@ -1022,7 +1022,7 @@ export interface TranslateResponse {
   detail?: string
 }
 
-export type TranslateProvider = "openai_compatible" | "baidu" | "volcengine"
+export type TranslateProvider = "unconfigured" | "baidu" | "volcengine"
 
 export interface TranslateProviderConfig {
   provider: TranslateProvider
@@ -1213,7 +1213,7 @@ export interface NewsSource {
   url: string
   title: string
   iconUrl?: string | null
-  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai" | "huggingface" | "steam" | "web_monitor"
+  sourceType: "rss" | "tieba" | "xiaoheihe" | "nga" | "steam_forum" | "coolapk" | "github" | "civitai" | "huggingface" | "steam" | "web_monitor"
   xiaoheiheSection?: "news" | "discount" | "topic" | null
   xiaoheihePlatform?: "pc" | "switch" | "psn" | "xbox" | null
   xiaoheiheTopicId?: string | null
