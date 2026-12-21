@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog"
 import { listen } from "@tauri-apps/api/event"
 import {
   Bell,
-  Check,
+  ChevronDown,
   FileDown,
   FileUp,
+  Folder,
   FolderPlus,
-  Pencil,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pin,
   Plus,
   Quote,
   RefreshCw,
@@ -32,7 +35,7 @@ import {
   renameStickyNoteCategory,
 } from "../api"
 import { listStickyNoteTiles, toggleStickyNoteTile } from "../api/stickyNotes"
-import { Button, Notice } from "../components/primitives"
+import { Button, ConfirmDialog, Notice, SplitPane, ContextMenu, EditableText } from "../components"
 import type { StickyNote } from "../types"
 import { StickyNoteEditor } from "./stickyNotes/StickyNoteEditor"
 import {
@@ -53,10 +56,15 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   const [categories, setCategories] = useState<string[]>([])
   const [activeCategory, setActiveCategory] = useState("all")
   const [newCategory, setNewCategory] = useState("")
+  const [categoryOpen, setCategoryOpen] = useState(false)
+  const [categoryToDelete, setCategoryToDelete] = useState<string | null>(null)
+  const [listHidden, setListHidden] = useState(false)
+  const categoryRoot = useRef<HTMLDivElement>(null)
+  const categoryTrigger = useRef<HTMLButtonElement>(null)
+  const [pinnedOnly, setPinnedOnly] = useState(false)
   const [categoryCreating, setCategoryCreating] = useState(false)
   const [categoryError, setCategoryError] = useState("")
-  const [editingCategory, setEditingCategory] = useState<string | null>(null)
-  const [editingCategoryName, setEditingCategoryName] = useState("")
+
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState("")
   const [poetryRefreshing, setPoetryRefreshing] = useState(false)
@@ -65,15 +73,10 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const [loaded, loadedCategories] = await Promise.all([
-        listStickyNotes(),
-        listStickyNoteCategories(),
-      ])
+      const [loaded, loadedCategories] = await Promise.all([listStickyNotes(), listStickyNoteCategories()])
       setNotes(loaded)
       setCategories(loadedCategories)
-      setSelectedId((current) =>
-        loaded.some((note) => note.id === current) ? current : loaded[0]?.id || "",
-      )
+      setSelectedId((current) => (loaded.some((note) => note.id === current) ? current : loaded[0]?.id || ""))
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
     } finally {
@@ -86,7 +89,12 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   }, [refresh])
 
   useEffect(() => {
-    if (reminderFocusKey > 0) setActiveCategory(REMINDER_FILTER)
+    if (reminderFocusKey > 0) {
+      setPinnedOnly(false)
+      setQuery("")
+      setListHidden(false)
+      setActiveCategory(REMINDER_FILTER)
+    }
   }, [reminderFocusKey])
 
   useEffect(() => {
@@ -102,21 +110,23 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
         else next.delete(noteId)
         return next
       })
-    }).then((value) => {
-      if (disposed) value()
-      else {
-        unlisten = value
-        void listStickyNoteTiles()
-          .then((ids) => {
-            if (!disposed) setOpenTileIds(new Set(ids))
-          })
-          .catch((err) => {
-            setStatus(err instanceof Error ? err.message : String(err))
-          })
-      }
-    }).catch((err) => {
-      setStatus(err instanceof Error ? err.message : String(err))
     })
+      .then((value) => {
+        if (disposed) value()
+        else {
+          unlisten = value
+          void listStickyNoteTiles()
+            .then((ids) => {
+              if (!disposed) setOpenTileIds(new Set(ids))
+            })
+            .catch((err) => {
+              setStatus(err instanceof Error ? err.message : String(err))
+            })
+        }
+      })
+      .catch((err) => {
+        setStatus(err instanceof Error ? err.message : String(err))
+      })
 
     return () => {
       disposed = true
@@ -130,21 +140,36 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
 
     listen("sticky-notes-changed", () => {
       void refresh()
-    }).then((value) => {
-      if (disposed) {
-        value()
-      } else {
-        unlisten = value
-      }
-    }).catch((err) => {
-      setStatus(err instanceof Error ? err.message : String(err))
     })
+      .then((value) => {
+        if (disposed) {
+          value()
+        } else {
+          unlisten = value
+        }
+      })
+      .catch((err) => {
+        setStatus(err instanceof Error ? err.message : String(err))
+      })
 
     return () => {
       disposed = true
       unlisten?.()
     }
   }, [refresh])
+
+  useEffect(() => {
+    if (!categoryOpen) return
+    const closeOutside = (event: Event) => {
+      if (!categoryRoot.current?.contains(event.target as Node)) setCategoryOpen(false)
+    }
+    document.addEventListener("pointerdown", closeOutside)
+    document.addEventListener("focusin", closeOutside)
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside)
+      document.removeEventListener("focusin", closeOutside)
+    }
+  }, [categoryOpen])
 
   const filteredNotes = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -155,18 +180,32 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
           ? Boolean(note.reminder && note.reminder.status !== "completed")
           : false) ||
         (activeCategory === "" ? !note.category : note.category === activeCategory)
-      if (!categoryMatched) return false
+      if (!categoryMatched || (pinnedOnly && !note.pinned)) return false
       return !needle || searchableStickyText(note).includes(needle)
     })
-  }, [activeCategory, notes, query])
+  }, [activeCategory, notes, query, pinnedOnly])
 
   const selectedNote = filteredNotes.find((note) => note.id === selectedId) ?? filteredNotes[0] ?? null
+
+  const categorySelected = activeCategory !== "all" && activeCategory !== REMINDER_FILTER
+  const categoryLabel = categorySelected ? activeCategory || "未分类" : "分类"
+  const reminderCount = notes.filter((note) => note.reminder && note.reminder.status !== "completed").length
+  const filtered = pinnedOnly || query.trim() || activeCategory !== "all"
+
+  const selectCategory = (category: string) => {
+    setActiveCategory(category)
+    setCategoryOpen(false)
+    categoryTrigger.current?.focus()
+  }
 
   const createNote = async () => {
     try {
       const note = await createStickyNoteWindow()
       setNotes((current) => sortNotes([note, ...current.filter((item) => item.id !== note.id)]))
       setSelectedId(note.id)
+      setQuery("")
+      setPinnedOnly(false)
+      setActiveCategory("all")
       setStatus("已创建并打开便签")
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
@@ -186,7 +225,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
       const updatedCategories = await createStickyNoteCategory(name)
       setCategories(updatedCategories)
       setNewCategory("")
-      setActiveCategory(name)
+      selectCategory(name)
       setStatus("分类已创建")
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -197,25 +236,11 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
     }
   }
 
-  const startRenameCategory = (category: string) => {
-    setEditingCategory(category)
-    setEditingCategoryName(category)
-  }
-
-  const commitRenameCategory = async () => {
-    if (!editingCategory) return
-    const name = editingCategoryName.trim()
-    if (!name) return
-    try {
-      await renameStickyNoteCategory(editingCategory, name)
-      setActiveCategory((current) => (current === editingCategory ? name : current))
-      setEditingCategory(null)
-      setEditingCategoryName("")
-      setStatus("分类已重命名")
-      await refresh()
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : String(err))
-    }
+  const commitRenameCategory = async (category: string, name: string) => {
+    await renameStickyNoteCategory(category, name)
+    setActiveCategory((current) => (current === category ? name : current))
+    setStatus("分类已重命名")
+    await refresh()
   }
 
   const removeCategory = async (category: string) => {
@@ -308,10 +333,13 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
       const path = Array.isArray(selected) ? selected[0] : selected
       if (!path) return
 
-      const category = activeCategory === "all" ? "" : activeCategory
+      const category = categorySelected ? activeCategory : ""
       const note = await importStickyNoteMarkdown(path, category)
       setNotes((current) => sortNotes([note, ...current.filter((item) => item.id !== note.id)]))
       setSelectedId(note.id)
+      setQuery("")
+      setPinnedOnly(false)
+      if (!categorySelected) setActiveCategory("all")
       setStatus("Markdown 已导入为便签")
       await refresh()
     } catch (err) {
@@ -319,16 +347,15 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
     }
   }
 
-  const exportMarkdown = async () => {
-    if (!selectedNote) return
+  const exportMarkdown = async (note: StickyNote) => {
     try {
       const path = await saveDialog({
-        defaultPath: `${suggestMarkdownFileName(selectedNote)}.md`,
+        defaultPath: `${suggestMarkdownFileName(note)}.md`,
         filters: [{ name: "Markdown", extensions: ["md"] }],
       })
       if (!path) return
 
-      await exportStickyNoteMarkdown(selectedNote.id, path)
+      await exportStickyNoteMarkdown(note.id, path)
       setStatus("便签及图片附件已导出")
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
@@ -336,183 +363,312 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   }
 
   return (
-    <div className="space-y-5">
-      <section className="tk-page-hero tk-sticky-hero">
-        <div>
+    <div className="tk-sticky-page">
+      <header className="tk-sticky-hero">
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            className="w-8 !px-0"
+            aria-label={listHidden ? "展开便签列表" : "收起便签列表"}
+            title={listHidden ? "展开便签列表" : "收起便签列表"}
+            aria-expanded={!listHidden}
+            aria-controls="sticky-note-sidebar"
+            onClick={() => setListHidden(!listHidden)}
+          >
+            {listHidden ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </Button>
           <h1 className="tk-page-title">便签</h1>
-          <p className="tk-page-subtitle">随手记</p>
+          <span className="text-sm text-slate-500" aria-live="polite">
+            {filtered ? `${filteredNotes.length} / ${notes.length}` : notes.length} 条
+          </span>
         </div>
-        <div className="tk-sticky-hero-actions">
-          <span className="tk-sticky-count-badge">{notes.length} 条</span>
-          <Button className="tk-sticky-create-button" onClick={createNote}>
+        <div className="flex flex-wrap items-center gap-1">
+          <Button variant="ghost" onClick={importMarkdown} title="导入 Markdown 文件">
+            <FileUp className="h-4 w-4" />
+            导入
+          </Button>
+          <Button
+            variant="ghost"
+            onClick={() => selectedNote && void exportMarkdown(selectedNote)}
+            disabled={!selectedNote}
+            title="导出当前便签为 Markdown 文件"
+          >
+            <FileDown className="h-4 w-4" />
+            导出
+          </Button>
+          <Button className="ml-2" onClick={createNote}>
             <Plus className="h-4 w-4" />
             新建便签
           </Button>
         </div>
-      </section>
+      </header>
 
-      {status && <Notice>{status}</Notice>}
+      {status && (
+        <Notice
+          className="shrink-0"
+          action={
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setStatus("")}
+              className="rounded p-1 hover:bg-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          }
+        >
+          {status}
+        </Notice>
+      )}
 
-      <section className="tk-sticky-workspace">
-        <aside className="tk-sticky-sidebar-panel">
-          <div className="tk-sticky-search">
-            <Search className="h-4 w-4 text-slate-400" />
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索标题或正文"
-            />
-          </div>
-          <div className="tk-sticky-category-panel">
-            <form
-              className="tk-sticky-category-actions"
-              onSubmit={(event) => {
-                event.preventDefault()
-                void addCategory()
-              }}>
+      <SplitPane
+        className="tk-sticky-workspace"
+        label="便签列表宽度"
+        initial={32}
+        min={24}
+        max={50}
+        hidden={listHidden}
+        first={
+          <aside
+            id="sticky-note-sidebar"
+            className="tk-sticky-sidebar-panel"
+            aria-label="便签列表"
+            hidden={listHidden}
+          >
+            <div className="tk-sticky-search">
+              <Search className="h-4 w-4 text-slate-500" />
               <input
-                value={newCategory}
-                onChange={(event) => {
-                  setNewCategory(event.target.value)
-                  if (categoryError) setCategoryError("")
+                type="search"
+                value={query}
+                aria-label="搜索便签标题、正文或分类"
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && !event.nativeEvent.isComposing) setQuery("")
                 }}
-                placeholder="新分类"
-                aria-label="新分类名称"
+                placeholder="搜索便签"
               />
               <button
-                className="tk-icon-button"
-                type="submit"
-                title="新建分类"
-                aria-label="新建分类"
-                disabled={!newCategory.trim() || categoryCreating}>
-                {categoryCreating
-                  ? <RefreshCw className="h-4 w-4 animate-spin" />
-                  : <FolderPlus className="h-4 w-4" />}
+                type="button"
+                aria-pressed={pinnedOnly}
+                aria-label="仅看置顶"
+                title="仅看置顶"
+                onClick={() => setPinnedOnly(!pinnedOnly)}
+              >
+                <Pin size={15} />
               </button>
-            </form>
-            {categoryError && <p className="tk-sticky-category-error">{categoryError}</p>}
-            <div className="tk-sticky-category-flow">
+            </div>
+            <div className="tk-sticky-filters" role="group" aria-label="筛选便签">
               <button
                 type="button"
-                className={`tk-sticky-category-item ${activeCategory === "all" ? "tk-sticky-category-item-active" : ""}`}
-                onClick={() => setActiveCategory("all")}>
+                aria-pressed={activeCategory === "all"}
+                onClick={() => setActiveCategory("all")}
+              >
                 全部
-                <span>{notes.length}</span>
               </button>
               <button
                 type="button"
-                className={`tk-sticky-category-item ${activeCategory === "" ? "tk-sticky-category-item-active" : ""}`}
-                onClick={() => setActiveCategory("")}>
-                未分类
-                <span>{notes.filter((note) => !note.category).length}</span>
+                aria-pressed={activeCategory === REMINDER_FILTER}
+                onClick={() => setActiveCategory(REMINDER_FILTER)}
+              >
+                <Bell className="h-3.5 w-3.5" />
+                提醒 {reminderCount}
               </button>
-              <button
-                type="button"
-                className={`tk-sticky-category-item ${activeCategory === REMINDER_FILTER ? "tk-sticky-category-item-active" : ""}`}
-                onClick={() => setActiveCategory(REMINDER_FILTER)}>
-                提醒
-                <span>
-                  {notes.filter((note) => note.reminder && note.reminder.status !== "completed").length}
-                </span>
-              </button>
-              {categories.map((category) => (
-                <div key={category} className="tk-sticky-category-row">
-                  {editingCategory === category ? (
-                    <>
+              <div
+                ref={categoryRoot}
+                className="min-w-0 flex-1"
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape" || event.nativeEvent.isComposing) return
+                  setCategoryOpen(false)
+                  categoryTrigger.current?.focus()
+                }}
+              >
+                <button
+                  type="button"
+                  ref={categoryTrigger}
+                  title={categorySelected ? categoryLabel : "筛选和管理分类"}
+                  aria-expanded={categoryOpen}
+                  aria-pressed={categorySelected}
+                  onClick={() => {
+                    setCategoryError("")
+                    setCategoryOpen(!categoryOpen)
+                  }}
+                >
+                  <span className="truncate">{categoryLabel}</span>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                </button>
+                {categoryOpen && (
+                  <div className="tk-sticky-category-panel">
+                    <form
+                      className="tk-sticky-category-actions"
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        void addCategory()
+                      }}
+                    >
                       <input
-                        value={editingCategoryName}
-                        onChange={(event) => setEditingCategoryName(event.target.value)}
-                        onKeyDown={(event) => event.key === "Enter" && commitRenameCategory()}
-                        autoFocus
+                        value={newCategory}
+                        onChange={(event) => {
+                          setNewCategory(event.target.value)
+                          if (categoryError) setCategoryError("")
+                        }}
+                        placeholder="新分类名称"
+                        aria-label="新分类名称"
                       />
-                      <button className="tk-icon-button" type="button" title="保存" onClick={commitRenameCategory}>
-                        <Check className="h-4 w-4" />
-                      </button>
-                      <button className="tk-icon-button" type="button" title="取消" onClick={() => setEditingCategory(null)}>
-                        <X className="h-4 w-4" />
-                      </button>
-                    </>
-                  ) : (
-                    <>
                       <button
-                        type="button"
-                        title={category}
-                        className={`tk-sticky-category-item ${activeCategory === category ? "tk-sticky-category-item-active" : ""}`}
-                        onClick={() => setActiveCategory(category)}>
-                        {formatCategoryLabel(category)}
-                        <span>{notes.filter((note) => note.category === category).length}</span>
+                        type="submit"
+                        title="新建分类"
+                        aria-label="新建分类"
+                        disabled={!newCategory.trim() || categoryCreating}
+                      >
+                        {categoryCreating ? (
+                          <RefreshCw className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <FolderPlus className="h-4 w-4" />
+                        )}
                       </button>
-                      <button className="tk-icon-button" type="button" title="重命名" onClick={() => startRenameCategory(category)}>
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                      <button className="tk-icon-button tk-icon-button-danger" type="button" title="删除分类" onClick={() => removeCategory(category)}>
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </>
-                  )}
-                </div>
+                    </form>
+                    {categoryError && (
+                      <p role="alert" className="px-2 text-xs text-rose-700">
+                        {categoryError}
+                      </p>
+                    )}
+                    {["", ...categories].map((category) => (
+                      <div key={category} className="tk-sticky-category-row">
+                        {category ? (
+                          <>
+                            <EditableText
+                              value={category}
+                              label={"重命名分类 " + category}
+                              onSave={(name) => commitRenameCategory(category, name)}
+                            >
+                              <button
+                                type="button"
+                                title={category || "未分类"}
+                                className="tk-sticky-category-item"
+                                aria-pressed={category === activeCategory}
+                                onClick={() => selectCategory(category)}
+                              >
+                                <Folder className="h-3.5 w-3.5 shrink-0" />
+                                <span className="flex-1 truncate text-left">{category || "未分类"}</span>
+                                {notes.filter((note) => (note.category || "") === category).length}
+                              </button>
+                            </EditableText>
+                            <button
+                              type="button"
+                              title="删除分类"
+                              aria-label={`删除分类 ${category}`}
+                              onClick={() => {
+                                setCategoryOpen(false)
+                                categoryTrigger.current?.focus()
+                                setCategoryToDelete(category)
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            title={category || "未分类"}
+                            className="tk-sticky-category-item"
+                            aria-pressed={category === activeCategory}
+                            onClick={() => selectCategory(category)}
+                          >
+                            <Folder className="h-3.5 w-3.5 shrink-0" />
+                            <span className="flex-1 truncate text-left">{category || "未分类"}</span>
+                            {notes.filter((note) => (note.category || "") === category).length}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="tk-sticky-list">
+              {filteredNotes.map((note) => (
+                <ContextMenu
+                  key={note.id}
+                  className="tk-sticky-list-item"
+                  label={stickyNoteTitle(note)}
+                  accent={note.color}
+                  current={selectedNote?.id === note.id}
+                  onActivate={() => setSelectedId(note.id)}
+                  items={[
+                    { label: "打开小窗", onSelect: () => void openNoteWindow(note) },
+                    {
+                      label: openTileIds.has(note.id) ? "取消磁贴" : "钉为磁贴",
+                      onSelect: () => void toggleTile(note),
+                    },
+                    { label: "导出 Markdown", onSelect: () => void exportMarkdown(note) },
+                  ]}
+                >
+                  <span className="tk-sticky-list-title">
+                    {note.systemKind === "dailyPoetry" ? (
+                      <Quote className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      note.pinned && <Pin className="h-3.5 w-3.5 shrink-0" aria-label="已置顶" />
+                    )}
+                    <span className="truncate" title={stickyNoteTitle(note)}>
+                      {stickyNoteTitle(note)}
+                    </span>
+                  </span>
+                  <span className="tk-sticky-list-preview">
+                    {stickyNotePreview(note.content).replace(/^>\s+/, "")}
+                  </span>
+                  <span className="tk-sticky-list-meta">
+                    <time dateTime={note.updatedAt}>{formatStickyNoteTime(note.updatedAt)}</time>
+                    {note.category && (
+                      <span className="truncate" title={note.category}>
+                        {note.category}
+                      </span>
+                    )}
+                    {note.reminder && note.reminder.status !== "completed" && (
+                      <span
+                        className={
+                          stickyReminderIsOverdue(note.reminder)
+                            ? "tk-sticky-reminder-overdue"
+                            : "text-sky-800"
+                        }
+                      >
+                        <Bell className="h-3 w-3" />
+                        {stickyReminderIsOverdue(note.reminder)
+                          ? "已到期"
+                          : formatStickyReminderTime(note.reminder.dueAt)}
+                      </span>
+                    )}
+                  </span>
+                </ContextMenu>
               ))}
             </div>
-          </div>
-          <div className="tk-sticky-list">
-            {filteredNotes.map((note) => (
-              <button
-                key={note.id}
-                className={`tk-sticky-list-item ${note.reminder && note.reminder.status !== "completed" ? "tk-sticky-list-item-with-reminder" : ""} ${selectedNote?.id === note.id ? "tk-sticky-list-item-active" : ""}`}
-                type="button"
-                onClick={() => setSelectedId(note.id)}>
-                <span className="tk-sticky-list-color" />
-                <span className="min-w-0 flex-1">
-                  <span className="tk-sticky-list-title">
-                    {note.systemKind === "dailyPoetry"
-                      ? <Quote className="h-3.5 w-3.5 text-blue-600" />
-                      : note.pinned && <StickyNoteIcon className="h-3.5 w-3.5 text-blue-600" />}
-                    {stickyNoteTitle(note)}
-                  </span>
-                  <span className="tk-sticky-list-preview">{stickyNotePreview(note.content)}</span>
-                </span>
-                {note.category && <span className="tk-sticky-list-category">{note.category}</span>}
-                {note.reminder && note.reminder.status !== "completed" && (
-                  <span
-                    className={`tk-sticky-list-reminder ${stickyReminderIsOverdue(note.reminder) ? "tk-sticky-list-reminder-overdue" : ""}`}>
-                    <Bell className="h-3 w-3" />
-                    {stickyReminderIsOverdue(note.reminder)
-                      ? "已到期"
-                      : formatStickyReminderTime(note.reminder.dueAt)}
-                  </span>
-                )}
-                <span className="tk-sticky-list-time">{formatStickyNoteTime(note.updatedAt)}</span>
-              </button>
-            ))}
-          </div>
-          <div className="tk-sticky-import-export">
-            <div>
-              <span>Markdown 文件</span>
-              <p>导入或导出当前便签。</p>
-            </div>
-            <Button variant="secondary" onClick={importMarkdown}>
-              <FileUp className="h-4 w-4" />
-              选择并导入
-            </Button>
-            <Button variant="secondary" onClick={exportMarkdown} disabled={!selectedNote}>
-              <FileDown className="h-4 w-4" />
-              另存为
-            </Button>
-          </div>
-        </aside>
+          </aside>
+        }
+      >
+        <ConfirmDialog
+          open={categoryToDelete !== null}
+          title="删除分类？"
+          description={`「${categoryToDelete}」下的便签将移到未分类。`}
+          confirmLabel="删除分类"
+          onCancel={() => setCategoryToDelete(null)}
+          onConfirm={() => {
+            if (categoryToDelete) void removeCategory(categoryToDelete)
+            setCategoryToDelete(null)
+          }}
+        />
 
-        <main className="tk-sticky-main-panel">
+        <section className="tk-sticky-main-panel" aria-label="便签内容">
           {selectedNote ? (
             <>
               {selectedNote.systemKind === "dailyPoetry" && (
                 <div className="tk-sticky-main-header">
-                  <h2 className="tk-panel-title">{stickyNoteTitle(selectedNote)}</h2>
-                  <div className="tk-sticky-main-actions">
-                    <Button variant="secondary" onClick={refreshPoetry} disabled={poetryRefreshing}>
-                      <RefreshCw className={`h-4 w-4 ${poetryRefreshing ? "animate-spin" : ""}`} />
-                      {poetryRefreshing ? "正在寻诗" : "换一句"}
-                    </Button>
-                  </div>
+                  <h2 className="flex items-center gap-2 font-semibold text-slate-800">
+                    <Quote className="h-4 w-4 text-sky-700" />
+                    {stickyNoteTitle(selectedNote)}
+                  </h2>
+                  <Button variant="ghost" onClick={refreshPoetry} disabled={poetryRefreshing}>
+                    <RefreshCw className={`h-4 w-4 ${poetryRefreshing ? "animate-spin" : ""}`} />
+                    {poetryRefreshing ? "正在寻诗" : "换一句"}
+                  </Button>
                 </div>
               )}
               <StickyNoteEditor
@@ -520,9 +676,11 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
                 categories={categories}
                 onSaved={updateNote}
                 onCategoryChange={moveSelectedCategory}
-                onDelete={selectedNote.systemKind === "dailyPoetry"
-                  ? undefined
-                  : (note) => deleteNote(note, { rethrow: true })}
+                onDelete={
+                  selectedNote.systemKind === "dailyPoetry"
+                    ? undefined
+                    : (note) => deleteNote(note, { rethrow: true })
+                }
                 onOpenWindow={openNoteWindow}
                 onToggleTile={toggleTile}
                 tileOpen={openTileIds.has(selectedNote.id)}
@@ -531,15 +689,41 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
           ) : (
             <div className="tk-sticky-empty">
               <StickyNoteIcon className="h-8 w-8 text-slate-400" />
-              <p>还没有便签</p>
-              <Button onClick={createNote}>
-                <Plus className="h-4 w-4" />
-                新建第一条
-              </Button>
+              <p>
+                {loading
+                  ? "正在加载便签…"
+                  : query.trim()
+                    ? "没有匹配的便签"
+                    : pinnedOnly
+                      ? "没有符合条件的置顶便签"
+                      : activeCategory === REMINDER_FILTER
+                        ? "暂无待处理的提醒"
+                        : categorySelected
+                          ? "此分类下还没有便签"
+                          : "还没有便签"}
+              </p>
+              {!loading &&
+                (filtered ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setPinnedOnly(false)
+                      setQuery("")
+                      setActiveCategory("all")
+                    }}
+                  >
+                    查看全部便签
+                  </Button>
+                ) : (
+                  <Button onClick={createNote}>
+                    <Plus className="h-4 w-4" />
+                    新建第一条
+                  </Button>
+                ))}
             </div>
           )}
-        </main>
-      </section>
+        </section>
+      </SplitPane>
     </div>
   )
 }
@@ -558,9 +742,4 @@ function suggestMarkdownFileName(note: StickyNote): string {
     .replace(/\s+/g, " ")
     .trim()
   return name || "sticky-note"
-}
-
-function formatCategoryLabel(category: string): string {
-  const chars = Array.from(category)
-  return chars.length > 8 ? `${chars.slice(0, 8).join("")}...` : category
 }

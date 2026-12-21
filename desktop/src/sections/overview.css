@@ -1,0 +1,45 @@
+.tk-home-work.tk-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px;
+  background: #f4f9ff;
+  border-color: #d3e6f7;
+}
+.tk-home-work h2 { color: var(--ui-ink); }
+.tk-home-work p { margin-bottom: 4px; }
+.tk-home-counts {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.4fr;
+  gap: 8px;
+}
+.tk-home-counts dt { font-size: 13px; color: #526984; }
+.tk-home-counts dd { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tk-home-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+  text-align: left;
+  gap: 8px;
+  align-items: center;
+  padding: 8px;
+  font-size: 14px;
+  color: var(--ui-ink);
+  border-radius: 6px;
+}
+.tk-home-row span:nth-child(2) { max-width: 110px; }
+.tk-home-row svg { color: #758ca2; }
+.tk-home-row:hover, .tk-home-row:focus-visible {
+  background: var(--ui-hover);
+  color: var(--ui-accent);
+}
+@container workspace (max-width: 430px) {
+  .tk-home-row span:nth-child(2) { display: none; }
+  .tk-home-row { grid-template-columns: minmax(0, 1fr) auto; }
+}
+@container workspace (max-width: 325px) {
+  .tk-dashboard-links, .tk-home-counts { grid-template-columns: 1fr; }
+  .tk-home-counts div { display: flex; align-items: center; justify-content: space-between; }
+  .tk-home-counts dd { font-size: 15px; }
+}

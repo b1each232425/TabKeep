@@ -1,27 +1,52 @@
 import { useEffect, useState } from "react"
-import { Keyboard, Pencil, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react"
+import { invoke } from "@tauri-apps/api/core"
+import "./settings.css"
+import { Pencil, Plus, RotateCcw, Trash2 } from "lucide-react"
+import { GroupPreview } from "./GroupPreview"
 
 import {
+  BackendRequestError,
   DEFAULT_MODEL_CONFIG,
   backendRequest,
   getStickyNoteShortcutConfig,
+  getKnowledgeConfig,
+  DEFAULT_KNOWLEDGE_CONFIG,
   setStickyNoteShortcutConfig,
   syncConfigToBackend,
 } from "../api"
 import type {
-  ClassifyResponse,
   ModelConfig,
   NoteAdapterConfig,
   StickyShortcutConfig,
   TabCategory,
-  TabData,
 } from "../types"
-import { Button, Notice } from "../components/primitives"
+import {
+  SelectMenu,
+  Button,
+  Notice,
+  Switch,
+  TextField,
+  ShortcutRecorder,
+  PageHeader,
+  Tabs,
+  SettingsGroup,
+  FormRow,
+} from "../components"
 import { errorMessage } from "../lib/errors"
+import { ModelExamples } from "./ModelExamples"
+import { TranslationConfigPanel } from "./TranslationConfigPanel"
 import { NotesConfigPanel } from "./NotesSection"
+import { RestoreSettings } from "./RestoreSettings"
+import { NoteIndexSettings } from "./knowledge/NoteIndexSettings"
+import { SummarySettings, GroupStyleSettings } from "./BrowserPreferences"
+import { CollectionPanel } from "./CollectionPanel"
+import { Updates, type useUpdates } from "./Updates"
 
 export function SettingsSection({
-  tabs,
+  updates,
+  noteConfigured,
+  onKnowledge,
+  initialTarget,
   categories,
   setCategories,
   modelConfig,
@@ -29,7 +54,10 @@ export function SettingsSection({
   noteAdapter,
   setNoteAdapter,
 }: {
-  tabs: TabData[]
+  updates: ReturnType<typeof useUpdates>
+  initialTarget?: "model-settings" | "note-settings" | "updates"
+  onKnowledge: () => void
+  noteConfigured: boolean
   categories: TabCategory[]
   setCategories: (categories: TabCategory[]) => void
   modelConfig: ModelConfig
@@ -37,30 +65,75 @@ export function SettingsSection({
   noteAdapter: NoteAdapterConfig
   setNoteAdapter: (config: NoteAdapterConfig) => void
 }) {
+  const [tab, setTab] = useState(initialTarget === "updates" ? "关于与更新" : initialTarget === "note-settings" ? "笔记集成" : "模型与服务")
   return (
-    <div className="space-y-5">
-      <header className="tk-topbar">
-        <div>
-          <h1 className="tk-page-title">设置</h1>
-          <p className="tk-page-subtitle">分组、模型与笔记</p>
+    <div className="tk-preferences space-y-4 [&_.tk-field]:block">
+      <PageHeader title="设置" />
+      <Tabs
+        label="设置分组"
+        value={tab}
+        onChange={setTab}
+        tabs={["通用", "模型与服务", "标签分组", "标签页恢复", "笔记集成", "智能归档", "网页摘要", "关于与更新"].map((label) => ({ label, value: label }))}
+      >
+        <div hidden={tab !== "模型与服务"} className="space-y-4">
+          <div className="tk-settings-columns">
+            <ModelApiConfigPanel config={modelConfig} setConfig={setModelConfig} />
+            <TranslationConfigPanel />
+          </div>
         </div>
-      </header>
-
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1.1fr)_minmax(320px,0.9fr)]">
-        <CategoriesConfigPanel
-          tabs={tabs}
-          categories={categories}
-          setCategories={setCategories}
-        />
-        <ModelApiConfigPanel
-          config={modelConfig}
-          setConfig={setModelConfig}
-        />
-      </div>
-
-      <NotesConfigPanel config={noteAdapter} setConfig={setNoteAdapter} />
-      <StickyShortcutConfigPanel />
+        <div hidden={tab !== "标签分组"} className="space-y-4">
+          <CategoriesConfigPanel categories={categories} setCategories={setCategories} />
+          <GroupStyleSettings />
+        </div>
+        <div hidden={tab !== "智能归档"}>
+          <CollectionPanel active={tab === "智能归档"} note={noteConfigured ? noteAdapter : null} onSettings={() => setTab("笔记集成")} />
+        </div>
+        <div hidden={tab !== "网页摘要"}>
+          <SummarySettings modelReady={Boolean(modelConfig.enabled !== false && (modelConfig.provider === "chatgpt" ? modelConfig.chatgptAccount && modelConfig.chatgptModel : modelConfig.model.trim() && modelConfig.baseURL.trim() && modelConfig.apiKey))} onModel={() => setTab("模型与服务")} />
+        </div>
+        {tab === "标签页恢复" && <RestoreSettings />}
+        <div hidden={tab !== "笔记集成"} className="space-y-4">
+          <NotesConfigPanel active={tab === "笔记集成"} config={noteAdapter} setConfig={setNoteAdapter} />
+          {tab === "笔记集成" && <NoteIndexSettings key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook])} onOpen={onKnowledge} />}
+        </div>
+        <div hidden={tab !== "通用"} className="space-y-4">
+          {tab === "通用" && <StartupSettings />}
+          <StickyShortcutConfigPanel />
+        </div>
+        {tab === "关于与更新" && <Updates state={updates} />}
+      </Tabs>
     </div>
+  )
+}
+
+function StartupSettings() {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+
+  async function sync(value: boolean | null = null) {
+    setBusy(true)
+    try {
+      setEnabled(await invoke<boolean>("startup_setting", { enabled: value }))
+      setError("")
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => { void sync() }, [])
+  return (
+    <SettingsGroup title="启动设置">
+      <div className="tk-panel-body space-y-3">
+        <Switch label="开机自动启动 TabKeep" checked={enabled === true}
+          disabled={busy || enabled === null} onChange={value => void sync(value)}
+          description="登录 Windows 后在后台启动，可从系统托盘打开主窗口。" />
+        {import.meta.env.DEV && <Notice>开发版需要先启动开发服务，建议在安装版中开启。</Notice>}
+        {error && <Notice>{error} <Button variant="secondary" disabled={busy} onClick={() => void sync()}>重新读取</Button></Notice>}
+      </div>
+    </SettingsGroup>
   )
 }
 
@@ -103,49 +176,40 @@ function StickyShortcutConfigPanel() {
   }
 
   return (
-    <section className="tk-panel">
-      <div className="tk-panel-header">
-        <div>
-          <h2 className="tk-panel-title">便签快捷键</h2>
-          <p className="text-xs text-muted-foreground">新建便签与切换最近小窗</p>
-        </div>
-        <Keyboard className="h-5 w-5 text-slate-400" />
-      </div>
+    <SettingsGroup title="便签快捷键">
       <div className="tk-panel-body space-y-4">
         {status && <Notice>{status}</Notice>}
         <div className="tk-form-grid">
-          <label className="tk-field">
-            <span className="tk-label">新建便签</span>
-            <input
-              className="tk-input"
-              value={draft.newNoteHotkey}
-              onChange={(event) => setDraft({ ...draft, newNoteHotkey: event.target.value })}
-              placeholder="Ctrl+Alt+N"
-            />
-          </label>
-          <label className="tk-field">
-            <span className="tk-label">显示 / 隐藏最近小窗</span>
-            <input
-              className="tk-input"
-              value={draft.toggleWindowHotkey}
-              onChange={(event) => setDraft({ ...draft, toggleWindowHotkey: event.target.value })}
-              placeholder="Ctrl+Alt+M"
-            />
-          </label>
+          <ShortcutRecorder
+            label="新建便签"
+            value={draft.newNoteHotkey}
+            conflicts={[draft.toggleWindowHotkey, "Ctrl+Alt+T", "Ctrl+K"]}
+            onChange={(newNoteHotkey) => setDraft({ ...draft, newNoteHotkey })}
+          />
+          <ShortcutRecorder
+            label="显示或隐藏最近的便签"
+            value={draft.toggleWindowHotkey}
+            conflicts={[draft.newNoteHotkey, "Ctrl+Alt+T", "Ctrl+K"]}
+            onChange={(toggleWindowHotkey) => setDraft({ ...draft, toggleWindowHotkey })}
+          />
         </div>
+        <p className="text-xs text-muted-foreground">
+          点击输入框录制快捷键，保存后重启 TabKeep 生效。
+        </p>
       </div>
       <div className="tk-command-bar">
         <Button onClick={save} disabled={saving}>
-          {saving ? "保存中..." : "保存便签快捷键"}
+          {saving ? "保存中..." : "保存快捷键"}
         </Button>
         <Button
           variant="ghost"
-          onClick={() => setDraft({ newNoteHotkey: "Ctrl+Alt+N", toggleWindowHotkey: "Ctrl+Alt+M" })}>
+          onClick={() => setDraft({ newNoteHotkey: "Ctrl+Alt+N", toggleWindowHotkey: "Ctrl+Alt+M" })}
+        >
           <RotateCcw className="h-4 w-4" />
           重置
         </Button>
       </div>
-    </section>
+    </SettingsGroup>
   )
 }
 
@@ -160,7 +224,101 @@ function ModelApiConfigPanel({
   const [status, setStatus] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
+  const [embedding, setEmbedding] = useState(DEFAULT_KNOWLEDGE_CONFIG.embedding)
+  const [ready, setReady] = useState(false)
   useEffect(() => {
+    let cancelled = false
+    getKnowledgeConfig()
+      .catch((error) => {
+        // 首次启动尚未配对时只展示默认值，等用户保存再初始化连接。
+        if (
+          error instanceof BackendRequestError &&
+          error.status === 401 &&
+          error.message.includes("未初始化")
+        ) {
+          return DEFAULT_KNOWLEDGE_CONFIG
+        }
+        throw error
+      })
+      .then(({ embedding }) => {
+        if (!cancelled) {
+          setEmbedding(embedding)
+          setReady(true)
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) setStatus(errorMessage(error))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  type PlanStatus = {
+    accounts: { id: string; label: string; connected: boolean }[]
+    pending: boolean; notice: string; recent: string
+  }
+  const plan = draft.provider === "chatgpt"
+  const account = draft.chatgptAccount || ""
+  const [session, setSession] = useState<PlanStatus>()
+  const [models, setModels] = useState<{ id: string; name: string }[]>([])
+  const [busy, setBusy] = useState(false)
+  const [revision, refresh] = useState(0)
+  const connected = session?.accounts.some(a => a.id === account && a.connected)
+  const blocked = busy || saving || Boolean(session?.pending)
+
+  useEffect(() => {
+    if (!plan) return
+    let cancelled = false
+    let timer: number
+    async function poll() {
+      try {
+        const info = await backendRequest<PlanStatus>("GET", "/chatgpt/status")
+        if (cancelled) return
+        setSession(info)
+        if (info.pending) timer = window.setTimeout(poll, 1200)
+        else if (info.notice) setStatus(info.notice)
+        else if (info.recent && info.accounts.some(a => a.id === info.recent && a.connected)) {
+          setDraft(prev => prev.chatgptAccount ? prev : { ...prev, chatgptAccount: info.recent })
+        }
+      } catch (error) {
+        if (!cancelled) setStatus(errorMessage(error))
+      }
+    }
+    void poll()
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [plan, revision])
+
+  useEffect(() => {
+    setModels([])
+    if (!plan || !connected || session?.pending) return
+    let cancelled = false
+    void backendRequest<typeof models>("POST", "/chatgpt/models", { account }).then(list => {
+      if (cancelled) return
+      setModels(list)
+      if (!list.length) setStatus("此账号暂无可用的订阅模型")
+      else setDraft(prev => prev.chatgptAccount === account && !list.some(m => m.id === prev.chatgptModel)
+        ? { ...prev, chatgptModel: list[0].id } : prev)
+    }).catch(error => { if (!cancelled) setStatus(errorMessage(error)) })
+    return () => { cancelled = true }
+  }, [account, connected, plan, revision, session?.pending])
+
+  async function authorize(action: "login" | "logout", id: string) {
+    setBusy(true)
+    setStatus(null)
+    try {
+      const info = await backendRequest<PlanStatus>("POST", "/chatgpt/" + action, { account: id })
+      setSession(info)
+      if (action === "login" && !id) setDraft(prev => ({ ...prev, chatgptAccount: "", chatgptModel: "" }))
+      refresh(n => n + 1)
+    } catch (error) { setStatus(errorMessage(error)) }
+    finally { setBusy(false) }
+  }
+
+  const [needsKey, setNeedsKey] = useState(false)
+
+  useEffect(() => {
+    setNeedsKey(false)
     setDraft(config)
   }, [config])
 
@@ -168,9 +326,10 @@ function ModelApiConfigPanel({
     setSaving(true)
     setStatus(null)
     try {
-      await syncConfigToBackend({ modelConfig: draft })
-      setConfig(draft)
-      setStatus("模型 API 已保存")
+      await syncConfigToBackend({ modelConfig: draft, ...(ready ? { embedding } : {}) })
+      if (ready) setEmbedding({ ...embedding, apiKey: embedding.apiKey.trim() ? "••••••••" : "" })
+      setConfig({ ...draft, apiKey: draft.apiKey.trim() ? "••••••••" : "" })
+      setStatus(ready ? "模型设置已保存" : "已保存主模型，语义检索设置未更改")
     } catch (err) {
       setStatus(errorMessage(err))
     } finally {
@@ -179,71 +338,136 @@ function ModelApiConfigPanel({
   }
 
   return (
-    <section className="tk-panel">
-      <div className="tk-panel-header">
-        <div>
-          <h2 className="tk-panel-title">模型 API</h2>
-          <p className="text-xs text-muted-foreground">摘要、分组、问答</p>
-        </div>
-      </div>
-      <div className="tk-panel-body space-y-4">
+    <SettingsGroup
+      id="model-settings"
+      title="AI 与语义检索"
+      actions={
+        !plan && <ModelExamples
+          disabled={saving}
+          baseURL={draft.baseURL}
+          onApply={(example, sameService) => {
+            setDraft({
+              ...draft,
+              model: example.model,
+              baseURL: sameService ? draft.baseURL.trim() : example.baseURL,
+              apiKey: sameService ? draft.apiKey : "",
+            })
+            if (!sameService) setNeedsKey(true)
+            setStatus(null)
+          }}
+        />
+      }
+    >
+      <div className="tk-panel-body grid gap-3">
         {status && <Notice>{status}</Notice>}
-        <label className="tk-field">
-          <span className="tk-label">模型名</span>
+        <Switch label="启用主模型" checked={draft.enabled !== false} disabled={saving}
+          onChange={(enabled) => setDraft({ ...draft, enabled })} />
+        <FormRow label="主模型来源">
+          <SelectMenu label="主模型来源" value={draft.provider ?? "api"} disabled={busy || saving}
+            options={[{ value: "api", label: "API 服务" }, { value: "chatgpt", label: "ChatGPT 订阅" }]}
+            onChange={value => {
+              setDraft(prev => ({ ...prev, provider: value === "chatgpt" ? "chatgpt" : "api" }))
+              setStatus(null)
+            }} />
+        </FormRow>
+        {plan ? <div className="grid gap-3 rounded-lg border border-slate-200 p-4">
+          {config.provider === "chatgpt" && config.enabled !== false &&
+            <p className="text-sm">当前设置使用 ChatGPT 订阅 · {config.chatgptModel}</p>}
+          <p className="text-sm text-muted-foreground">
+            保存后，主模型请求（包括已开启的后台任务）会将相关内容发送至 OpenAI，消耗 ChatGPT 额度或可用积分。额度不足时不会自动切换到 API。向量检索与重排序仍单独计费。
+          </p>
+          {Boolean(session?.accounts.length) && <FormRow label="ChatGPT 账号">
+            <SelectMenu label="ChatGPT 账号" value={account} disabled={blocked}
+              options={session!.accounts.map(a => ({ value: a.id, label: a.label + (a.connected ? "" : "（已退出）") }))}
+              onChange={id => { setDraft({ ...draft, chatgptAccount: id, chatgptModel: "" }); setStatus(null) }} />
+          </FormRow>}
+          {connected && models.length > 0 && <FormRow label="订阅模型">
+            <SelectMenu label="订阅模型" value={draft.chatgptModel || ""} disabled={blocked}
+              options={models.map(m => ({ value: m.id, label: m.name }))}
+              onChange={id => setDraft({ ...draft, chatgptModel: id })} />
+          </FormRow>}
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={blocked} onClick={() => void authorize("login", account)}>
+              {session?.pending ? "请在浏览器中完成授权…" : account ? "重新登录" : "使用 ChatGPT 登录"}
+            </Button>
+            {account && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("login", "")}>添加账号</Button>}
+            {connected && <Button variant="ghost" disabled={blocked} onClick={() => void authorize("logout", account)}>退出登录</Button>}
+            <Button variant="ghost" disabled={busy || saving} onClick={() => { setStatus(null); refresh(n => n + 1) }}>刷新</Button>
+            <Button variant="ghost" onClick={() => void invoke("open_external_target", {
+              target: "https://chatgpt.com/settings/usage"
+            }).catch(error => setStatus(errorMessage(error)))}>管理用量</Button>
+          </div>
+        </div> : <div className="tk-service-fields">
+        <FormRow label="模型名称">
           <input
             className="tk-input"
             value={draft.model}
             onChange={(event) => setDraft({ ...draft, model: event.target.value })}
             placeholder="Qwen/Qwen3.5-4B"
           />
-        </label>
-        <label className="tk-field">
-          <span className="tk-label">BaseURL</span>
+        </FormRow>
+        <FormRow label={<>API Key{draft.apiKey === "••••••••" ? "（已保存）" : ""}</>}>
+          <input
+            className="tk-input"
+            type="password"
+            autoComplete="new-password"
+            onFocus={(event) => event.target.select()}
+            value={draft.apiKey}
+            onChange={(event) => setDraft({ ...draft, apiKey: event.target.value.replace(/•/g, "") })}
+            placeholder={needsKey ? "请输入所选平台的 API Key" : "输入 API Key"}
+          />
+        </FormRow>
+        <FormRow label="服务地址（Base URL）">
           <input
             className="tk-input"
             value={draft.baseURL}
             onChange={(event) => setDraft({ ...draft, baseURL: event.target.value })}
             placeholder="https://api.siliconflow.cn/v1"
           />
-        </label>
-        <label className="tk-field">
-          <span className="tk-label">API Key</span>
-          <input
-            className="tk-input"
-            type="password"
-            value={draft.apiKey}
-            onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })}
-            placeholder="sk-..."
-          />
-        </label>
-        <label className="flex items-center gap-2 text-sm text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={draft.enableThinking}
-            onChange={(event) => setDraft({ ...draft, enableThinking: event.target.checked })}
-          />
-          <span>自动适配 thinking 参数</span>
-        </label>
+        </FormRow>
+        </div>}
+        {ready && <div className="mt-1 grid min-w-0 gap-3 border-t border-slate-200 pt-4">
+          <Switch label="启用语义检索" checked={embedding.enabled} disabled={saving}
+            description="检索、重排和资讯推荐共用。已收录的笔记、收藏和指定目录内容会发往硅基流动，可能产生费用。"
+            onChange={(enabled) => setEmbedding({ ...embedding, enabled })} />
+          {embedding.enabled && <TextField
+            label={embedding.apiKey === "••••••••" ? "硅基流动 API Key（已保存）" : "硅基流动 API Key"}
+            type="password" value={embedding.apiKey}
+            onChange={(apiKey) => setEmbedding({ ...embedding, apiKey: apiKey.replace(/•/g, "") })}
+            placeholder="向量检索与重排共用"
+          />}
+        </div>}
+        {embedding.enabled && draft.enabled !== false && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            资讯整理和日报可能将兴趣词、资讯节选及监控变化发给服务商并产生费用，可在资讯工作台暂停。
+          </p>
+        )}
       </div>
       <div className="tk-command-bar">
-        <Button onClick={save} disabled={saving}>
-          {saving ? "保存中..." : "保存模型 API"}
+        <Button onClick={save} disabled={saving || (plan ? (blocked || !connected || !models.some(m => m.id === draft.chatgptModel)) : (needsKey && !draft.apiKey.trim())) || (ready && embedding.enabled && !embedding.apiKey.trim())}>
+          {saving ? "保存中..." : "保存模型设置"}
         </Button>
-        <Button variant="ghost" onClick={() => setDraft(DEFAULT_MODEL_CONFIG)}>
+        <Button
+          variant="ghost"
+          onClick={() => {
+            setDraft(DEFAULT_MODEL_CONFIG)
+            if (ready) setEmbedding(DEFAULT_KNOWLEDGE_CONFIG.embedding)
+            setNeedsKey(false)
+            setStatus(null)
+          }}
+        >
           <RotateCcw className="h-4 w-4" />
           重置
         </Button>
       </div>
-    </section>
+    </SettingsGroup>
   )
 }
 
 function CategoriesConfigPanel({
-  tabs,
   categories,
   setCategories,
 }: {
-  tabs: TabData[]
   categories: TabCategory[]
   setCategories: (categories: TabCategory[]) => void
 }) {
@@ -255,16 +479,16 @@ function CategoriesConfigPanel({
   const [editName, setEditName] = useState("")
   const [editDescription, setEditDescription] = useState("")
   const [status, setStatus] = useState<string | null>(null)
-  const [classifying, setClassifying] = useState(false)
 
   useEffect(() => {
-    setSavedCategories(categories)
-    setDraftCategories(categories)
+    const custom = categories.filter(category => category.name.trim() !== "其他")
+    setSavedCategories(custom)
+    setDraftCategories(custom)
   }, [categories])
 
   const addCategory = () => {
     const name = newName.trim()
-    if (!name) return
+    if (!name || name === "其他") return
     setDraftCategories([
       ...draftCategories,
       {
@@ -289,24 +513,6 @@ function CategoriesConfigPanel({
     }
   }
 
-  const runClassify = async () => {
-    setClassifying(true)
-    setStatus(null)
-    try {
-      const result = await backendRequest<ClassifyResponse>("POST", "/classify", { tabs })
-      if (result.error) {
-        setStatus(result.error)
-        return
-      }
-      const count = Object.keys(result.result ?? {}).length
-      setStatus(`分类完成：${count} 个标签`)
-    } catch (err) {
-      setStatus(errorMessage(err))
-    } finally {
-      setClassifying(false)
-    }
-  }
-
   const startEdit = (category: TabCategory) => {
     setEditingId(category.id)
     setEditName(category.name)
@@ -315,7 +521,7 @@ function CategoriesConfigPanel({
 
   const commitEdit = () => {
     const name = editName.trim()
-    if (!editingId || !name) return
+    if (!editingId || !name || name === "其他") return
     setDraftCategories(
       draftCategories.map((category) =>
         category.id === editingId
@@ -331,18 +537,12 @@ function CategoriesConfigPanel({
   }
 
   return (
-    <section className="tk-panel">
-      <div className="tk-panel-header">
-        <div>
-          <h2 className="tk-panel-title">分组</h2>
-          <p className="text-xs text-muted-foreground">标签归类规则</p>
-        </div>
+    <SettingsGroup
+      title="标签分组"
+      actions={
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={runClassify} disabled={classifying || tabs.length === 0}>
-            <Sparkles className="h-4 w-4" />
-            {classifying ? "分类中..." : "AI 分组测试"}
-          </Button>
-          <Button onClick={save}>保存分组</Button>
+          <GroupPreview categories={draftCategories} disabled={!!editingId || !!newName.trim()} />
+          <Button disabled={!!editingId || !!newName.trim()} onClick={save}>保存分组</Button>
           <Button
             variant="ghost"
             onClick={() => {
@@ -350,18 +550,18 @@ function CategoriesConfigPanel({
               setNewName("")
               setNewDescription("")
               setEditingId(null)
-            }}>
+            }}
+          >
             <RotateCcw className="h-4 w-4" />
             重置
           </Button>
         </div>
-      </div>
-
+      }
+    >
       <div className="tk-panel-body space-y-4">
         {status && <Notice>{status}</Notice>}
-        <div className="tk-form-grid">
-          <label className="tk-field">
-            <span className="tk-label">名称</span>
+        <div className="tk-category-add">
+          <FormRow label="分组名称">
             <input
               className="tk-input"
               value={newName}
@@ -369,9 +569,8 @@ function CategoriesConfigPanel({
               onKeyDown={(event) => event.key === "Enter" && addCategory()}
               placeholder="学习"
             />
-          </label>
-          <label className="tk-field">
-            <span className="tk-label">描述</span>
+          </FormRow>
+          <FormRow label="描述（可选）">
             <input
               className="tk-input"
               value={newDescription}
@@ -379,20 +578,24 @@ function CategoriesConfigPanel({
               onKeyDown={(event) => event.key === "Enter" && addCategory()}
               placeholder="技术文档、教程"
             />
-          </label>
-        </div>
-        <Button variant="secondary" onClick={addCategory} disabled={!newName.trim()}>
+          </FormRow>
+          <Button variant="secondary" onClick={addCategory} disabled={!newName.trim() || newName.trim() === "其他"}>
           <Plus className="h-4 w-4" />
-          添加
-        </Button>
+            添加
+          </Button>
+        </div>
 
+        <p className="text-sm text-muted-foreground">未匹配的标签页自动归入「其他」。</p>
         {draftCategories.length === 0 ? (
-          <p className="text-sm text-muted-foreground">暂无分组</p>
+          <p className="text-sm text-muted-foreground">暂无自定义分组</p>
         ) : (
           <div className="grid gap-2 md:grid-cols-2">
             {draftCategories.map((category) =>
               editingId === category.id ? (
-                <div key={category.id} className="space-y-2 rounded-md border border-border p-3 md:col-span-2">
+                <div
+                  key={category.id}
+                  className="space-y-2 rounded-md border border-border p-3 md:col-span-2"
+                >
                   <input
                     className="tk-input"
                     value={editName}
@@ -406,7 +609,7 @@ function CategoriesConfigPanel({
                     placeholder="描述"
                   />
                   <div className="flex gap-2">
-                    <Button onClick={commitEdit} disabled={!editName.trim()}>
+                    <Button onClick={commitEdit} disabled={!editName.trim() || editName.trim() === "其他"}>
                       保存
                     </Button>
                     <Button variant="ghost" onClick={() => setEditingId(null)}>
@@ -415,14 +618,17 @@ function CategoriesConfigPanel({
                   </div>
                 </div>
               ) : (
-                <div key={category.id} className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
+                <div
+                  key={category.id}
+                  className="flex items-center gap-2 rounded-md border border-border px-3 py-2"
+                >
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium text-slate-900">{category.name}</p>
                     {category.description && (
                       <p className="truncate text-xs text-muted-foreground">{category.description}</p>
                     )}
                   </div>
-                  <button className="tk-icon-button" onClick={() => startEdit(category)} title="编辑">
+                  <button className="tk-icon-button" onClick={() => startEdit(category)} title={`编辑「${category.name}」`}>
                     <Pencil className="h-4 w-4" />
                   </button>
                   <button
@@ -431,7 +637,8 @@ function CategoriesConfigPanel({
                       setDraftCategories(draftCategories.filter((item) => item.id !== category.id))
                       if (editingId === category.id) setEditingId(null)
                     }}
-                    title="删除">
+                    title={`删除「${category.name}」`}
+                  >
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </div>
@@ -440,6 +647,6 @@ function CategoriesConfigPanel({
           </div>
         )}
       </div>
-    </section>
+    </SettingsGroup>
   )
 }

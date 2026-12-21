@@ -20,6 +20,8 @@ import httpx
 from loguru import logger
 
 from schemas.config import NoteAdapterConfig
+from services import storage
+from services.note.siyuan_collection import organize
 from services.note.base import DocNode, NotebookInfo, SaveRequest, SaveResult
 from services.note.formatting import markdown_note
 
@@ -118,7 +120,12 @@ class SiYuanAdapter:
             raise RuntimeError(f"读取 SiYuan 笔记本失败: code={data.get('code')} msg={data.get('msg')!r}")
         notebooks = data.get("data", {}).get("notebooks", [])
         logger.info(f"siyuan list_notebooks ok: {len(notebooks)} 个")
-        return [NotebookInfo(id=nb["id"], name=nb["name"]) for nb in notebooks]
+        settings = storage.get_collection()
+        enabled = settings.enabled and not self.config.defaultTargetDoc
+        has_default = any(nb["id"] == self.config.defaultNotebook for nb in notebooks)
+        confirm = settings.confirm or (len(notebooks) > 1 and not settings.fallback and not has_default)
+        return [NotebookInfo(id=nb["id"], name=nb["name"], auto_organize=bool(enabled), confirm_folder=confirm)
+                for nb in notebooks]
 
     # ─────────────────────────────────────────────────────────
     # 5. 主入口:保存一条 tab
@@ -130,6 +137,12 @@ class SiYuanAdapter:
           - 有 target_doc → append 到现有 doc 末尾
         link / full / summary 三种模式都使用统一 Markdown 头部格式。
         """
+        settings = storage.get_collection()
+        if not (req.target_doc or self.config.defaultTargetDoc) and settings.enabled:
+            try:
+                return await organize(self, req, settings)
+            except (RuntimeError, ValueError, OSError) as exc:
+                return SaveResult(ok=False, error=str(exc))
         notebook_id = req.notebook_id or (self.config.defaultNotebook or "")
         if not notebook_id:
             err = "未指定 SiYuan 笔记本,请在弹窗选择或在 Options 设置默认笔记本"
@@ -185,7 +198,7 @@ class SiYuanAdapter:
 
     async def _list_docs_by_sql(self, notebook_id: str) -> list[DocNode]:
         rows = await self._query_sql(
-            "SELECT id, path, hpath, name, content, type FROM blocks "
+            "SELECT id, path, hpath, name, content, type, updated FROM blocks "
             f"WHERE type = 'd' AND box = '{_sql_escape(notebook_id)}' "
             "ORDER BY hpath, path"
         )
@@ -205,6 +218,7 @@ class SiYuanAdapter:
                     id=doc_id,
                     name=_strip_siyuan_suffix(title),
                     path=str(row.get("path") or doc_id),
+                    modified=str(row.get("updated") or ""),
                     type="Page",
                     children=[],
                 )
@@ -247,6 +261,7 @@ class SiYuanAdapter:
                     id=doc_id,
                     name=_strip_siyuan_suffix(str(item.get("name") or doc_id)),
                     path=doc_path,
+                    modified=str(item.get("updated") or ""),
                     type=str(item.get("type") or "Page"),
                     children=children,
                 )

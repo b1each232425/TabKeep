@@ -9,7 +9,7 @@
 """
 from typing import Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ─────────────────────────────────────────────────────────────
@@ -19,9 +19,12 @@ class NotebookInfo(BaseModel):
     """笔记本信息(只暴露 id + name,不暴露路径 / 排序等内部字段)。"""
     id: str
     name: str
+    auto_organize: bool = False
+    confirm_folder: bool = False
 
 
 class DocNode(BaseModel):
+    modified: str = Field(default="", exclude=True)
     """笔记系统内的一个文档节点(容器文件夹 / 文档页)。"""
     id: str                          # 块 id / 相对文件路径
     name: str                        # 文档名
@@ -37,12 +40,14 @@ class SaveRequest(BaseModel):
     excerpt: str | None = None        # 短摘要(给 SiYuan 当 alias)
     content: str | None = None       # markdown 正文(全文或 LLM 摘录都走这个字段)
     notebook_id: str                 # 必填,目标笔记本
+    collection_folder: str | None = None
     target_doc: str | None = None    # 目标文档 id;None = 在 notebook 根新建 doc
     mode: str = "link"               # "link" | "full" | "summary"
 
 
 class SaveResult(BaseModel):
     ok: bool
+    duplicate: bool = False
     note_id: str | None = None       # 成功时返回新建/追加的 doc id
     error: str | None = None
 

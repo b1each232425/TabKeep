@@ -20,10 +20,10 @@ if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
   $InstallerPath = $LatestInstaller.FullName
 }
 $Installer = Resolve-Path -LiteralPath $InstallerPath
-$ExpectedVersion = if ($Installer.Name -match '^TabKeep_(.+)_x64-setup\.exe$') {
+$ExpectedVersion = if ([IO.Path]::GetFileName($Installer.Path) -match '^TabKeep_(.+)_x64-setup\.exe$') {
   $Matches[1]
 } else {
-  throw "Unable to read the expected version from installer name: $($Installer.Name)"
+  throw "Unable to read the expected version from installer name: $($Installer.Path)"
 }
 
 if ([string]::IsNullOrWhiteSpace($LegacyDataDir)) {

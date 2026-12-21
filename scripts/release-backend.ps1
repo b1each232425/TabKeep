@@ -17,40 +17,7 @@ $DistDir = Join-Path $ReleaseDir "dist"
 $SpecPath = Join-Path $BackendDir "tabkeep_backend.spec"
 $ExecutablePath = Join-Path $DistDir "tabkeep-backend.exe"
 
-function Resolve-TabKeepPython {
-  if ($PythonExe) {
-    return (Resolve-Path -LiteralPath $PythonExe).Path
-  }
-
-  if ($env:TABKEEP_PYTHON) {
-    return (Resolve-Path -LiteralPath $env:TABKEEP_PYTHON).Path
-  }
-
-  if ($env:CONDA_PREFIX) {
-    $activePython = Join-Path $env:CONDA_PREFIX "python.exe"
-    if (Test-Path -LiteralPath $activePython) {
-      return $activePython
-    }
-  }
-
-  $conda = Get-Command conda -ErrorAction SilentlyContinue
-  if ($conda) {
-    $resolved = & $conda.Source run -n tabkeep python -c "import sys; print(sys.executable)"
-    if ($LASTEXITCODE -eq 0) {
-      $candidate = ($resolved | Select-Object -Last 1).Trim()
-      if (Test-Path -LiteralPath $candidate) {
-        return (Resolve-Path -LiteralPath $candidate).Path
-      }
-    }
-  }
-
-  $python = Get-Command python -ErrorAction SilentlyContinue
-  if ($python) {
-    return $python.Source
-  }
-
-  throw "Python was not found. Activate the tabkeep Conda environment or pass -PythonExe."
-}
+. (Join-Path $PSScriptRoot "resolve-python.ps1")
 
 function Get-RustTargetTriple {
   $rustc = Get-Command rustc -ErrorAction SilentlyContinue
@@ -107,7 +74,7 @@ function Invoke-BackendSmokeTest {
       }
       try {
         $response = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/" -TimeoutSec 2
-        if ($response.version -eq "1.0.0") {
+        if ($response.version -eq (Get-Content -LiteralPath (Join-Path $Root.Path "VERSION") -Raw).Trim()) {
           $ready = $true
           break
         }
@@ -135,7 +102,8 @@ function Invoke-BackendSmokeTest {
   } finally {
     $stopwatch.Stop()
     if ($process -and -not $process.HasExited) {
-      Stop-Process -Id $process.Id -Force
+      # The onefile launcher starts a child that owns the HTTP listener.
+      $process.Kill($true)
       $process.WaitForExit()
     }
     $env:TABKEEP_DATA_DIR = $oldDataDir
@@ -143,7 +111,7 @@ function Invoke-BackendSmokeTest {
   }
 }
 
-$Python = Resolve-TabKeepPython
+$Python = Resolve-TabKeepPython -PythonExe $PythonExe
 Write-Host "[TabKeep] Python: $Python" -ForegroundColor Cyan
 
 Write-Host "[TabKeep] Building local news reader assets..." -ForegroundColor Cyan
@@ -193,8 +161,11 @@ if (-not (Test-Path -LiteralPath $ExecutablePath)) {
 if (-not $SkipSmokeTest) {
   Invoke-BackendSmokeTest `
     -Executable $ExecutablePath `
-    -DataDir (Join-Path $ReleaseDir "smoke-data") `
+    -DataDir (Join-Path $ReleaseDir "smoke-data\backend\data") `
     -TimeoutSeconds $SmokeTimeoutSeconds
+  if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir "smoke-data\backend\data\data-version.json"))) {
+    throw "Packaged backend did not run the release data migration."
+  }
 }
 
 $TargetTriple = Get-RustTargetTriple

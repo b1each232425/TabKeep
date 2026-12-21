@@ -7,10 +7,12 @@ ClassifyResponse: result 是 {tabId: category} 映射,raw 是 LLM 原始响应(�
 """
 from pydantic import BaseModel
 from schemas.tab import TabData
+from schemas.config import TabCategory
 
 
 class ClassifyRequest(BaseModel):
     tabs: list[TabData]
+    categories: list[TabCategory] | None = None
 
 
 class ClassifyResponse(BaseModel):

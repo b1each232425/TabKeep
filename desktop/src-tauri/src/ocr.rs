@@ -1,17 +1,18 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    time::Instant,
+    time::{Duration, Instant},
 };
+use tokio::process::Command;
 
 use base64::{engine::general_purpose, Engine};
 use chrono::Utc;
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use screenshots::{Compression, Screen};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tauri::{AppHandle, Manager};
+use uuid::Uuid;
 
 const OCR_CONFIG_FILE: &str = "ocr-config.json";
 const FULL_SCREENSHOT_FILE: &str = "tabkeep_screenshot.png";
@@ -24,13 +25,13 @@ const MAX_PADDLE_PREPROCESS_EDGE: u32 = 1600;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OcrProvider {
-    WindowsOcr,
-    PaddleocrJson,
+    #[serde(alias = "windows_ocr", alias = "paddleocr_json")]
+    PaddleocrV6,
 }
 
 impl Default for OcrProvider {
     fn default() -> Self {
-        Self::PaddleocrJson
+        Self::PaddleocrV6
     }
 }
 
@@ -90,7 +91,7 @@ struct PreprocessedOcrImage {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            provider: OcrProvider::PaddleocrJson,
+            provider: OcrProvider::PaddleocrV6,
             paddle_exe_path: String::new(),
             paddle_models_path: String::new(),
             paddle_config_path: String::new(),
@@ -252,7 +253,7 @@ pub struct OcrDebugRecord {
     pub source_lang: String,
     #[serde(rename = "targetLang")]
     pub target_lang: String,
-    pub provider: OcrProvider,
+    pub provider: String,
     #[serde(rename = "ocrEngine", default)]
     pub ocr_engine: String,
     #[serde(rename = "ocrFallbackReason", default)]
@@ -357,7 +358,6 @@ pub fn crop_selection(
 pub fn recognize_with_debug(
     app: &AppHandle,
     config: &OcrConfig,
-    provider: OcrProvider,
     image_path: &Path,
     lang: &str,
 ) -> Result<OcrRecognitionDebug, String> {
@@ -371,13 +371,7 @@ pub fn recognize_with_debug(
         .as_ref()
         .map(|image| image.path.as_path())
         .unwrap_or(image_path);
-    let raw_result = match provider {
-        OcrProvider::WindowsOcr => OcrRawResult {
-            text: recognize_windows(ocr_image_path, lang)?,
-            boxes: Vec::new(),
-        },
-        OcrProvider::PaddleocrJson => recognize_paddle(config, ocr_image_path, lang)?,
-    };
+    let raw_result = recognize_paddle_v6(app, config, ocr_image_path)?;
     let scale = preprocessed.as_ref().map_or(1.0, |image| image.scale);
     let mut text_boxes = normalize_ocr_boxes(raw_result.boxes, lang, scale);
     if config.text_layout_mode == OcrTextLayoutMode::Manga {
@@ -418,7 +412,6 @@ pub fn save_region_debug_record(
     mode: &str,
     source_lang: &str,
     target_lang: &str,
-    provider: OcrProvider,
     image_path: &Path,
     recognition: &OcrRecognitionDebug,
     result: &OcrFlowResult,
@@ -430,7 +423,7 @@ pub fn save_region_debug_record(
         mode: mode.to_string(),
         source_lang: source_lang.to_string(),
         target_lang: target_lang.to_string(),
-        provider,
+        provider: "paddleocr_v6".into(),
         ocr_engine: result.ocr_engine.clone(),
         ocr_fallback_reason: result.ocr_fallback_reason.clone(),
         image_path: path_to_string(image_path),
@@ -553,8 +546,7 @@ pub fn join_region_source_text(regions: &[ComicTextRegion]) -> String {
 
 pub fn provider_engine_name(provider: &OcrProvider) -> &'static str {
     match provider {
-        OcrProvider::WindowsOcr => "Windows OCR",
-        OcrProvider::PaddleocrJson => "PaddleOCR-json",
+        OcrProvider::PaddleocrV6 => "PP-OCRv6",
     }
 }
 
@@ -989,99 +981,208 @@ fn threshold_image(image: DynamicImage) -> DynamicImage {
     DynamicImage::ImageLuma8(gray)
 }
 
-fn recognize_paddle(
-    config: &OcrConfig,
-    image_path: &Path,
-    lang: &str,
-) -> Result<OcrRawResult, String> {
-    if config.paddle_exe_path.trim().is_empty() {
-        return Err("未配置 PaddleOCR-json.exe 路径".to_string());
-    }
-    let exe = PathBuf::from(config.paddle_exe_path.trim());
-    if !exe.exists() {
-        return Err(format!("PaddleOCR-json.exe 不存在: {}", exe.display()));
+fn resolve_paddle_v6_assets(app: &AppHandle) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(path) = app.path().app_local_data_dir() {
+        candidates.push(path.join("ocr-components").join("paddle"));
     }
 
-    let mut command = Command::new(&exe);
-    if let Some(parent) = exe.parent() {
-        command.current_dir(parent);
-    }
-    command.arg(format!("-image_path={}", image_path.display()));
-    if !config.paddle_models_path.trim().is_empty() {
-        command.arg(format!("-models_path={}", config.paddle_models_path.trim()));
-    }
-    let config_path = paddle_config_path_for_lang(config, lang, &exe)?;
-    command.arg(format!("-config_path={}", config_path.display()));
-
-    let output = command
-        .output()
-        .map_err(|err| format!("启动 PaddleOCR-json 失败: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if !output.status.success() {
-        return Err(compact_paddle_error(
-            &stdout,
-            &stderr,
-            &format!("PaddleOCR-json 退出失败: {}", output.status),
-        ));
-    }
-
-    parse_paddle_output(&stdout, config.paddle_min_score).map_err(|err| {
-        let detail = compact_paddle_error(&stdout, &stderr, "");
-        if detail.is_empty() || detail == err {
-            err
-        } else {
-            format!("{err}: {detail}")
-        }
-    })
+    candidates
+        .into_iter()
+        .find(|path| paddle_v6_package_is_complete(path))
+        .ok_or_else(|| "请在「翻译 → 截图与区域」安装 PaddleOCR 组件。".to_string())
 }
 
-fn paddle_config_path_for_lang(
+pub fn component_ready(root: &Path, manga: bool) -> bool {
+    if manga {
+        let folder = root.join("manga");
+        ["encoder.onnx", "project.onnx", "step.onnx", "detector.onnx", "vocab.txt"]
+            .iter().all(|file| nonempty(&folder.join(file)))
+    } else {
+        paddle_v6_package_is_complete(&root.join("paddle"))
+    }
+}
+
+fn nonempty(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn paddle_v6_package_is_complete(root: &Path) -> bool {
+    nonempty(&root.join("ppocr.exe"))
+        && [
+            "paddle_inference.dll",
+            "common.dll",
+            "opencv_world470.dll",
+            "polyclipping.dll",
+            "abseil_dll.dll",
+            "mklml.dll",
+            "mkldnn.dll",
+            "libiomp5md.dll",
+            "vcomp140.dll",
+            "msvcp140.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+        ]
+        .iter()
+        .all(|file| nonempty(&root.join(file)))
+        && ["det", "rec"].iter().all(|kind| {
+            let dir = root.join("models").join(format!("PP-OCRv6_small_{kind}_infer"));
+            ["json", "pdiparams", "yml"].iter()
+                .all(|ext| nonempty(&dir.join(format!("inference.{ext}"))))
+        })
+}
+
+async fn run_paddle(command: &mut Command, limit: Duration) -> Result<std::process::Output, String> {
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    tokio::time::timeout(limit, command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| "文字识别超时，请缩小选区后重试".to_string())?
+        .map_err(|err| format!("启动 PP-OCRv6 失败: {err}"))
+}
+
+fn recognize_paddle_v6(
+    app: &AppHandle,
     config: &OcrConfig,
-    lang: &str,
-    exe_path: &Path,
-) -> Result<PathBuf, String> {
-    let manual = config.paddle_config_path.trim();
-    if !manual.is_empty() {
-        let path = PathBuf::from(manual);
-        return if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("PaddleOCR 配置文件不存在: {}", path.display()))
+    image_path: &Path,
+) -> Result<OcrRawResult, String> {
+    let assets = resolve_paddle_v6_assets(app)?;
+    let exe = assets.join("ppocr.exe");
+    let detection_model = assets.join("models").join("PP-OCRv6_small_det_infer");
+    let recognition_model = assets.join("models").join("PP-OCRv6_small_rec_infer");
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("获取 OCR 缓存目录失败: {err}"))?
+        .join("ocr-v6")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&cache_dir).map_err(|err| format!("创建 OCR 缓存目录失败: {err}"))?;
+
+    let result_name = image_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("input")
+        .to_string()
+        + "_res.json";
+    let output_path = cache_dir.join(result_name);
+    let result = (|| {
+        let mut command = Command::new(&exe);
+        command
+            .env("OMP_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .current_dir(&assets)
+            .arg("ocr")
+            .arg(format!("--input={}", path_to_string(image_path)))
+            .arg(format!("--save_path={}", path_to_string(&cache_dir)))
+            .arg("--text_detection_model_name=PP-OCRv6_small_det")
+            .arg(format!(
+                "--text_detection_model_dir={}",
+                path_to_string(&detection_model)
+            ))
+            .arg("--text_recognition_model_name=PP-OCRv6_small_rec")
+            .arg(format!(
+                "--text_recognition_model_dir={}",
+                path_to_string(&recognition_model)
+            ))
+            .arg("--use_doc_orientation_classify=false")
+            .arg("--use_doc_unwarping=false")
+            .arg("--use_textline_orientation=false")
+            .arg("--device=cpu")
+            .arg("--enable_mkldnn=true")
+            .arg("--cpu_threads=4")
+            .arg("--thread_num=1");
+
+        // This pipeline runs inside spawn_blocking alongside image preprocessing.
+        let output = tokio::runtime::Handle::current()
+            .block_on(run_paddle(&mut command, Duration::from_secs(120)))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            return Err(compact_paddle_error(
+                &stdout,
+                &stderr,
+                &format!("PP-OCRv6 进程退出失败: {}", output.status),
+            ));
+        }
+
+        let raw_json = fs::read_to_string(&output_path).map_err(|err| {
+            let detail = compact_paddle_error(&stdout, &stderr, "");
+            if detail.is_empty() {
+                format!("PP-OCRv6 未生成识别结果文件: {err}")
+            } else {
+                format!("PP-OCRv6 未生成识别结果文件: {detail}")
+            }
+        })?;
+        parse_ppocr_v6_output(&raw_json, config.paddle_min_score)
+    })();
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    result
+}
+
+fn parse_ppocr_v6_output(raw_json: &str, min_score: f32) -> Result<OcrRawResult, String> {
+    let value: Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("解析 PP-OCRv6 输出失败: {err}"))?;
+    let texts = value
+        .get("rec_texts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "PP-OCRv6 输出中缺少识别文本".to_string())?;
+    let scores = value.get("rec_scores").and_then(Value::as_array);
+    let boxes = value.get("rec_boxes").and_then(Value::as_array);
+    let threshold = min_score.clamp(0.0, 1.0) as f64;
+    let mut result_texts = Vec::new();
+    let mut result_boxes = Vec::new();
+
+    for (index, item) in texts.iter().enumerate() {
+        let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+            continue;
         };
+        let score = scores
+            .and_then(|values| values.get(index))
+            .and_then(Value::as_f64);
+        if score.is_some_and(|value| value < threshold) {
+            continue;
+        }
+
+        result_texts.push(text.to_string());
+        let Some(coordinates) = boxes
+            .and_then(|values| values.get(index))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        if coordinates.len() < 4 {
+            continue;
+        }
+        let Some((x1, y1, x2, y2)) = (|| {
+            Some((
+                coordinates[0].as_f64()? as f32,
+                coordinates[1].as_f64()? as f32,
+                coordinates[2].as_f64()? as f32,
+                coordinates[3].as_f64()? as f32,
+            ))
+        })() else {
+            continue;
+        };
+        if ![x1, y1, x2, y2].iter().all(|value| value.is_finite()) || x2 <= x1 || y2 <= y1 {
+            continue;
+        }
+
+        result_boxes.push(OcrTextBox {
+            text: text.to_string(),
+            score: score.map(|value| value as f32),
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+        });
     }
 
-    let models_path = config.paddle_models_path.trim();
-    let models_path = if models_path.is_empty() {
-        exe_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("models")
-    } else {
-        PathBuf::from(models_path)
-    };
-
-    let config_file = match lang {
-        "ja-JP" | "ja" | "日本語" | "日语" => "config_japan.txt",
-        "zh-TW" | "zh-Hant" | "zh-HK" | "繁體中文" | "繁体中文" => "config_chinese_cht.txt",
-        "zh-CN" | "zh-Hans" | "简体中文" | "中文" => "config_chinese.txt",
-        "en-US" | "en" | "English" | "英语" => "config_en.txt",
-        "ko-KR" | "ko" | "한국어" | "韩语" => "config_korean.txt",
-        // PaddleOCR-json does not auto-select recognition models. Its Chinese
-        // model is the broadest bundled fallback and also recognizes Latin text.
-        "auto" | "自动识别" => "config_chinese.txt",
-        _ => "config_chinese.txt",
-    };
-    let path = models_path.join(config_file);
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!(
-            "未找到 PaddleOCR {} 模型配置: {}",
-            lang,
-            path.display()
-        ))
-    }
+    Ok(OcrRawResult {
+        text: result_texts.join("\n"),
+        boxes: result_boxes,
+    })
 }
 
 fn compact_paddle_error(stdout: &str, stderr: &str, fallback: &str) -> String {
@@ -1131,122 +1232,6 @@ fn compact_paddle_error(stdout: &str, stderr: &str, fallback: &str) -> String {
     }
 }
 
-fn parse_paddle_output(stdout: &str, min_score: f32) -> Result<OcrRawResult, String> {
-    let Some(line) = stdout
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-    else {
-        return Err("PaddleOCR-json 未返回 JSON".to_string());
-    };
-    let value: Value =
-        serde_json::from_str(line).map_err(|err| format!("解析 PaddleOCR-json 输出失败: {err}"))?;
-    let code = value
-        .get("code")
-        .and_then(Value::as_i64)
-        .unwrap_or_default();
-    match code {
-        100 => {
-            let boxes = value
-                .get("data")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| match item.get("score").and_then(Value::as_f64) {
-                            Some(score) => score >= min_score.clamp(0.0, 1.0) as f64,
-                            None => true,
-                        })
-                        .filter_map(parse_paddle_text_box)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let text = boxes
-                .iter()
-                .map(|item| item.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .to_string();
-            Ok(OcrRawResult { text, boxes })
-        }
-        101 => Ok(OcrRawResult {
-            text: String::new(),
-            boxes: Vec::new(),
-        }),
-        _ => Err(value
-            .get("data")
-            .map(Value::to_string)
-            .unwrap_or_else(|| json!(value).to_string())),
-    }
-}
-
-fn parse_paddle_text_box(item: &Value) -> Option<OcrTextBox> {
-    let text = item.get("text").and_then(Value::as_str)?.trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    let score = item
-        .get("score")
-        .and_then(Value::as_f64)
-        .map(|value| value as f32);
-    let (x, y, width, height) = item
-        .get("box")
-        .and_then(parse_paddle_box_bounds)
-        .unwrap_or((0.0, 0.0, 0.0, 0.0));
-    Some(OcrTextBox {
-        text,
-        score,
-        x,
-        y,
-        width,
-        height,
-    })
-}
-
-fn parse_paddle_box_bounds(value: &Value) -> Option<(f32, f32, f32, f32)> {
-    let points = value.as_array()?;
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-
-    for point in points {
-        if let Some(pair) = point.as_array() {
-            if pair.len() >= 2 {
-                if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
-                    xs.push(x as f32);
-                    ys.push(y as f32);
-                }
-            }
-        }
-    }
-
-    if xs.is_empty() && points.len() >= 8 {
-        for chunk in points.chunks(2) {
-            if chunk.len() == 2 {
-                if let (Some(x), Some(y)) = (chunk[0].as_f64(), chunk[1].as_f64()) {
-                    xs.push(x as f32);
-                    ys.push(y as f32);
-                }
-            }
-        }
-    }
-
-    if xs.is_empty() || ys.is_empty() {
-        return None;
-    }
-
-    let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    Some((
-        min_x,
-        min_y,
-        (max_x - min_x).max(0.0),
-        (max_y - min_y).max(0.0),
-    ))
-}
-
 fn normalize_ocr_boxes(mut boxes: Vec<OcrTextBox>, lang: &str, scale: f32) -> Vec<OcrTextBox> {
     let scale = scale.max(1.0);
     boxes
@@ -1273,69 +1258,6 @@ fn sort_boxes_for_manga(boxes: &mut [OcrTextBox]) {
         }
         a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
     });
-}
-
-#[cfg(windows)]
-fn recognize_windows(image_path: &Path, lang: &str) -> Result<String, String> {
-    use windows::core::HSTRING;
-    use windows::Globalization::Language;
-    use windows::Graphics::Imaging::BitmapDecoder;
-    use windows::Media::Ocr::OcrEngine;
-    use windows::Storage::{FileAccessMode, StorageFile};
-
-    let path = image_path.to_string_lossy().replace("\\\\?\\", "");
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?;
-    let stream = file
-        .OpenAsync(FileAccessMode::Read)
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?;
-    let decoder = BitmapDecoder::CreateWithIdAsync(
-        BitmapDecoder::PngDecoderId().map_err(|err| err.to_string())?,
-        &stream,
-    )
-    .map_err(|err| err.to_string())?
-    .get()
-    .map_err(|err| err.to_string())?;
-    let bitmap = decoder
-        .GetSoftwareBitmapAsync()
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?;
-
-    let engine = if lang == "auto" {
-        OcrEngine::TryCreateFromUserProfileLanguages()
-    } else {
-        let language = Language::CreateLanguage(&HSTRING::from(lang))
-            .map_err(|_| "OCR 语言代码无效".to_string())?;
-        OcrEngine::TryCreateFromLanguage(&language)
-    }
-    .map_err(|err| {
-        let message = err.to_string();
-        if message.contains("0x00000000") {
-            "Windows OCR 语言包未安装,请在系统语言设置里安装对应 OCR 语言包".to_string()
-        } else {
-            message
-        }
-    })?;
-
-    let text = engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?
-        .Text()
-        .map_err(|err| err.to_string())?
-        .to_string_lossy();
-    Ok(clean_ocr_text(&text, lang))
-}
-
-#[cfg(not(windows))]
-fn recognize_windows(_image_path: &Path, _lang: &str) -> Result<String, String> {
-    Err("Windows OCR 只在 Windows 上可用".to_string())
 }
 
 fn clean_ocr_text(text: &str, lang: &str) -> String {
@@ -1641,6 +1563,18 @@ fn path_to_string(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_ocr_configs_keep_settings_on_v6() {
+        for provider in ["windows_ocr", "paddleocr_json", "paddleocr_v6"] {
+            let config: OcrConfig = serde_json::from_value(serde_json::json!({
+                "provider": provider, "paddleMinScore": 0.65, "preprocessEnabled": false
+            })).unwrap();
+            assert_eq!(config.paddle_min_score, 0.65);
+            assert!(!config.preprocess_enabled);
+            assert_eq!(serde_json::to_value(config).unwrap()["provider"], "paddleocr_v6");
+        }
+    }
+
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
     }
@@ -1711,33 +1645,52 @@ mod tests {
     }
 
     #[test]
-    fn paddle_auto_language_uses_bundled_chinese_config() {
-        let root =
-            std::env::temp_dir().join(format!("tabkeep-paddle-config-{}", std::process::id()));
-        let models = root.join("models");
-        fs::create_dir_all(&models).expect("create test models directory");
-        fs::write(models.join("config_chinese.txt"), "# test").expect("write test config");
+    fn ocr_result_window_is_preloaded_without_focus() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let result = config["app"]["windows"].as_array().unwrap().iter()
+            .find(|window| window["label"] == "ocr-result").unwrap();
+        assert_eq!(result["url"], "index.html?view=ocr-result");
+        assert_eq!(result["visible"], false);
+        assert_eq!(result["focus"], false);
+    }
 
-        let config = OcrConfig::default();
-        let resolved =
-            paddle_config_path_for_lang(&config, "auto", &root.join("PaddleOCR-json.exe"))
-                .expect("resolve auto config");
-
-        assert_eq!(resolved, models.join("config_chinese.txt"));
-        fs::remove_dir_all(root).expect("remove test directory");
+    #[tokio::test]
+    async fn paddle_timeout_allows_next_request() {
+        let exe = std::env::current_exe().unwrap();
+        let mut stuck = Command::new(&exe);
+        stuck.args(["--exact", "ocr::tests::paddle_timeout_child", "--ignored"]);
+        let err = run_paddle(&mut stuck, Duration::from_millis(300)).await.unwrap_err();
+        assert!(err.contains("超时"));
+        let mut next = Command::new(exe);
+        next.arg("--list");
+        let output = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(run_paddle(&mut next, Duration::from_secs(10)))
+        }).await.unwrap().unwrap();
+        assert!(output.status.success());
+        assert!(!output.stdout.is_empty());
     }
 
     #[test]
-    fn paddle_manual_config_reports_missing_file_before_launch() {
-        let config = OcrConfig {
-            paddle_config_path: "Z:\\missing\\config_japan.txt".to_string(),
-            ..OcrConfig::default()
-        };
+    #[ignore = "subprocess fixture for timeout test"]
+    fn paddle_timeout_child() {
+        std::thread::sleep(Duration::from_secs(10));
+    }
 
-        let error = paddle_config_path_for_lang(&config, "ja-JP", Path::new("PaddleOCR-json.exe"))
-            .expect_err("missing config should fail");
+    #[test]
+    fn paddle_v6_filters_low_scores_and_preserves_box_alignment() {
+        let raw = r#"{"rec_texts":["noise","文字"],"rec_scores":[0.1,0.9],
+            "rec_boxes":[[0,0,5,5],[10,20,40,60]]}"#;
+        let result = parse_ppocr_v6_output(raw, 0.45).unwrap();
+        assert_eq!(result.text, "文字");
+        assert_eq!(result.boxes.len(), 1);
+        let item = &result.boxes[0];
+        assert_eq!(item.text, "文字");
+        assert_eq!((item.x, item.y, item.width, item.height), (10., 20., 30., 40.));
+    }
 
-        assert!(error.contains("PaddleOCR 配置文件不存在"));
+    #[test]
+    fn paddle_v6_requires_recognized_text_field() {
+        assert!(parse_ppocr_v6_output("{}", 0.45).is_err());
     }
 
     #[test]

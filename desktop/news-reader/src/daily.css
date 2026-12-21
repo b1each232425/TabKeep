@@ -1,0 +1,74 @@
+.daily-panel { height: 100%; min-width: 0; overflow: auto; border-radius: inherit; color: #203b56; }
+.daily-inner { max-width: 1380px; margin: auto; padding: 24px clamp(18px, 3vw, 48px); }
+.daily-header, .daily-date, .daily-intro, .daily-panel h2, .daily-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.daily-header { margin-bottom: 20px; }
+.daily-header h1 { margin: 0 auto 0 0; font-size: 21px; }
+.daily-date { gap: 6px; }
+.daily-date input { min-width: 0; height: 36px; padding: 0 8px; border: 1px solid var(--reader-border); border-radius: 8px; color: inherit; font-size: 14px; }
+.daily-schedule { display: inline-flex; align-items: center; gap: 6px; }
+.daily-schedule .tk-picker { height: 32px; gap: 6px; padding: 0 9px; color: var(--reader-blue-dark); font-weight: 600; font-variant-numeric: tabular-nums; }
+.daily-schedule .tk-picker svg { color: inherit; }
+.daily-schedule .tk-picker:is(:hover,[aria-expanded=true]) { background: var(--reader-blue-soft); border-color: #96c5e8; }
+.daily-clock { display: grid; gap: 12px; padding: 0 4px 4px; font-variant-numeric: tabular-nums; }
+.daily-clock-fields { display: flex; justify-content: center; align-items: center; gap: 10px; }
+.daily-clock-fields::before { content: ":"; order: 1; font-size: 22px; font-weight: 600; }
+.daily-clock-fields div { display: grid; width: 72px; }
+.daily-clock-fields div:last-child { order: 2; }
+.daily-clock-fields input { width: 100%; height: 46px; text-align: center; border: 1px solid var(--reader-border); border-radius: 8px; background: #f5f9fd; color: #183c5e; font-size: 24px; font-weight: 600; }
+.daily-clock-fields input[aria-invalid=true] { border-color: #ba4141; }
+.daily-clock small { color: #a43232; text-align: center; }
+.daily-clock button:not(.reader-button) { display: grid; place-items: center; min-height: 30px; border: 0; border-radius: 6px; background: transparent; color: #47617b; cursor: pointer; }
+.daily-clock-presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; font-size: 13px; }
+.daily-clock-presets button:not(.reader-button) { background: #f3f6f9; }
+.daily-clock button:not(.reader-button):is(:hover,[aria-pressed=true]) { background: #deefff; color: #095896; }
+.daily-clock-actions { display: flex; justify-content: flex-end; gap: 10px; padding-top: 10px; border-top: 1px solid var(--reader-border); }
+.daily-clock-actions .reader-button { min-height: 32px; padding: 0 16px; }
+.daily-schedule ~ span { margin-left: auto; }
+.daily-panel .reader-icon-button:disabled { opacity: .45; cursor: default; }
+.daily-panel .reader-button { min-height: 36px; padding: 0 12px; }
+.daily-intro { margin-bottom: 18px; }
+.daily-intro, .daily-note { font-size: 13px; line-height: 1.7; color: #536c83; }
+.daily-panel h2 { margin: 0; font-size: 16px; }
+.daily-panel h2 span { font-size: 12px; color: #5d7489; font-weight: 400; }
+.daily-related { display: inline-block; margin-top: 7px; font-size: 13px; line-height: 1.6; }
+.daily-event-footer, .daily-feedback, .daily-sources { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: #526b82; }
+.daily-event-footer { margin-top: 10px; justify-content: space-between; }
+.daily-sources a { padding: 6px 0; }
+.daily-feedback { gap: 5px; }
+.daily-feedback button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; min-height: 32px; border: none; border-radius: 6px; cursor: pointer; color: inherit; background: transparent; font: inherit; }
+.daily-feedback button:hover, .daily-feedback button[aria-pressed=true] { color: var(--reader-blue-dark); background: #eaf4ff; }
+.daily-feedback button:disabled { opacity: .6; cursor: wait; }
+.daily-feedback [role=alert] { color: #a52a24; }
+.daily-panel :is(a, button):focus-visible { outline: 2px solid #1a74bb; outline-offset: 2px; }
+.daily-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: clamp(28px, 4vw, 64px); }
+.daily-single { max-width: 920px; }
+.daily-section + .daily-section { margin-top: 24px; }
+.daily-section h2 { padding-bottom: 12px; border-bottom: 1px solid var(--reader-border); }
+.daily-section article { padding: 16px 0; overflow-wrap: anywhere; }
+.daily-section article + article { border-top: 1px solid #edf2f7; }
+.daily-meta { font-size: 12px; line-height: 1.5; color: #5a7288; gap: 4px 12px; }
+.daily-meta span:first-child { color: var(--reader-blue-dark); font-weight: 600; }
+.daily-section h3 { font-size: 16px; line-height: 1.55; margin: 5px 0 0; color: #172f48; }
+.daily-inner > .daily-section h3, .daily-grid > .daily-section h3 { font-size: 18px; }
+.daily-section .daily-related, .daily-section .daily-sources a { color: var(--reader-blue-dark); }
+.daily-feedback svg { width: 14px; height: 14px; }
+.daily-grid > aside h3 { font-size: 15px; }
+.daily-section a { color: inherit; text-decoration: none; }
+.daily-section a:hover { color: var(--reader-blue-dark); text-decoration: underline; }
+.daily-section a svg { width: 14px; height: 14px; margin-left: 4px; vertical-align: middle; color: var(--reader-muted); }
+.daily-section p, .daily-empty p { margin: 6px 0 0; color: #47617b; font-size: 14px; line-height: 1.8; }
+.daily-note { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--reader-border); }
+.daily-empty { padding: 64px 0; text-align: center; }
+.daily-empty h2 { justify-content: center; }
+.daily-empty button { margin-top: 16px; }
+@media (max-width: 1060px) {
+  .daily-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .daily-panel { height: auto; overflow: visible; }
+}
+@media (max-width: 580px) {
+  .daily-date { width: 100%; order: 1; }
+  .daily-date input { flex: 1; }
+  .daily-inner { padding: 16px 12px; }
+}

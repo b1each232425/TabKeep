@@ -1,0 +1,19 @@
+.background-explanation { margin: 0 0 14px; color: #486076; }
+.background-options { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.background-options label { display: flex; align-items: flex-start; gap: 10px; border: 1px solid #dce5ee; border-radius: 9px; padding: 12px; }
+.background-options:enabled label { cursor: pointer; }
+.background-options label:has(:checked) { background: #f1f8ff; border-color: #78b3e2; }
+.background-options input { margin: 4px 0 0; accent-color: #126eb7; }
+.background-options small { display: block; margin-top: 3px; font-size: 13px; color: #536d85; }
+.watch-background-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: #fff7e7; color: #754809; font-size: 13px; border-radius: 8px; padding: 10px 12px; }
+.watch-background-hint span { flex: 1 1 230px; }
+@media (max-width: 990px) {
+  .reader-topbar .reader-local-state { display: none; }
+}
+@media (max-width: 850px) {
+  .reader-topbar-actions .reader-background span { display: none; }
+}
+@media (max-width: 720px) {
+  .reader-topbar .reader-brand-section { display: none; }
+  .reader-topbar .reader-topbar-actions .reader-button span { display: none; }
+}

@@ -2,15 +2,21 @@
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 
+from schemas.connections import BackgroundPolicy, NewsBackgroundStatus
 from schemas.news import (
+    DailyBrief,
+    DailyEdition,
+    DailySchedule,
+    MonitorRecheckRequest,
+    MonitorRecheckResponse,
     NewsItem,
     NewsItemListResponse,
     NewsReadingHistoryItem,
@@ -25,11 +31,11 @@ from schemas.news import (
     NewsSourceMutationResponse,
     NewsSourceRefreshResult,
     NewsSourceDeleteResponse,
-    GitHubWatchImportRequest,
-    GitHubWatchImportResponse,
-    GitHubWatchSubscribeRequest,
-    GitHubWatchSubscribeResponse,
-    GitHubWatchedRepository,
+    GitHubStarImportRequest,
+    GitHubStarImportResponse,
+    GitHubStarSubscribeRequest,
+    GitHubStarSubscribeResponse,
+    GitHubStarredRepository,
     GitHubActivityEvent,
     GitHubActivityEventListResponse,
     GitHubCredentialStatusResponse,
@@ -49,6 +55,8 @@ from schemas.news import (
     InterestEventsRequest,
     InterestEventsResponse,
     InterestProfile,
+    InterestPreference,
+    InterestPreferencesResponse,
     InterestProfileRebuildResponse,
     InterestProfileResponse,
     InterestSuggestionDecisionRequest,
@@ -71,13 +79,60 @@ from schemas.news import (
     TopicSearchCommentTaskResponse,
 )
 from services import storage
-from services.auth import require_api_token
-from services.news import browser_history, civitai as civitai_watch, collector, db, github as github_watch, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
+from services.auth import is_auth_disabled, require_api_token
+from services.news import browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
 from services.news.tieba import parse_forum_name
 from services.news.web_auth import NEWS_SESSION_COOKIE, is_valid_session_exchange_origin, require_news_access
-from services.news import web_sessions
+from services.news import automation, clusters, daily, daily_archive, monitors, web_sessions
 
 router = APIRouter(prefix="/news", tags=["资讯"])
+
+
+def _edition_day(day: date | None) -> date:
+    yesterday = date.today() - timedelta(days=1)
+    if day and day > yesterday:
+        raise HTTPException(status_code=422, detail="请选择昨天或更早的日期")
+    return day or yesterday
+
+
+@router.get("/daily/edition", dependencies=[Depends(require_news_access)])
+def read_edition(day: date | None = None) -> DailyEdition:
+    return daily_archive.read(_edition_day(day))
+
+
+@router.post("/daily/schedule", dependencies=[Depends(require_news_access)])
+def schedule_edition(settings: DailySchedule) -> DailySchedule:
+    return daily_archive.set_schedule(settings)
+
+
+@router.post("/daily/edition", dependencies=[Depends(require_news_access)])
+async def generate_edition(day: date) -> DailyEdition:
+    target = _edition_day(day)
+    try:
+        await daily_archive.publish(target, automatic=False)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="日报生成失败，请稍后重试。已有日报已保留。") from exc
+    return await asyncio.to_thread(daily_archive.read, target)
+
+
+@router.get("/daily", response_model=DailyBrief, dependencies=[Depends(require_news_access)])
+def daily_brief(day: date | None = None) -> DailyBrief:
+    if day and day > date.today():
+        raise HTTPException(status_code=422, detail="请选择今天或更早的日期")
+    return daily.build(day or date.today())
+
+
+@router.post("/daily/insights", response_model=DailyBrief, dependencies=[Depends(require_news_access)])
+async def daily_insights(day: date, revision: str, automatic: bool = False) -> DailyBrief:
+    brief = await asyncio.to_thread(daily_brief, day)
+    if revision != brief.revision:
+        raise HTTPException(status_code=409, detail="资讯有更新，请刷新日报后再生成简报")
+    if not brief.canSummarize:
+        raise HTTPException(status_code=409, detail="没有可提炼的资讯或尚未配置模型")
+    try:
+        return await daily.generate(brief, automatic)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="暂时无法生成简报，可以稍后重试") from exc
 
 
 def _timestamp() -> str:
@@ -89,7 +144,7 @@ def _source_model(row: dict[str, object]) -> NewsSource:
     xiaoheihe_section = None
     xiaoheihe_platform = None
     xiaoheihe_topic_id = None
-    source_url = str(row["url"])
+    source_url = str(row["feed_url"] if source_type == "web_monitor" else row["url"])
     if source_type == "xiaoheihe":
         source_url = xiaoheihe.HOMEPAGE_URL
         try:
@@ -299,9 +354,10 @@ async def subscribe_xiaoheihe_topics(
     dependencies=[Depends(require_api_token)],
     summary="创建资讯网页的一次性授权票据",
 )
-def create_browser_session_ticket(response: Response) -> NewsBrowserSessionTicketResponse:
+def create_browser_session_ticket(request: Request, response: Response) -> NewsBrowserSessionTicketResponse:
     """签发给桌面端使用的一次性短时授权票据。"""
-    ticket = web_sessions.create_ticket()
+    token = request.headers.get("x-tabkeep-token")
+    ticket = web_sessions.create_ticket(can_manage_background=bool(token and token == storage.get_api_token()))
     response.headers["Cache-Control"] = "no-store"
     return NewsBrowserSessionTicketResponse(ticket=ticket)
 
@@ -328,6 +384,10 @@ def exchange_browser_session_ticket(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="授权票据已失效，请从桌面端重新打开资讯入口",
         )
+    # 点击扩展通知打开资讯时，不覆盖同一浏览器里仍有效的桌面端授权。
+    if web_sessions.can_manage_background(request.cookies.get(NEWS_SESSION_COOKIE)) and not web_sessions.can_manage_background(session):
+        _no_store(response)
+        return NewsBrowserSessionExchangeResponse(ok=True)
     response.set_cookie(
         key=NEWS_SESSION_COOKIE,
         value=session,
@@ -338,6 +398,27 @@ def exchange_browser_session_ticket(
     )
     response.headers["Cache-Control"] = "no-store"
     return NewsBrowserSessionExchangeResponse(ok=True)
+
+
+@router.get("/background", dependencies=[Depends(require_news_access)])
+def news_background_status(request: Request, response: Response) -> NewsBackgroundStatus:
+    """资讯页和扩展共用后台处理状态。"""
+    _no_store(response)
+    allowed = is_auth_disabled() or web_sessions.can_manage_background(request.cookies.get(NEWS_SESSION_COOKIE))
+    return NewsBackgroundStatus(**db.background_status(), canManage=allowed)
+
+
+@router.post("/background", dependencies=[Depends(require_news_access)])
+def update_news_background(
+    request: Request, response: Response, payload: BackgroundPolicy
+) -> NewsBackgroundStatus:
+    """只允许桌面端打开的资讯页确认后台处理范围。"""
+    if not is_valid_session_exchange_origin(request) or not (
+        is_auth_disabled() or web_sessions.can_manage_background(request.cookies.get(NEWS_SESSION_COOKIE))
+    ):
+        raise HTTPException(403, "请从 TabKeep 桌面端重新打开资讯工作台后修改。")
+    db.set_background_policy(payload.mode)
+    return news_background_status(request, response)
 
 
 @router.get(
@@ -354,15 +435,15 @@ def list_sources() -> NewsSourceListResponse:
 
 
 @router.post(
-    "/github/watch-list",
-    response_model=GitHubWatchImportResponse,
+    "/github/star-list",
+    response_model=GitHubStarImportResponse,
     dependencies=[Depends(require_news_access)],
-    summary="读取当前 GitHub 账号的 Watch 仓库",
+    summary="读取当前 GitHub 账号的 Star 仓库",
 )
-async def import_github_watch_list(
-    request: GitHubWatchImportRequest,
+async def import_github_star_list(
+    request: GitHubStarImportRequest,
     response: Response,
-) -> GitHubWatchImportResponse:
+) -> GitHubStarImportResponse:
     _no_store(response)
     token = (request.token or "").strip()
     if not token:
@@ -374,8 +455,8 @@ async def import_github_watch_list(
         raise HTTPException(status_code=422, detail="请粘贴 GitHub Token；验证成功后会保存在本机安全凭据库")
 
     try:
-        viewer_login, repositories, truncated = await github_watch.list_watched_repositories(token)
-    except github_watch.GitHubWatchError as error:
+        viewer_login, repositories, truncated = await github_star.list_starred_repositories(token)
+    except github_star.GitHubStarError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
     credential_saved = request.token is None or not request.token.strip()
@@ -392,13 +473,13 @@ async def import_github_watch_list(
         if bool(source.get("is_active"))
     }
     items = [
-        GitHubWatchedRepository(
+        GitHubStarredRepository(
             **repository,
             isSubscribed=f"https://github.com/{repository['fullName']}/releases.atom".casefold() in active_source_urls,
         )
         for repository in repositories
     ]
-    return GitHubWatchImportResponse(
+    return GitHubStarImportResponse(
         viewerLogin=viewer_login,
         items=items,
         truncated=truncated,
@@ -437,15 +518,17 @@ def delete_github_credential(response: Response) -> GitHubCredentialDeleteRespon
 
 
 @router.post(
-    "/github/watch-list/subscribe",
-    response_model=GitHubWatchSubscribeResponse,
+    "/github/star-list/subscribe",
+    response_model=GitHubStarSubscribeResponse,
     dependencies=[Depends(require_news_access)],
     summary="订阅所选 GitHub 仓库的 Releases",
 )
-async def subscribe_github_watched_repositories(
-    request: GitHubWatchSubscribeRequest,
+async def subscribe_github_starred_repositories(
+    request: GitHubStarSubscribeRequest,
     response: Response,
-) -> GitHubWatchSubscribeResponse:
+    background_tasks: BackgroundTasks,
+    background: bool = False,
+) -> GitHubStarSubscribeResponse:
     _no_store(response)
     selected_source_ids: list[str] = []
     already_subscribed = 0
@@ -473,6 +556,19 @@ async def subscribe_github_watched_repositories(
         await asyncio.to_thread(interest.record_subscription_added, source_id)
         selected_source_ids.append(source_id)
 
+    if not selected_source_ids:
+        return GitHubStarSubscribeResponse(sources=[], alreadySubscribed=already_subscribed)
+    if background:
+        sources = []
+        for source_id in selected_source_ids:
+            row = await asyncio.to_thread(db.get_source, source_id)
+            if row is not None:
+                sources.append(_source_model(row))
+        background_tasks.add_task(collector.refresh_sources, selected_source_ids)
+        return GitHubStarSubscribeResponse(
+            sources=sources, alreadySubscribed=already_subscribed, syncPending=True,
+        )
+
     refresh_results = await collector.refresh_sources(selected_source_ids)
     sources: list[NewsSource] = []
     new_items = 0
@@ -487,7 +583,7 @@ async def subscribe_github_watched_repositories(
         if source is not None:
             sources.append(_source_model(source))
 
-    return GitHubWatchSubscribeResponse(
+    return GitHubStarSubscribeResponse(
         sources=sources,
         newItems=new_items,
         historicalItems=historical_items,
@@ -805,6 +901,14 @@ async def subscribe_civitai_favorite_models(
     )
 
 
+@router.get("/interests/outcomes", dependencies=[Depends(require_news_access)])
+def recommendation_outcomes(response: Response, days: int = Query(7, ge=1, le=90),
+                            surface: Literal["daily", "feed", "all"] = "all"):
+    from services.news.outcomes import report
+    _no_store(response)
+    return report(days, surface)
+
+
 @router.post(
     "/interests/events",
     response_model=InterestEventsResponse,
@@ -818,6 +922,8 @@ def record_interest_events(payload: InterestEventsRequest) -> InterestEventsResp
                 "event_key": event.eventKey,
                 "event_type": event.eventType,
                 "item_id": event.itemId,
+                "surface": event.surface,
+                "topic_key": event.topic if event.surface else None,
             }
             for event in payload.events
         ]
@@ -840,6 +946,7 @@ def record_browser_history_visits(
         [
             {
                 "client_id": visit.clientId,
+                "browser": visit.browser,
                 "visit_id": visit.visitId,
                 "url": visit.url,
                 "title": visit.title,
@@ -923,6 +1030,49 @@ def cancel_browser_history_import(batch_id: str, response: Response) -> BrowserH
     return BrowserHistoryImportResponse(**result)
 
 
+@router.get("/interests/preferences", dependencies=[Depends(require_news_access)])
+def get_interest_preferences(request: Request, response: Response) -> InterestPreferencesResponse:
+    _no_store(response)
+    topics = interest.current_profile()["topics"]
+    return InterestPreferencesResponse(
+        topics=[t for t in topics if not t.get("examples")], preferences=db.interest_preferences(),
+        clusters=[t for t in topics if t.get("examples")],
+        analysisEnabled=automation.models_ready() and db.background_policy() != "off",
+        canAnalyze=is_auth_disabled() or web_sessions.can_manage_background(request.cookies.get(NEWS_SESSION_COOKIE)),
+    )
+
+
+@router.post("/interests/preferences", dependencies=[Depends(require_news_access)])
+def update_interest_preferences(payload: InterestPreference, request: Request, response: Response) -> InterestPreferencesResponse:
+    _no_store(response)
+    value = payload.value.strip()
+    if payload.kind == "topic":
+        value = value.casefold()
+        if payload.action == "reduce" or len(value) > 64 or not any(c.isalnum() for c in value):
+            raise HTTPException(status_code=422, detail="请填写有效话题，最多 64 个字符")
+    elif payload.action not in {"reduce", "reset"} or not value:
+        raise HTTPException(status_code=422, detail="无效的来源偏好")
+    elif payload.action == "reduce" and not db.get_source(value):
+        raise HTTPException(status_code=404, detail="来源已移除")
+    db.set_interest_preference(payload.kind, value, payload.action)
+    return get_interest_preferences(request, response)
+
+
+@router.post("/interests/analyze", dependencies=[Depends(require_news_access)])
+async def analyze_interests(request: Request, response: Response) -> InterestPreferencesResponse:
+    if not is_valid_session_exchange_origin(request) or not (
+        is_auth_disabled() or web_sessions.can_manage_background(request.cookies.get(NEWS_SESSION_COOKIE))
+    ):
+        raise HTTPException(403, "请从桌面端打开资讯工作台后分析。")
+    if not automation.models_ready() or db.background_policy() == "off":
+        raise HTTPException(409, "请启用主模型和语义检索，并恢复资讯后台处理。")
+    try:
+        await asyncio.wait_for(clusters.refresh(manual=True), timeout=120)
+    except Exception as exc:
+        raise HTTPException(502, "暂时无法分析兴趣，已保留原有推荐。") from exc
+    return await asyncio.to_thread(get_interest_preferences, request, response)
+
+
 @router.get(
     "/interests/profile",
     response_model=InterestProfileResponse,
@@ -933,7 +1083,7 @@ def get_interest_profile(response: Response) -> InterestProfileResponse:
     _no_store(response)
     profile = interest.latest_profile()
     return InterestProfileResponse(
-        profile=InterestProfile(**profile) if profile else None,
+        profile=InterestProfile(**interest.with_clusters(profile)) if profile else None,
         eventCount=db.count_interest_events(),
     )
 
@@ -947,7 +1097,7 @@ def get_interest_profile(response: Response) -> InterestProfileResponse:
 async def rebuild_interest_profile(response: Response) -> InterestProfileRebuildResponse:
     _no_store(response)
     profile = await asyncio.to_thread(interest.rebuild_profile)
-    return InterestProfileRebuildResponse(profile=InterestProfile(**profile))
+    return InterestProfileRebuildResponse(profile=InterestProfile(**interest.with_clusters(profile)))
 
 
 @router.post(
@@ -1231,6 +1381,20 @@ async def refresh_all_sources(
     )
 
 
+@router.post("/monitors/{sid}/recheck", dependencies=[Depends(require_news_access)])
+def recheck_monitor(sid: str, request: MonitorRecheckRequest) -> MonitorRecheckResponse:
+    return MonitorRecheckResponse(**monitors.recheck(sid, request.ids))
+
+
+@router.post("/local-search", dependencies=[Depends(require_api_token)])
+def local_search(q: str = Body(embed=True, max_length=120)):
+    if not q.strip():
+        return []
+    rows, _ = db.search_items(q, None, 20, 0)
+    return [{"title": row["title"], "url": row["url"], "source": row["source_title"]}
+            for row in rows if row.get("url")]
+
+
 @router.get(
     "/items",
     response_model=NewsItemListResponse,
@@ -1239,25 +1403,28 @@ async def refresh_all_sources(
 )
 async def list_items(
     source_id: str | None = Query(default=None, alias="sourceId"),
-    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai"]] | None = Query(
+    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "web_monitor"]] | None = Query(
         default=None,
         alias="sourceType",
     ),
     view: str = Query(default="latest", pattern="^(latest|recommended)$"),
+    snapshot: str | None = Query(default=None, max_length=64),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    monitor_scope: Literal["current", "stopped"] | None = Query(default=None, alias="monitorScope"),
 ) -> NewsItemListResponse:
     selected_source_types = list(dict.fromkeys(source_types or [])) or None
     if view == "recommended":
         result = await interest.recommended_items(
-            source_id, limit, offset, selected_source_types
+            source_id, limit, offset, selected_source_types, snapshot
         )
         rows = result["items"]
         total = int(result["total"])
         recommendation_state = str(result["recommendation_state"])
     else:
         rows, total = db.list_items(
-            source_id, limit, offset, source_types=selected_source_types
+            source_id, limit, offset, source_types=selected_source_types,
+            monitor_scope=monitor_scope if isinstance(monitor_scope, str) else None,
         )
         recommendation_state = "not_applicable"
     items = [
@@ -1305,6 +1472,8 @@ async def list_items(
                 if row.get("recommendation_reason")
                 else None
             ),
+            recommendationTopic=row.get("recommendation_topic"),
+            relatedSources=row.get("related_sources", []),
             githubActivityDay=(
                 str(row["github_activity_day"]) if row.get("github_activity_day") else None
             ),
@@ -1325,6 +1494,7 @@ async def list_items(
         offset=offset,
         view=view,
         recommendationState=recommendation_state,
+        snapshot=result.get("snapshot") if view == "recommended" else None,
     )
 
 
@@ -1470,12 +1640,15 @@ def save_topic_search_preference(
     summary="在资讯弹窗中载入平台登录二维码",
 )
 async def start_topic_search_login(
+    request: Request,
     provider: Literal["tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"],
     response: Response,
 ) -> TopicSearchAuthResponse:
     _no_store(response)
     try:
-        return TopicSearchAuthResponse(**await topic_search.browser_sessions.start_login(provider))
+        return TopicSearchAuthResponse(**await topic_search.browser_sessions.start_login(
+            provider, "edge" if "Edg/" in request.headers.get("user-agent", "") else "chrome",
+        ))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1524,12 +1697,26 @@ async def cancel_topic_search_login(
     dependencies=[Depends(require_news_access)],
     summary="读取平台独立登录连接状态",
 )
-def get_topic_search_login_status(
+async def get_topic_search_login_status(
     provider: Literal["tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"],
     response: Response,
 ) -> TopicSearchAuthResponse:
     _no_store(response)
-    return TopicSearchAuthResponse(**topic_search.browser_sessions.status(provider))
+    return TopicSearchAuthResponse(**await topic_search.browser_sessions.check_login(provider))
+
+
+@router.post(
+    "/topic-search/auth/{provider}/check",
+    response_model=TopicSearchAuthResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="重新检测已保存的平台登录状态",
+)
+async def check_topic_search_login(
+    provider: Literal["tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"],
+    response: Response,
+) -> TopicSearchAuthResponse:
+    _no_store(response)
+    return TopicSearchAuthResponse(**await topic_search.browser_sessions.check_login(provider, reconnect=True))
 
 
 @router.delete(

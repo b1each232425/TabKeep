@@ -39,7 +39,7 @@ def build_messages(categories: list[TabCategory], tabs: list[TabData]) -> list[d
                 "你是一个浏览器标签页分类助手。给定一组分类(名称+可选描述)和一组标签页(id+标题+URL),"
                 "请把每个标签页归到最符合的分类。\n"
                 '严格输出 JSON 对象:key 是标签页的 id(数字),value 是分类名称(字符串)。'
-                '若都不符合,value 用 "未分类"。只输出 JSON,不要其他文字。'
+                '仅使用列表中的名称。没有合适分类或无法判断时用 "其他"。只输出 JSON,不要其他文字。'
             ),
         },
         {
@@ -95,4 +95,10 @@ async def classify_tabs(
     """
     messages = build_messages(categories, tabs)
     raw = await chat_completion(model_config, messages)
-    return parse_classification(raw), raw
+    parsed = parse_classification(raw)
+    names = {c.name.strip() for c in categories}
+    result = {}
+    for tab in tabs:
+        name = parsed.get(tab.id, "").strip()
+        result[tab.id] = name if name in names and name not in ("", "未分类") else "其他"
+    return result, raw

@@ -1,0 +1,9 @@
+diff --git a/index.json b/index.json
+--- a/index.json
++++ b/index.json
+@@ -76,4 +76,4 @@
+   },
+   "resolvers": ["@parcel/resolver-default"],
+-  "reporters": ["@parcel/reporter-dev-server"]
++  "reporters": []
+ }

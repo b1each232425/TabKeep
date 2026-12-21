@@ -3,7 +3,6 @@ import { apiFetch } from "../config/api"
 const STATE_KEY = "tabkeepBrowserHistorySync"
 const CLIENT_ID_KEY = "tabkeepBrowserHistoryClientId"
 const ALARM_NAME = "syncBrowserHistory"
-const INITIAL_DAYS = 90
 const BACKFILL_WINDOW_DAYS = 7
 const QUERY_RESULT_LIMIT = 50_000
 const VISIT_BATCH_SIZE = 100
@@ -12,6 +11,7 @@ const ALARM_PERIOD_MINUTES = 5
 
 export interface BrowserHistorySyncState {
   enabled: boolean
+  since: number
   syncing: boolean
   initialImportCompleted: boolean
   lastSyncedAt: string | null
@@ -26,6 +26,7 @@ export interface BrowserHistorySyncStatus extends BrowserHistorySyncState {
 
 interface BrowserHistoryVisitPayload {
   clientId: string
+  browser: "edge" | "chrome"
   visitId: string
   url: string
   title: string
@@ -34,7 +35,8 @@ interface BrowserHistoryVisitPayload {
 }
 
 const DEFAULT_STATE: BrowserHistorySyncState = {
-  enabled: true,
+  enabled: false,
+  since: 0,
   syncing: false,
   initialImportCompleted: false,
   lastSyncedAt: null,
@@ -57,7 +59,7 @@ async function writeState(state: BrowserHistorySyncState): Promise<void> {
   await chrome.storage.local.set({ [STATE_KEY]: state })
 }
 
-async function getClientId(): Promise<string> {
+export async function getClientId(): Promise<string> {
   const stored = await chrome.storage.local.get(CLIENT_ID_KEY)
   const existing = stored[CLIENT_ID_KEY]
   if (typeof existing === "string" && /^[a-f0-9]{32}$/.test(existing)) return existing
@@ -74,52 +76,38 @@ export async function getBrowserHistorySyncStatus(): Promise<BrowserHistorySyncS
   return { ...state, permissionGranted }
 }
 
-export async function enableBrowserHistorySync(): Promise<BrowserHistorySyncStatus> {
-  const permissionGranted = await chrome.permissions.contains({ permissions: ["history"] })
-  const state = await readState()
-  if (!permissionGranted) {
-    await writeState({
-      ...state,
-      enabled: true,
-      syncing: false,
-      lastError: "浏览历史权限不可用，请在浏览器扩展设置中启用",
-    })
-    await chrome.alarms.clear(ALARM_NAME)
-    return getBrowserHistorySyncStatus()
-  }
-  await getClientId()
-  await writeState({ ...state, enabled: true, syncing: false, lastError: null })
-  chrome.alarms.create(ALARM_NAME, {
-    delayInMinutes: 1,
-    periodInMinutes: ALARM_PERIOD_MINUTES,
-  })
-  return getBrowserHistorySyncStatus()
+export type CollectionPolicy = {
+  history: "off" | "now" | "90days"
+  since: number
+  options: { enabled: boolean; idle: number; media: boolean; merge: boolean }
+  blocked: string[]
+  barrier: number
 }
 
-export async function restoreBrowserHistorySyncAlarm(): Promise<void> {
-  const [state, permissionGranted] = await Promise.all([
-    readState(),
-    chrome.permissions.contains({ permissions: ["history"] }),
-  ])
-  if (!permissionGranted) {
-    await writeState({
-      ...state,
-      enabled: true,
-      syncing: false,
-      lastError: "浏览历史权限不可用，请在浏览器扩展设置中启用",
-    })
-    await chrome.alarms.clear(ALARM_NAME)
+export async function collectionPolicy(onOffline?: () => void): Promise<CollectionPolicy | undefined> {
+  let res: Response
+  try {
+    res = await apiFetch("/history/collection", { signal: AbortSignal.timeout(4000) })
+  } catch (error) {
+    if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) onOffline?.()
     return
   }
+  // Explicit rejection and invalid responses must never renew offline consent.
+  if (res.ok) return res.json().catch(() => undefined)
+}
 
-  await getClientId()
-  await writeState({ ...state, enabled: true, syncing: false, lastError: null })
-  const existingAlarm = await chrome.alarms.get(ALARM_NAME)
-  if (!existingAlarm) {
-    chrome.alarms.create(ALARM_NAME, {
-      delayInMinutes: 1,
-      periodInMinutes: ALARM_PERIOD_MINUTES,
-    })
+export async function restoreBrowserHistorySyncAlarm(policy?: CollectionPolicy): Promise<void> {
+  const rules = policy ?? await collectionPolicy()
+  if (!rules) return
+  if (rules.history === "off" || !rules.since ||
+      !await chrome.permissions.contains({ permissions: ["history"] })) {
+    await chrome.alarms.clear(ALARM_NAME)
+    await writeState({ ...DEFAULT_STATE })
+    return
+  }
+  if (!await chrome.alarms.get(ALARM_NAME)) {
+    await chrome.alarms.create(ALARM_NAME, { delayInMinutes: 1, periodInMinutes: ALARM_PERIOD_MINUTES })
+    void runBrowserHistorySync()
   }
 }
 
@@ -142,11 +130,32 @@ async function postVisitBatch(visits: BrowserHistoryVisitPayload[]): Promise<num
   return typeof result.accepted === "number" ? result.accepted : 0
 }
 
+// 每次监控最多排除一条最接近的自动导航。跨批次仍在完整访问列表中匹配。
+function monitorVisitIds(visits: chrome.history.VisitItem[], times: number[]) {
+  const excluded = new Set<string>()
+  for (const time of times) {
+    let nearest: string | undefined
+    let distance = 5000
+    for (const visit of visits) {
+      if (visit.visitTime == null || excluded.has(visit.visitId)) continue
+      if (visit.transition !== "link" && visit.transition !== "auto_toplevel") continue
+      const delta = Math.abs(time - visit.visitTime)
+      if (delta < distance) {
+        nearest = visit.visitId
+        distance = delta
+      }
+    }
+    if (nearest !== undefined) excluded.add(nearest)
+  }
+  return excluded
+}
+
 async function collectRange(
   rangeStart: number,
   rangeEnd: number,
   clientId: string,
   seenVisitIds: Set<string>,
+  monitorTimes: Map<string, number[]>,
   enqueue: (visit: BrowserHistoryVisitPayload) => Promise<void>,
 ): Promise<void> {
   const pages = await chrome.history.search({
@@ -160,8 +169,8 @@ async function collectRange(
     if (midpoint <= rangeStart || rangeEnd - rangeStart < 60_000) {
       throw new Error("浏览历史范围过大，当前时间段无法完整读取")
     }
-    await collectRange(rangeStart, midpoint, clientId, seenVisitIds, enqueue)
-    await collectRange(midpoint, rangeEnd, clientId, seenVisitIds, enqueue)
+    await collectRange(rangeStart, midpoint, clientId, seenVisitIds, monitorTimes, enqueue)
+    await collectRange(midpoint, rangeEnd, clientId, seenVisitIds, monitorTimes, enqueue)
     return
   }
 
@@ -173,14 +182,17 @@ async function collectRange(
       const url = page.url
       if (!url || url.length > 4096 || !/^https?:\/\//i.test(url)) return
       const visits = await chrome.history.getVisits({ url })
+      const monitored = monitorVisitIds(visits, monitorTimes.get(url) ?? [])
       for (const visit of visits) {
         const visitedAt = visit.visitTime
         if (visitedAt === undefined || visitedAt < rangeStart || visitedAt > rangeEnd) continue
+        if (monitored.has(visit.visitId)) continue
         if (visit.transition === "auto_subframe" || visit.transition === "manual_subframe") continue
         if (seenVisitIds.has(visit.visitId)) continue
         seenVisitIds.add(visit.visitId)
         await enqueue({
           clientId,
+          browser: /Edg\//.test(navigator.userAgent) ? "edge" : "chrome",
           visitId: visit.visitId,
           url,
           title: (page.title ?? "").slice(0, 500),
@@ -197,28 +209,32 @@ export async function runBrowserHistorySync(): Promise<void> {
   syncRunning = true
   let state = { ...DEFAULT_STATE }
   try {
-    state = await readState()
-    state = { ...state, enabled: true }
-    const permissionGranted = await chrome.permissions.contains({ permissions: ["history"] })
-    if (!permissionGranted) {
-      state = {
-        ...state,
-        enabled: true,
-        syncing: false,
-        lastError: "浏览历史权限不可用，请在浏览器扩展设置中启用",
-      }
-      await writeState(state)
+    const rules = await collectionPolicy()
+    if (!rules) return
+    if (rules.history === "off" || !rules.since ||
+        !await chrome.permissions.contains({ permissions: ["history"] })) {
       await chrome.alarms.clear(ALARM_NAME)
+      await writeState({ ...DEFAULT_STATE })
       return
     }
-
+    state = await readState()
+    if (state.since !== rules.since) state = { ...DEFAULT_STATE, since: rules.since }
+    state.enabled = true
     const endTime = Date.now()
-    const initialImport = state.lastSyncedAt === null
-    const rangeStart = initialImport
-      ? endTime - INITIAL_DAYS * 24 * 60 * 60 * 1000
-      : Math.max(0, Date.parse(state.lastSyncedAt!) - 60_000)
+    const rangeStart = Math.max(rules.since, state.lastSyncedAt ? Date.parse(state.lastSyncedAt) - 60000 : 0)
     const clientId = await getClientId()
     const seenVisitIds = new Set<string>()
+    const storedMonitorVisits = (await chrome.storage.local.get("watchVisits")).watchVisits as Record<string, number> | undefined
+    const monitorTimes = new Map<string, number[]>()
+    const cutoff = endTime - 90 * 24 * 60 * 60 * 1000
+    for (const [key, time] of Object.entries(storedMonitorVisits ?? {})) {
+      const separator = key.lastIndexOf("|")
+      if (separator <= 0 || time < cutoff) continue
+      const url = key.slice(0, separator)
+      const times = monitorTimes.get(url) ?? []
+      times.push(time)
+      monitorTimes.set(url, times)
+    }
     let queuedVisits = 0
     let acceptedVisits = 0
     let pending: BrowserHistoryVisitPayload[] = []
@@ -229,12 +245,19 @@ export async function runBrowserHistorySync(): Promise<void> {
       const batch = pending
       pending = []
       flushChain = flushChain.then(async () => {
+        const current = await collectionPolicy()
+        if (!current || current.history === "off" || current.since !== rules.since ||
+            !await chrome.permissions.contains({ permissions: ["history"] })) {
+          throw new Error("浏览记录同步已暂停")
+        }
         acceptedVisits += await postVisitBatch(batch)
       })
       return flushChain
     }
 
     const enqueue = async (visit: BrowserHistoryVisitPayload) => {
+      const host = new URL(visit.url).hostname
+      if (rules.blocked.some(d => host === d || host.endsWith("." + d))) return
       pending.push(visit)
       queuedVisits += 1
       if (pending.length >= VISIT_BATCH_SIZE) await flush()
@@ -250,6 +273,7 @@ export async function runBrowserHistorySync(): Promise<void> {
         Math.min(cursor + backfillWindowMs, endTime),
         clientId,
         seenVisitIds,
+        monitorTimes,
         enqueue,
       )
       await flush()
@@ -270,6 +294,7 @@ export async function runBrowserHistorySync(): Promise<void> {
   } catch (error) {
     state = {
       ...state,
+      enabled: false,
       syncing: false,
       lastError: error instanceof Error ? error.message : "浏览历史同步失败，稍后会自动重试",
     }

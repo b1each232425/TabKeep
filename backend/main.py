@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from routers.chatgpt import router as chatgpt_router
 from fastapi.staticfiles import StaticFiles
 
 # 三个业务路由模块
@@ -26,13 +27,21 @@ from routers.notes import router as notes_router    # /notes/* —— 笔记集�
 from routers.knowledge import router as knowledge_router  # /knowledge/* —— 本地知识库 + RAG
 from routers.ocr import router as ocr_router          # /ocr/* —— 本地 OCR 模型
 from routers.tab_groups import router as tab_groups_router  # /tab-groups —— 标签归档
+from routers.read_later import router as read_later_router
+from routers.workspaces import router as workspaces_router
+from routers.connections import router as connections_router
+from routers.history import router as history_router
+from routers.history_recall import router as recall_router
 from routers.news import router as news_router  # /news —— 本地资讯订阅采集
 
 # 跨域 + 启动钩子
-from services import storage
+from services import ocr_components, storage
+from services.history_recall import indexing as recall_index
+from services.knowledge import background as knowledge_background
 from services.news import collector as news_collector
+from services.news import github_activity
 from services.news import agent as news_agent
-from services.news import db as news_db
+from services.news import automation, clusters, daily_archive, db as news_db, monitors
 from services.news import topic_search, web_sessions, xiaoheihe_auth
 
 
@@ -43,10 +52,43 @@ from services.news import topic_search, web_sessions, xiaoheihe_auth
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # 启动:从 data/config.json 把 modelConfig / tabCategories / noteAdapter 读进内存
     storage.init()
+    # 旧组件不可用时仍可正常启动，首次识别时再由用户决定是否下载。
+    with suppress(OSError, ValueError):
+        await asyncio.to_thread(ocr_components.reuse_legacy_paddle)
+    storage.bootstrap_local_service()
     news_db.init_db()
+    await asyncio.to_thread(knowledge_background.initialize)
+    automation.sync()
+    recall_task = asyncio.create_task(recall_index.worker())
+    monitors.init()
+    watch_task = asyncio.create_task(monitors.run())
+    cluster_task = asyncio.create_task(clusters.worker(), name="tabkeep-interest-clusters")
     agent_task = asyncio.create_task(news_agent.run_worker(), name="tabkeep-news-agent")
+    history_task = asyncio.create_task(github_activity.run_backfill(), name="github-backfill")
     news_task = asyncio.create_task(news_collector.run_scheduler(), name="tabkeep-news-poller")
-    yield  # 应用运行中
+    daily_task = await daily_archive.start_worker()
+    knowledge_task = asyncio.create_task(knowledge_background.worker(), name="tabkeep-knowledge")
+    try:
+        yield  # 应用运行中
+    finally:
+        knowledge_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await knowledge_task
+    daily_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await daily_task
+    recall_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await recall_task
+    watch_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await watch_task
+    cluster_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await cluster_task
+    history_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await history_task
     news_task.cancel()
     agent_task.cancel()
     with suppress(asyncio.CancelledError):
@@ -63,7 +105,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 # ─────────────────────────────────────────────────────────────
 # FastAPI 实例
 # ─────────────────────────────────────────────────────────────
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 38471
 
@@ -106,10 +148,18 @@ app.add_middleware(
 # 注册业务路由(每个 router 在自己的模块里定义 prefix)
 app.include_router(tabs_router)
 app.include_router(classify_router)
+app.include_router(chatgpt_router)
 app.include_router(notes_router)
 app.include_router(knowledge_router)
 app.include_router(ocr_router)
+app.include_router(read_later_router)
+app.include_router(workspaces_router)
+app.include_router(history_router)
+app.include_router(connections_router)
+app.include_router(recall_router)
 app.include_router(tab_groups_router)
+app.include_router(monitors.router)
+app.include_router(monitors.worker)
 app.include_router(news_router)
 register_news_evaluation_router(app)
 app.mount(

@@ -3,8 +3,16 @@
 // Keep backend URLs and auth header construction in one place so popup
 // and background use the same endpoints.
 
-export const FASTAPI_URL = "http://127.0.0.1:38471"
-export const DESKTOP_URL = "http://127.0.0.1:38472"
+import type { SaveTabResult } from "../types/note"
+
+const dev = process.env.NODE_ENV === "development"
+const backendPort = dev ? Number(process.env.PLASMO_PUBLIC_TABKEEP_BACKEND_PORT ?? 38471) : 38471
+const desktopPort = dev ? Number(process.env.PLASMO_PUBLIC_TABKEEP_DESKTOP_PORT ?? 38472) : 38472
+export const FASTAPI_URL = `http://127.0.0.1:${backendPort}`
+export const DESKTOP_URL = `http://127.0.0.1:${desktopPort}`
+export const NEWS_READER_URL = dev && process.env.PLASMO_PUBLIC_TABKEEP_UI_PORT
+  ? `http://localhost:${Number(process.env.PLASMO_PUBLIC_TABKEEP_UI_PORT)}/news-reader/`
+  : `${FASTAPI_URL}/reader/`
 export const API_TOKEN_STORAGE_KEY = "tabkeepApiToken"
 
 export type CaptureMode = "link" | "full" | "summary"
@@ -19,6 +27,7 @@ export interface DesktopCapturePayload {
   favIconUrl?: string
   capturedAt: string
   notebookId?: string
+  collectionFolder?: string
   targetDoc?: string | null
 }
 
@@ -70,7 +79,7 @@ export interface DesktopTranslateBatchResponse {
   detail?: string
 }
 
-export type DesktopOcrProvider = "windows_ocr" | "paddleocr_json"
+export type DesktopOcrProvider = "paddleocr_v6"
 
 export interface DesktopOcrPayload {
   screenshot?: boolean
@@ -107,12 +116,33 @@ export async function setApiToken(token: string): Promise<void> {
   await chrome.storage.local.set({ [API_TOKEN_STORAGE_KEY]: token })
 }
 
-export async function ensureApiToken(): Promise<string> {
+let initializing: Promise<string> | undefined
+export function ensureApiToken(): Promise<string> {
+  return initializing ??= initializeToken().finally(() => { initializing = undefined })
+}
+
+async function initializeToken(): Promise<string> {
   const existing = await getApiToken()
   if (existing) return existing
   const token = generateToken()
   await setApiToken(token)
   return token
+}
+
+// 旧版扩展曾与桌面端共用凭据。先确认服务已保存新摘要，再替换本机值。
+export async function upgradeLegacyToken(browser: "chrome" | "edge"): Promise<boolean> {
+  const key = "tabkeepPendingUpgrade"
+  const next: string = (await chrome.storage.local.get(key))[key] || generateToken()
+  await chrome.storage.local.set({ [key]: next })
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(next))
+  const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("")
+  const response = await apiFetch("/connections/upgrade", {
+    method: "POST", signal: AbortSignal.timeout(4000), body: JSON.stringify({ browser, digest })
+  })
+  if (!response.ok || !(await response.json()).ok) return false
+  await setApiToken(next)
+  await chrome.storage.local.remove(key)
+  return true
 }
 
 export async function apiHeaders(extra?: HeadersInit): Promise<HeadersInit> {
@@ -152,18 +182,34 @@ export async function checkDesktopHealth(): Promise<boolean> {
   }
 }
 
-export async function captureWithDesktop(payload: DesktopCapturePayload): Promise<boolean> {
-  try {
-    const health = await desktopFetch("/health", { method: "GET" })
-    if (!health.ok) return false
-    const res = await desktopFetch("/capture", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    })
-    return res.ok
-  } catch {
-    return false
+// Choose the transport before submitting. A lost response may follow a successful write.
+export async function saveNote(payload: DesktopCapturePayload): Promise<SaveTabResult> {
+  // 已确认的目录直接交给提供推荐的后端，兼容不支持该字段的旧桌面端。
+  const desktop = payload.collectionFolder === undefined && await checkDesktopHealth()
+  const res = desktop
+    ? await desktopFetch("/capture", { method: "POST", body: JSON.stringify(payload) })
+    : await apiFetch("/notes/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: payload.title, url: payload.url, mode: payload.mode,
+          content: payload.contentMarkdown, excerpt: payload.excerpt,
+          collection_folder: payload.collectionFolder,
+          notebook_id: payload.notebookId ?? "", target_doc: payload.targetDoc ?? null
+        })
+      })
+  const body = await res.json()
+  const result = desktop ? body.data ?? body : body
+  if (!res.ok || !result.ok) {
+    throw new Error(result.error || result.detail || "保存失败，请检查笔记设置")
   }
+  return result
+}
+
+export function saveMessage(result: SaveTabResult, mode: CaptureMode) {
+  const label = mode === "summary" ? "摘要" : mode === "full" ? "全文" : "链接"
+  const message = result.duplicate ? label + "已收藏，跳过重复保存" : label + "已保存"
+  return result.note_id?.endsWith(".md") ? message + " · " + result.note_id : message
 }
 
 export async function translateWithDesktop(
@@ -207,9 +253,8 @@ export async function translateBatchWithDesktop(
 
 export async function ocrWithDesktop(
   payload: DesktopOcrPayload,
-  endpoint: "/ocr_recognize" | "/ocr_translate",
 ): Promise<DesktopOcrResponse> {
-  const res = await desktopFetch(endpoint, {
+  const res = await desktopFetch("/ocr_recognize", {
     method: "POST",
     body: JSON.stringify(payload),
   })

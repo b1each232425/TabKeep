@@ -50,7 +50,7 @@ export interface XiaoheiheSubscribeResult {
   newItems: number
 }
 
-export interface GitHubWatchedRepository {
+export interface GitHubStarredRepository {
   fullName: string
   description: string | null
   url: string
@@ -59,9 +59,9 @@ export interface GitHubWatchedRepository {
   isSubscribed: boolean
 }
 
-export interface GitHubWatchImportResult {
+export interface GitHubStarImportResult {
   viewerLogin: string
-  items: GitHubWatchedRepository[]
+  items: GitHubStarredRepository[]
   truncated: boolean
   credentialSaved: boolean
 }
@@ -74,7 +74,8 @@ export interface GitHubCredentialDeleteResult {
   deleted: boolean
 }
 
-export interface GitHubWatchSubscribeResult {
+export interface GitHubStarSubscribeResult {
+  syncPending?: boolean
   sources: NewsSource[]
   newItems: number
   historicalItems: number
@@ -133,6 +134,10 @@ export type TopicSearchProviderState = {
   useAuthenticated: boolean
 }
 export type TopicSearchItem = {
+  topicName?: string | null
+  commentCount?: number | null
+  commentLabel?: string | null
+  likeLabel?: string | null
   key: string
   provider: TopicSearchProviderId
   providerTitle: string
@@ -163,7 +168,7 @@ export type TopicSearchComment = {
 }
 export type TopicSearchVideoComments = {
   key: string
-  provider: VideoTopicSearchProviderId
+  provider: VideoTopicSearchProviderId | "xiaoheihe" | "weibo"
   providerTitle: string
   title: string
   url: string | null
@@ -172,7 +177,7 @@ export type TopicSearchVideoComments = {
   comments: TopicSearchComment[]
 }
 export type TopicSearchCommentProviderState = {
-  provider: VideoTopicSearchProviderId
+  provider: VideoTopicSearchProviderId | "xiaoheihe" | "weibo"
   title: string
   state: TopicSearchCommentState
   message: string
@@ -192,7 +197,7 @@ export type TopicSearchAuthProvider = "tieba" | "zhihu" | "weibo" | VideoTopicSe
 export type TopicSearchAuth = {
   provider: TopicSearchAuthProvider
   connected: boolean
-  state: "disconnected" | "connecting" | "connected" | "login_required"
+  state: "disconnected" | "connecting" | "connected" | "login_required" | "unverified" | "unavailable"
   useAuthenticated: boolean
   loginImage: string | null
   message: string
@@ -206,7 +211,7 @@ export type TopicSearchPreferences = {
   kuaishou: boolean
 }
 
-async function request<T>(
+export async function request<T>(
   method: "GET" | "POST" | "DELETE",
   path: string,
   body?: unknown,
@@ -260,8 +265,8 @@ export function addNewsSource(
   return request("POST", "/news/sources", { url, xiaoheiheSection, xiaoheihePlatform })
 }
 
-export function importGitHubWatchList(token?: string): Promise<GitHubWatchImportResult> {
-  return request("POST", "/news/github/watch-list", { token })
+export function importGitHubStarList(token?: string): Promise<GitHubStarImportResult> {
+  return request("POST", "/news/github/star-list", { token })
 }
 
 export function getGitHubCredentialStatus(): Promise<GitHubCredentialStatus> {
@@ -272,8 +277,8 @@ export function deleteGitHubCredential(): Promise<GitHubCredentialDeleteResult> 
   return request("DELETE", "/news/github/credentials")
 }
 
-export function subscribeGitHubRepositories(repositories: string[]): Promise<GitHubWatchSubscribeResult> {
-  return request("POST", "/news/github/watch-list/subscribe", { repositories })
+export function subscribeGitHubRepositories(repositories: string[]): Promise<GitHubStarSubscribeResult> {
+  return request("POST", "/news/github/star-list/subscribe?background=true", { repositories })
 }
 
 export function listGitHubActivityEvents(
@@ -327,6 +332,8 @@ export function refreshTrackedAiNewsSources(): Promise<NewsRefreshAllResponse> {
 }
 
 export function listNewsItems(options: {
+  monitorScope?: "current" | "stopped"
+  snapshot?: string | null
   sourceId?: string | null
   sourceTypes?: NewsSource["sourceType"][]
   view?: "latest" | "recommended"
@@ -338,9 +345,11 @@ export function listNewsItems(options: {
     offset: String(options.offset ?? 0),
     view: options.view ?? "latest",
   })
+  if (options.view === "recommended" && options.snapshot) params.set("snapshot", options.snapshot)
   if (options.sourceId) {
     params.set("sourceId", options.sourceId)
   } else {
+    if (options.monitorScope) params.set("monitorScope", options.monitorScope)
     for (const sourceType of options.sourceTypes ?? []) {
       params.append("sourceType", sourceType)
     }
@@ -373,7 +382,7 @@ export function recordOriginalOpened(itemId: string): Promise<InterestEventsResp
 
 export function recordArticleFeedback(
   itemId: string,
-  feedback: "like" | "not_interested",
+  feedback: "like" | "not_interested" | "clear_feedback" | "reader_select" | "reader_read" | "reader_deep_read",
 ): Promise<InterestEventsResponse> {
   return request(
     "POST",
@@ -443,6 +452,10 @@ export function saveTopicSearchPreference(
 
 export function getTopicSearchAuth(provider: TopicSearchAuthProvider): Promise<TopicSearchAuth> {
   return request("GET", `/news/topic-search/auth/${provider}`)
+}
+
+export function checkTopicSearchAuth(provider: TopicSearchAuthProvider): Promise<TopicSearchAuth> {
+  return request("POST", `/news/topic-search/auth/${provider}/check`, {})
 }
 
 export function startTopicSearchAuth(provider: TopicSearchAuthProvider): Promise<TopicSearchAuth> {

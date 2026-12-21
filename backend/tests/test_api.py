@@ -1,10 +1,8 @@
-import base64
-import io
+import asyncio
 import json
 import sys
 import unittest
 import warnings
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,11 +19,13 @@ from schemas.knowledge import (
     DEFAULT_EMBEDDING_BASE_URL,
     DEFAULT_EMBEDDING_MODEL,
     KnowledgeCitation,
+    KnowledgeConfig,
     KnowledgeEvalCase,
     KnowledgeHitTestItem,
     KnowledgeHitTestResponse,
 )
-from services.knowledge import db, vector_store
+from services import config_vault, storage
+from services.knowledge import background, db, vector_store
 from services.knowledge.evaluation import (
     is_refusal_answer,
     is_relevant,
@@ -48,8 +48,10 @@ class ApiTestCase(unittest.TestCase):
         self.workspace.teardown()
 
     def initialize_config(self, extra: dict | None = None) -> None:
+        storage.bootstrap_local_service()
+        self.token = storage.get_api_token()
+        self.headers = {"X-TabKeep-Token": self.token}
         body = {
-            "apiToken": self.token,
             "modelConfig": {
                 "model": "test-model",
                 "baseURL": "http://example.test/v1",
@@ -60,15 +62,19 @@ class ApiTestCase(unittest.TestCase):
         }
         if extra:
             body.update(extra)
-        response = self.client.post("/config/sync", json=body)
+        response = self.client.post("/config/sync", headers=self.headers, json=body)
         self.assertEqual(response.status_code, 200, response.text)
 
-    def test_config_sync_initializes_token_and_protects_routes(self) -> None:
+    def test_config_sync_cannot_claim_or_replace_owner(self) -> None:
+        forged = {"apiToken": "untrusted"}
+        self.assertEqual(self.client.post("/config/sync", json=forged).status_code, 401)
         response = self.client.get("/config")
         self.assertEqual(response.status_code, 401)
 
         self.initialize_config()
 
+        self.assertEqual(self.client.post("/config/sync", json=forged, headers=self.headers).status_code, 200)
+        self.assertEqual(storage.get_api_token(), self.token)
         bad = self.client.get("/config", headers={"X-TabKeep-Token": "wrong"})
         self.assertEqual(bad.status_code, 401)
 
@@ -102,12 +108,73 @@ class ApiTestCase(unittest.TestCase):
         self.assertTrue(embedding["enabled"])
         self.assertEqual(embedding["baseURL"], DEFAULT_EMBEDDING_BASE_URL)
         self.assertEqual(embedding["model"], DEFAULT_EMBEDDING_MODEL)
-        self.assertEqual(embedding["apiKey"], "sf-test-key")
+        self.assertEqual(embedding["apiKey"], config_vault.MASK)
+        self.assertEqual(storage.get_knowledge_config().embedding.apiKey, "sf-test-key")
 
         loaded = self.client.get("/knowledge/config", headers=self.headers)
         self.assertEqual(loaded.status_code, 200, loaded.text)
         self.assertEqual(loaded.json()["embedding"]["baseURL"], DEFAULT_EMBEDDING_BASE_URL)
         self.assertEqual(loaded.json()["embedding"]["model"], DEFAULT_EMBEDDING_MODEL)
+
+    def test_credential_migration_and_masked_updates(self) -> None:
+        data = {
+            "apiToken": self.token,
+            "modelConfig": {"model": "chat", "baseURL": "https://example.test", "apiKey": "chat-secret"},
+            "noteAdapter": {"provider": "siyuan", "token": "note-secret"},
+            "knowledgeConfig": {"markdownPaths": ["notes"], "embedding": {"apiKey": "search-secret"}},
+        }
+        storage.CONFIG_FILE.write_text(json.dumps(data), encoding="utf-8")
+        original = storage.CONFIG_FILE.read_bytes()
+        with patch.object(config_vault.vault, "_read_blob", return_value=None):
+            with self.assertRaises(RuntimeError):
+                storage.init()
+        self.assertEqual(original, storage.CONFIG_FILE.read_bytes())
+        storage.init()
+        storage.init()
+        for secret in [self.token, "chat-secret", "note-secret", "search-secret"]:
+            self.assertNotIn(secret, storage.CONFIG_FILE.read_text(encoding="utf-8"))
+        model = self.client.get("/config", headers=self.headers).json()["modelConfig"]
+        self.assertEqual(model["apiKey"], config_vault.MASK)
+        self.assertEqual(self.client.get("/notes/config", headers=self.headers).json()["token"], config_vault.MASK)
+        model["model"] = "changed"
+        response = self.client.post("/config/sync", headers=self.headers, json={
+            "modelConfig": model, "embedding": {"apiKey": config_vault.MASK, "enabled": True,
+                "baseURL": "https://other.test", "model": "other"},
+        })
+        self.assertEqual(response.status_code, 200)
+        storage.init()
+        self.assertEqual(storage.get_model_config().apiKey, "chat-secret")
+        self.assertEqual(storage.get_knowledge_config().markdownPaths, ["notes"])
+        emb = storage.get_knowledge_config().embedding
+        self.assertEqual((emb.apiKey, emb.model, emb.baseURL), ("search-secret", DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_BASE_URL))
+        model["baseURL"] = "https://other.test"
+        self.assertEqual(self.client.post("/config/sync", headers=self.headers, json={"modelConfig": model}).status_code, 400)
+        model["apiKey"] = ""
+        self.client.post("/config/sync", headers=self.headers, json={"modelConfig": model})
+        storage.init()
+        self.assertFalse(storage.get_model_config().apiKey)
+
+    def test_legacy_embedding_provider_disabled(self) -> None:
+        storage.CONFIG_FILE.write_text(json.dumps({"knowledgeConfig": {"embedding": {
+            "baseURL": "https://other.test", "apiKey": "legacy-key", "enabled": True,
+        }}}), encoding="utf-8")
+        storage.init()
+        storage.init()
+        emb = storage.get_knowledge_config().embedding
+        self.assertFalse(emb.enabled)
+        self.assertFalse(emb.apiKey)
+        self.assertNotIn("legacy-key", storage.CONFIG_FILE.read_text(encoding="utf-8"))
+
+    def test_translation_vault_shared_with_news(self) -> None:
+        from services.news import direct_translation
+        ref = "a" * 32
+        path = self.tmp_dir / "translation.json"
+        path.write_text(json.dumps({"provider": "baidu", "credential": ref}), encoding="utf-8")
+        with patch.object(direct_translation, "_config_path", return_value=path):
+            self.assertIsNone(direct_translation.load_config())
+            config_vault.vault._write_blob(config_vault.target("translation", ref),
+                json.dumps({"baiduAppId": "example", "baiduSecret": "dummy"}).encode())
+            self.assertEqual(direct_translation.load_config().baidu_secret, "dummy")
 
     def test_auth_can_be_disabled_for_local_development(self) -> None:
         with patch.dict("os.environ", {"TABKEEP_DISABLE_AUTH": "1"}):
@@ -164,8 +231,257 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(loaded.status_code, 200)
         self.assertEqual(loaded.json()[0]["title"], "TabKeep")
 
+    def test_note_discovery(self) -> None:
+        import httpx
+        self.initialize_config()
+        self.assertEqual(self.client.get("/notes/discover").status_code, 401)
+        registry = self.tmp_dir / "obsidian.json"
+        first, second = self.tmp_dir / "甲", self.tmp_dir / "乙"
+        first.mkdir()
+        second.mkdir()
+        registry.write_text(json.dumps({"vaults": {
+            "a": {"path": str(first), "ts": 1}, "b": {"path": str(second), "ts": 2},
+            "c": {"path": str(first)}, "d": {"path": str(first/"deleted")}, "e": None,
+        }}), encoding="utf-8")
+        with patch("services.note.discovery.registry_path", return_value=registry), patch(
+            "services.note.discovery.httpx.AsyncClient.post"
+        ) as post:
+            post.return_value = httpx.Response(200, json={"code": 0, "data": {"notebooks": []}})
+            response = self.client.get("/notes/discover", headers=self.headers).json()
+            self.assertEqual(response["vaults"], [str(second), str(first)])
+            self.assertEqual(response["siyuan"], "http://127.0.0.1:6806")
+            post.assert_awaited_once_with("http://127.0.0.1:6806/api/notebook/lsNotebooks", json={})
+            registry.write_text("{", encoding="utf-8")
+            post.return_value = httpx.Response(401)
+            auth = self.client.get("/notes/discover", headers=self.headers).json()
+            self.assertEqual(auth, dict(vaults=[], siyuan=None, requires_auth=True))
+            post.side_effect = httpx.ConnectError("offline")
+            offline = self.client.get("/notes/discover", headers=self.headers).json()
+            self.assertEqual(offline, dict(vaults=[], siyuan=None, requires_auth=False))
+
+    def test_note_draft_token_is_bound_to_saved_endpoint(self) -> None:
+        endpoint = "http://127.0.0.1:6806"
+        self.initialize_config({"noteAdapter": dict(provider="siyuan", endpoint=endpoint, token="saved")})
+        draft = dict(provider="siyuan", endpoint=endpoint+"/other", token=config_vault.MASK)
+        with patch("services.note.siyuan.SiYuanAdapter._post") as post:
+            response = self.client.post("/notes/test-draft", headers=self.headers, json=draft)
+            self.assertEqual(response.status_code, 400)
+            post.assert_not_called()
+        self.assertEqual(storage.get_note_adapter().token, "saved")
+
+    def test_note_draft(self) -> None:
+        self.initialize_config()
+        old = storage.get_note_adapter()
+        vault = self.tmp_dir / "vault"
+        target = vault / "TabKeep Inbox" / ".tabkeep-test"
+        target.parent.mkdir(parents=True)
+        target.write_text("keep", encoding="utf-8")
+        result = self.client.post("/notes/test-draft", headers=self.headers,
+                                  json=dict(provider="obsidian", vault=str(vault)))
+        self.assertTrue(result.json()["ok"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        with patch("services.note.siyuan.SiYuanAdapter._post",
+                   return_value={"code": 0, "data": {"notebooks": [{"id": "abc", "name": "笔记"}]}}):
+            response = self.client.post("/notes/test-draft", headers=self.headers, json=dict(provider="siyuan"))
+            self.assertEqual(response.json()["notebooks"][0]["name"], "笔记")
+        self.assertEqual(storage.get_note_adapter(), old)
+
+    def test_siyuan_tree_fallback(self) -> None:
+        self.initialize_config({"noteAdapter": dict(provider="siyuan")})
+
+        async def remote(path: str, payload: dict) -> dict:
+            if path.endswith("lsNotebooks"):
+                return dict(code=0, data=dict(notebooks=[dict(id="a", name="学习"), dict(id="b", name="工作")]))
+            if path.endswith("/query/sql"):
+                return dict(code=-1, msg="disabled")
+            self.assertEqual(path, "/api/filetree/listDocsByPath")
+            files = []
+            if payload["notebook"] == "a":
+                if payload["path"] == "/":
+                    files = [dict(id="p", name="技术.sy", path="/p.sy", subFileCount=1)]
+                else:
+                    files = [dict(id="q", name="MySQL.sy", path="/p/q.sy")]
+            return dict(code=0, data=dict(files=files))
+
+        with patch("services.note.siyuan.SiYuanAdapter._post", side_effect=remote):
+            options = dict(enabled=True, confirm=False, create=True, preferences="面试放到 不存在/面试")
+            result = self.client.post("/notes/collection", json=options, headers=self.headers)
+            self.assertEqual(result.status_code, 422)
+            options["preferences"] = "面试放到 学习/求职"
+            result = self.client.post("/notes/collection", json=options, headers=self.headers)
+            self.assertEqual(result.status_code, 200)
+            books = self.client.get("/notes/notebooks", headers=self.headers).json()
+            self.assertTrue(books[0]["confirm_folder"])
+            for title, expected in [("MySQL索引", "学习/技术/MySQL"), ("面试", "学习/求职"), ("未知", "")]:
+                result = self.client.post("/notes/collection/preview", headers=self.headers,
+                                          json=dict(title=title, url="https://example.test"))
+                self.assertEqual(result.json()["folder"], expected)
+
+    def test_siyuan_archive(self) -> None:
+        import sqlite3
+
+        self.initialize_config({"noteAdapter": dict(provider="siyuan", defaultNotebook="a")})
+        sql = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(sql.close)
+        sql.row_factory = sqlite3.Row
+        sql.execute("CREATE TABLE blocks(id,box,hpath,type,content,root_id,sort)")
+        sql.executemany("INSERT INTO blocks VALUES(?,?,?,'d',NULL,NULL,0)", [
+            ("001","a","/AI"), ("002","a","/AI/RAG"), ("003","a","/AI/向量检索"),
+            ("004","b","/项目"), ("005","a","/重复"), ("006","a","/重复")])
+        sql.execute("INSERT INTO blocks VALUES('p','a',NULL,'p','混合检索向量召回算法实践案例','003',1)")
+        writes = []
+
+        async def remote(path: str, payload: dict) -> dict:
+            if path.endswith("lsNotebooks"):
+                return dict(code=0, data=dict(notebooks=[dict(id="a", name="技术"), dict(id="b", name="工作")]))
+            if path == "/api/query/sql":
+                return dict(code=0, data=[dict(r) for r in sql.execute(payload["stmt"])])
+            writes.append(payload)
+            if path.endswith("insertBlock"):
+                return dict(code=0)
+            self.assertEqual(path, "/api/filetree/createDocWithMd")
+            doc = f"new{len(writes)}"
+            sql.execute("INSERT INTO blocks VALUES(?,?,?,'d',NULL,NULL,0)", (doc, payload["notebook"], payload["path"]))
+            return dict(code=0, data=doc)
+
+        def post(path: str, **data: object) -> dict:
+            response = self.client.post("/notes/"+path, json=data, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with patch("services.note.siyuan.SiYuanAdapter._post", side_effect=remote):
+            settings = dict(enabled=True, related=True, learn=True, preferences="面试放到 工作/项目")
+            cfg = post("collection", **settings)
+            self.assertTrue(cfg["siyuan"])
+            self.assertNotIn("技术/重复", cfg["folders"])
+            books = self.client.get("/notes/notebooks", headers=self.headers).json()
+            self.assertTrue(all(b["auto_organize"] and b["confirm_folder"] for b in books))
+            preview = "collection/preview"
+            url = "https://example.test/article"
+            payload = dict(title="RAG实践", url=url, content="混合检索向量召回算法实践案例")
+            result = post(preview, **payload)
+            self.assertEqual(result["folder"], "技术/AI/RAG")
+            self.assertEqual(result["links"], ["技术/AI/向量检索"])
+            self.assertEqual(post(preview, url=url, title="面试")["folder"], "工作/项目")
+            self.assertFalse(post("save", **payload, notebook_id="a", collection_folder="工作/项目")["ok"])
+            self.assertFalse(post("save", **payload, notebook_id="a", collection_folder="技术/已删除")["ok"])
+            self.assertFalse(writes)
+            req = dict(**payload, notebook_id="b", collection_folder="工作/项目")
+            self.assertTrue(post("save", **req)["ok"])
+            self.assertTrue(writes[0]["path"].startswith("/项目/RAG实践-"))
+            self.assertEqual(writes[0]["notebook"], "b")
+            self.assertIn("#RAG#", writes[0]["markdown"])
+            self.assertIn("siyuan://blocks/003", writes[0]["markdown"])
+            self.assertTrue(post("save", **req)["duplicate"])
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(post(preview, title="RAG实践进阶", url=url)["folder"], "工作/项目")
+            post("collection", **settings, confirm=False)
+            self.assertTrue(post("save", title="面试", url=url+"2", notebook_id="")["ok"])
+            self.assertEqual(writes[-1]["notebook"], "b")
+            self.assertTrue(post("save", **payload, notebook_id="a", target_doc="20260101100000-abcdefg")["ok"])
+            self.assertEqual(writes[-1]["parentID"], "20260101100000-abcdefg")
+
+    def test_smart_collection_roundtrip(self) -> None:
+        vault = self.tmp_dir / "vault"
+        for folder in ("github", "AI/RAG", "研究", "求职/面试"):
+            (vault / folder).mkdir(parents=True)
+        (vault / "研究/向量索引.md").write_text("混合检索和向量召回算法", encoding="utf-8")
+        self.initialize_config({"noteAdapter": {"provider": "obsidian", "vault": str(vault)}})
+
+        def post(path: str, **data: object) -> dict:
+            response = self.client.post("/notes/"+path, headers=self.headers, json=data)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        options = dict(enabled=True, related=True, learn=True, preferences="面试相关内容放到 求职/面试")
+        post("collection", **options)
+        books = self.client.get("/notes/notebooks", headers=self.headers).json()
+        self.assertTrue(books[0]["confirm_folder"])
+        url = "https://github.com/org/demo"
+        preview = "collection/preview"
+        self.assertEqual(post(preview, url=url, title="RAG面试")["folder"], "求职/面试")
+        self.assertEqual(post(preview, url=url, title="未知")["folder"], "")
+        match = post(preview, url=url, title="混合检索和向量召回算法")
+        self.assertEqual(match["folder"], "研究")
+        self.assertEqual(match["links"], ["研究/向量索引"])
+        self.assertEqual(post(preview, url=url, title="GitHub - RAG实践")["folder"], "AI/RAG")
+        self.assertEqual(post(preview, url=url, title="GitHub", content="介绍 RAG技术")["folder"], "AI/RAG")
+        payload = dict(url=url, title="RAG实践", content="混合检索和向量召回算法",
+                       notebook_id="obsidian", mode="full")
+        self.assertFalse(post("save", **payload, collection_folder="../outside")["ok"])
+        saved = post("save", **payload, collection_folder="研究")
+        self.assertTrue(saved["note_id"].startswith("研究/"))
+        self.assertIn("[[研究/向量索引]]", (vault/saved["note_id"]).read_text(encoding="utf-8"))
+        self.assertTrue(post("save", **payload, collection_folder="研究")["duplicate"])
+        self.assertEqual(post(preview, url=url, title="RAG实践进阶")["folder"], "研究")
+
+    def test_collection_folder_safety(self) -> None:
+        vault = self.tmp_dir / "vault"
+        (vault/"手选").mkdir(parents=True)
+        self.initialize_config({"noteAdapter": {"provider": "obsidian", "vault": str(vault)}})
+        options = dict(enabled=True, preferences="ComfyUI 和 LoRA 放到 绘画/训练")
+        for patch_data in ({}, {"create": True, "preferences": "训练放到 ../outside"}):
+            response = self.client.post("/notes/collection", headers=self.headers, json={**options, **patch_data})
+            self.assertEqual(response.status_code, 422)
+        options.update(create=True, confirm=False, rules=[dict(domain="demo.test", kind="教程", folder="手选")])
+        self.assertEqual(self.client.post("/notes/collection", headers=self.headers, json=options).status_code, 200)
+        for host, expected in [("demo.test", "手选/"), ("other.test", "绘画/训练/")]:
+            payload = dict(title="LoRA训练", url="https://"+host, notebook_id="obsidian")
+            response = self.client.post("/notes/save", headers=self.headers, json=payload)
+            self.assertTrue(response.json()["note_id"].startswith(expected), response.text)
+
+    def test_page_knowledge_delta(self) -> None:
+        self.initialize_config()
+        url = "https://example.test/rag"
+        old = "检索系统首先召回前 20 条候选文档，然后执行重排序。"
+        changed = old.replace("20", "50")
+        code = "```python\nlimit = 20\n\nprint(limit)\n```"
+        db.upsert_document(source_type="markdown", title="RAG 检索实践", content=old+"\n\n"+code, url=url)
+        payload = dict(title="RAG 检索", url=url+"?utm_source=demo")
+        self.assertEqual(self.client.post("/knowledge/page", json=payload).status_code, 401)
+        result = self.client.post("/knowledge/page", headers=self.headers, json=payload).json()
+        self.assertEqual(result["matches"][0]["reason"], "同一网页")
+        self.assertEqual(result["passages"], [])
+        payload["content"] = "\n\n".join(["# 检索", old, changed, code, "新增一段文字"])
+        result = self.client.post("/knowledge/page", headers=self.headers, json=payload).json()
+        parts = result["passages"]
+        self.assertTrue(parts[0]["heading"])
+        self.assertEqual([bool(p["coveredBy"]) for p in parts], [False, True, False, True, False])
+        self.assertEqual(parts[2]["previous"], old)
+        self.assertEqual(parts[3]["text"], code)
+        self.assertFalse(parts[4]["similarBy"])
+        self.assertEqual(len(result["matches"]), 1)
+
+    def test_page_knowledge_controls(self) -> None:
+        self.initialize_config()
+        url = "https://private.example.test/path"
+        with patch("services.knowledge.page._blocked", return_value=True):
+            result = self.client.post("/knowledge/page", headers=self.headers, json=dict(url=url))
+            self.assertEqual(result.json(), dict(state="excluded", matches=[], passages=[]))
+        for invalid in ("file:///notes", "https://user:secret@example.test/"):
+            response = self.client.post("/knowledge/page", headers=self.headers, json=dict(url=invalid))
+            self.assertEqual(response.json()["state"], "excluded")
+        storage.set_knowledge_config(KnowledgeConfig(enabled=False))
+        result = self.client.post("/knowledge/page", headers=self.headers, json=dict(url=url))
+        self.assertEqual(result.json()["state"], "disabled")
+
+    def test_page_knowledge_append_preserves_old_entries(self) -> None:
+        self.initialize_config()
+        background.initialize()
+        parts = ["用户注册时的流程图", "MySQL 查询缓存机制"]
+        for i, part in enumerate(parts):
+            response = self.client.post("/notes/save", headers=self.headers, json=dict(
+                title=part, url=f"https://example.org/{i}", content=part, notebook_id="local", mode="full"))
+            self.assertTrue(response.json()["ok"])
+        for _ in parts:
+            self.assertTrue(asyncio.run(background.step()))
+        result = self.client.post("/knowledge/page", headers=self.headers, json=dict(
+            url="https://example.org/both", content="\n\n".join(parts)))
+        self.assertEqual([p["coveredBy"] for p in result.json()["passages"]], parts)
+
     def test_notes_save_auto_indexes_into_knowledge(self) -> None:
         self.initialize_config()
+        background.initialize()
         payload = {
             "title": "自动入库测试",
             "url": "https://example.test/note",
@@ -179,6 +495,8 @@ class ApiTestCase(unittest.TestCase):
         saved = self.client.post("/notes/save", json=payload, headers=self.headers)
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertTrue(saved.json()["ok"])
+        self.assertEqual(background.status()["pending"], 1)
+        self.assertTrue(asyncio.run(background.step()))
 
         search = self.client.post(
             "/knowledge/search",
@@ -191,57 +509,11 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(len(data["items"]), 1)
         self.assertEqual(data["items"][0]["sourceType"], "tabkeep_note")
 
-    def test_skill_export_uses_selected_search_results(self) -> None:
-        self.initialize_config()
-        saved = self.client.post(
-            "/notes/save",
-            json={
-                "title": "Skill 导出测试",
-                "url": "https://example.test/skill",
-                "excerpt": "MySQL 锁排查",
-                "content": "# MySQL 锁排查\n\n通过当前读和 performance_schema 判断锁等待来源。",
-                "notebook_id": "inbox",
-                "target_doc": None,
-                "mode": "summary",
-            },
-            headers=self.headers,
-        )
-        self.assertEqual(saved.status_code, 200, saved.text)
-
-        search = self.client.post(
-            "/knowledge/search",
-            json={"query": "performance_schema 锁等待", "limit": 5},
-            headers=self.headers,
-        )
-        self.assertEqual(search.status_code, 200, search.text)
-        item = search.json()["items"][0]
-
-        exported = self.client.post(
-            "/knowledge/skill/export",
-            json={
-                "goal": "帮助我排查 MySQL 锁等待",
-                "documentIds": [item["documentId"]],
-                "paragraphIds": [item["paragraphId"]],
-                "skillName": "mysql-lock-debugging",
-                "displayName": "MySQL 锁排查",
-                "description": "基于个人笔记排查锁等待。",
-                "skillVersion": "0.1.0",
-                "triggers": ["为什么会发生锁等待？"],
-                "capabilities": ["解释锁等待排查步骤"],
-            },
-            headers=self.headers,
-        )
-        self.assertEqual(exported.status_code, 200, exported.text)
-        data = exported.json()
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["sourceCount"], 1)
-        self.assertEqual(data["blockCount"], 1)
-        with zipfile.ZipFile(io.BytesIO(base64.b64decode(data["archiveBase64"]))) as archive:
-            names = archive.namelist()
-            self.assertIn("SKILL.md", names)
-            manifest = json.loads(archive.read("manifest.json"))
-            self.assertEqual(manifest["goal"], "帮助我排查 MySQL 锁等待")
-            self.assertEqual(manifest["selection"]["mode"], "retrieval")
+    def test_skill_generation_endpoints_are_unavailable(self) -> None:
+        for path in ("/knowledge/skill/draft", "/knowledge/skill/export"):
+            with self.subTest(path=path):
+                response = self.client.post(path, json={}, headers=self.headers)
+                self.assertEqual(response.status_code, 404)
 
     def test_notes_summarize_returns_structured_review_markdown(self) -> None:
         self.initialize_config()
@@ -273,7 +545,7 @@ class ApiTestCase(unittest.TestCase):
         data = response.json()
         self.assertTrue(data["ok"])
         markdown = data["summary_markdown"]
-        self.assertIn("## 这篇解决什么", markdown)
+        self.assertIn("## 主题\n\n解释 TabKeep 摘要收藏如何沉淀知识。", markdown)
         self.assertIn("## 关键原文摘录", markdown)
         self.assertIn("> 收藏失效往往不是因为没有摘要", markdown)
         self.assertIn("## 复习问题", markdown)

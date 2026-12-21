@@ -1,11 +1,15 @@
 import { RefreshCw, Search } from "lucide-react"
 
-import { Button } from "../../components/primitives"
-import type {
-  KnowledgeGraphLayer,
-  KnowledgeGraphNode,
-  KnowledgeGraphResponse,
-} from "../../types"
+import {
+  Button,
+  FilterBar,
+  Toolbar,
+  SelectMenu,
+  SearchBox,
+  Popover,
+  SegmentedControl,
+} from "../../components"
+import type { KnowledgeGraphLayer, KnowledgeGraphNode } from "../../types"
 import {
   formatGraphEdgeKind,
   formatGraphNodeKind,
@@ -22,7 +26,8 @@ export function KnowledgeGraphSidebar({
   graphSourceType,
   graphQuery,
   graphDepth,
-  graphResult,
+  details,
+  onDetails,
   graphData,
   graphLoading,
   graphRebuilding,
@@ -43,7 +48,8 @@ export function KnowledgeGraphSidebar({
   graphSourceType: string
   graphQuery: string
   graphDepth: GraphDepth
-  graphResult: KnowledgeGraphResponse | null
+  details: boolean
+  onDetails: () => void
   graphData: { nodes: GraphFlowNode[]; edges: GraphFlowEdge[] }
   graphLoading: boolean
   graphRebuilding: boolean
@@ -60,111 +66,111 @@ export function KnowledgeGraphSidebar({
   onDepthChange: (value: GraphDepth) => void
   onSelectNode: (node: KnowledgeGraphNode) => void
 }) {
+  const busy = graphLoading || graphRebuilding
+  const choices =
+    selectedGraphNode && !focusNodes.some((node) => node.id === selectedGraphNode.id)
+      ? [selectedGraphNode, ...focusNodes]
+      : focusNodes
   return (
-    <aside className="space-y-4 rounded-md border border-slate-200 bg-slate-50 p-3">
-      <div className="grid gap-3">
-        <label className="tk-field">
-          <span className="tk-label">层级</span>
-          <select
-            className="tk-select"
-            value={graphLayer}
-            onChange={(event) => onLayerChange(event.target.value as KnowledgeGraphLayer)}>
-            <option value="documents">文档关系</option>
-            <option value="concepts">概念关系</option>
-            <option value="all">全部关系</option>
-          </select>
-        </label>
-        <label className="tk-field">
-          <span className="tk-label">来源</span>
-          <select
-            className="tk-select"
-            value={graphSourceType}
-            onChange={(event) => onSourceTypeChange(event.target.value)}>
-            <option value="">全部来源</option>
-            <option value="tabkeep_note">TabKeep</option>
-            <option value="markdown">Markdown / Obsidian</option>
-            <option value="siyuan">SiYuan</option>
-          </select>
-        </label>
-        <label className="tk-field">
-          <span className="tk-label">关键词</span>
-          <input
-            className="tk-input"
+    <>
+      <FilterBar
+        label="图谱筛选"
+        filters={
+          <>
+            <SelectMenu<KnowledgeGraphLayer>
+              label="关系层级"
+              value={graphLayer}
+              onChange={onLayerChange}
+              disabled={busy}
+              options={[
+                { value: "all", label: "全部关系" },
+                { value: "documents", label: "文档关系" },
+                { value: "concepts", label: "概念关系" },
+              ]}
+            />
+            <SelectMenu
+              label="笔记来源"
+              value={graphSourceType}
+              onChange={onSourceTypeChange}
+              disabled={busy}
+              options={[
+                { value: "", label: "全部来源" },
+                { value: "tabkeep_note", label: "TabKeep" },
+                { value: "markdown", label: "Markdown / Obsidian" },
+                { value: "siyuan", label: "思源笔记" },
+              ]}
+            />
+            <Button variant="secondary" onClick={onRebuildGraph} disabled={busy}>
+              <RefreshCw size={15} />
+              重建
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!busy) onLoadGraph()
+          }}
+        >
+          <SearchBox
+            label="搜索图谱"
             value={graphQuery}
-            onChange={(event) => onQueryChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") onLoadGraph()
-            }}
-            placeholder="标题、标签、概念或路径"
+            onChange={onQueryChange}
+            placeholder="搜索标题、标签、概念或路径"
           />
-        </label>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={onLoadGraph} disabled={graphLoading}>
-            <Search className="h-4 w-4" />
-            {graphLoading ? "加载中..." : "应用"}
+          <Button type="submit" disabled={busy}>
+            <Search size={15} />
+            应用
           </Button>
-          <Button variant="secondary" onClick={onRebuildGraph} disabled={graphRebuilding}>
-            <RefreshCw className={`h-4 w-4 ${graphRebuilding ? "animate-spin" : ""}`} />
-            {graphRebuilding ? "重建中..." : "重建"}
-          </Button>
-          <Button
-            variant={graphDepth === 1 ? "secondary" : "ghost"}
-            onClick={() => onDepthChange(1)}>
-            一跳
-          </Button>
-          <Button
-            variant={graphDepth === 2 ? "secondary" : "ghost"}
-            onClick={() => onDepthChange(2)}>
-            二跳
-          </Button>
-        </div>
-      </div>
-
-      <GraphNodeStats stats={graphKindStats} />
-      <GraphEdgeStats stats={graphEdgeStats} />
-
-      <div>
-        <div className="mb-2 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900">中心笔记</h3>
-          <span className="tk-badge">{focusNodes.length}</span>
-        </div>
-        <div className="grid max-h-[430px] gap-2 overflow-auto pr-1">
-          {focusNodes.length > 0 ? (
-            focusNodes.map((node) => {
-              const active = selectedGraphNode?.id === node.id
-              const relationCount = graphRelation.neighborMap.get(node.id)?.length ?? 0
-              return (
-                <button
-                  key={node.id}
-                  className={`rounded-md border bg-white px-3 py-2 text-left transition-colors ${
-                    active ? "border-blue-300 ring-2 ring-blue-100" : "border-slate-200 hover:border-blue-200"
-                  }`}
-                  onClick={() => onSelectNode(node)}>
-                  <div className="mb-1 flex items-center gap-2">
-                    <span
-                      className="h-2.5 w-2.5 rounded-full"
-                      style={{ backgroundColor: graphNodeColor(node.kind) }}
-                    />
-                    <span className="truncate text-sm font-medium text-slate-900">
-                      {node.label}
-                    </span>
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    {formatGraphNodeKind(node.kind)} · {relationCount} 个关联
-                  </div>
-                </button>
-              )
-            })
-          ) : (
-            <div className="tk-muted-box">暂无可作为中心的笔记</div>
-          )}
-        </div>
-      </div>
-
-      {!graphResult && graphData.nodes.length === 0 && (
-        <div className="tk-muted-box">选择筛选条件后点击应用，或直接重建图谱。</div>
-      )}
-    </aside>
+        </form>
+      </FilterBar>
+      <Toolbar
+        label="图谱显示"
+        actions={
+          <>
+            <Popover label="图例与统计" button="图例与统计" width={294}>
+              <GraphNodeStats stats={graphKindStats} />
+              <GraphEdgeStats stats={graphEdgeStats} />
+            </Popover>
+            <Button variant="secondary" aria-expanded={details} onClick={onDetails}>
+              {details ? "收起详情" : "展开详情"}
+            </Button>
+          </>
+        }
+      >
+        {!!choices.length && (
+          <SelectMenu
+            className="tk-center-select"
+            label="中心节点"
+            searchLabel="查找中心节点"
+            value={selectedGraphNode?.id ?? ""}
+            options={choices.map((node) => ({
+              value: node.id,
+              label: node.label + " · " + (graphRelation.neighborMap.get(node.id)?.length ?? 0) + " 个关联",
+            }))}
+            onChange={(id) => {
+              const node = choices.find((n) => n.id === id)
+              if (node) onSelectNode(node)
+            }}
+          />
+        )}
+        <SegmentedControl<GraphDepth>
+          label="关系范围"
+          value={graphDepth}
+          options={[
+            { value: 1, label: "一跳" },
+            { value: 2, label: "二跳" },
+          ]}
+          onChange={onDepthChange}
+        />
+        {!busy && (
+          <span className="text-xs text-muted-foreground">
+            {graphData.nodes.length} 个节点 · {graphData.edges.length} 条关系
+          </span>
+        )}
+      </Toolbar>
+    </>
   )
 }
 
@@ -176,10 +182,7 @@ function GraphNodeStats({ stats }: { stats: Record<string, number> }) {
         {["source", "document", "tag", "heading", "concept"].map((kind) => (
           <div key={kind} className="flex items-center justify-between rounded-md bg-slate-50 px-2 py-1.5">
             <span className="flex items-center gap-1.5 text-slate-600">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: graphNodeColor(kind) }}
-              />
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: graphNodeColor(kind) }} />
               {formatGraphNodeKind(kind)}
             </span>
             <span className="font-medium text-slate-900">{stats[kind] ?? 0}</span>
@@ -195,13 +198,17 @@ function GraphEdgeStats({ stats }: { stats: Record<string, number> }) {
     <div className="rounded-md border border-slate-200 bg-white p-3">
       <h3 className="mb-2 text-sm font-semibold text-slate-900">关系类型</h3>
       <div className="grid gap-2 text-xs">
-        {["belongs_to_source", "links_to_document", "semantic_similar", "has_tag", "has_heading", "mentions_concept"].map((kind) => (
+        {[
+          "belongs_to_source",
+          "links_to_document",
+          "semantic_similar",
+          "has_tag",
+          "has_heading",
+          "mentions_concept",
+        ].map((kind) => (
           <div key={kind} className="flex items-center justify-between rounded-md bg-slate-50 px-2 py-1.5">
             <span className="flex min-w-0 items-center gap-1.5 text-slate-600">
-              <span
-                className="h-2 w-4 rounded-full"
-                style={{ backgroundColor: graphEdgeColor(kind) }}
-              />
+              <span className="h-2 w-4 rounded-full" style={{ backgroundColor: graphEdgeColor(kind) }} />
               <span className="truncate">{formatGraphEdgeKind(kind)}</span>
             </span>
             <span className="font-medium text-slate-900">{stats[kind] ?? 0}</span>

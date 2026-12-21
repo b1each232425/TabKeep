@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   AlertCircle,
   ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
   LoaderCircle,
   LockKeyhole,
   Search,
@@ -13,11 +15,11 @@ import {
 
 import {
   cancelTopicSearchAuth,
+  checkTopicSearchAuth,
   completeTopicSearchAuth,
   disconnectTopicSearchAuth,
   getTopicSearchAuth,
   getTopicSearchComments,
-  getTopicSearchPreferences,
   NewsApiError,
   saveTopicSearchPreference,
   searchNewsTopics,
@@ -27,7 +29,6 @@ import {
   type TopicSearchCommentTaskResponse,
   type TopicSearchCommentTaskState,
   type TopicSearchItem,
-  type TopicSearchPreferences,
   type TopicSearchProviderId,
   type TopicSearchProviderState,
   type TopicSearchResponse,
@@ -41,25 +42,24 @@ const PROVIDERS: { id: TopicSearchProviderId; title: string }[] = [
   { id: "weibo", title: "微博" },
   { id: "douyin", title: "抖音" },
   { id: "bilibili", title: "哔哩哔哩" },
-  { id: "kuaishou", title: "快手" },
 ]
 
-const AUTH_PROVIDERS: TopicSearchAuthProvider[] = ["tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"]
-const MANUAL_BROWSER_PROVIDERS = new Set<TopicSearchAuthProvider>(["douyin", "bilibili", "kuaishou"])
-type AuthProvider = TopicSearchAuthProvider
+const AUTH_PROVIDERS = ["tieba", "zhihu", "weibo", "douyin", "bilibili"] as const satisfies readonly TopicSearchAuthProvider[]
+type AuthProvider = typeof AUTH_PROVIDERS[number]
+const MANUAL_BROWSER_PROVIDERS = new Set<AuthProvider>(["zhihu", "douyin", "bilibili"])
 type TopicSearchOptions = {
   query: string
   providers: TopicSearchProviderId[]
   timeRange: "all" | "24h" | "7d" | "30d"
 }
 
-const INITIAL_PREFERENCES: TopicSearchPreferences = {
-  tieba: false,
-  zhihu: false,
-  weibo: false,
-  douyin: false,
-  bilibili: false,
-  kuaishou: false,
+const ACCOUNT_STATUS: Record<TopicSearchAuth["state"], string> = {
+  connected: "已检测到登录",
+  connecting: "等待登录确认",
+  disconnected: "未连接",
+  login_required: "需要重新登录",
+  unverified: "待检测",
+  unavailable: "暂时无法连接",
 }
 
 function isAuthProvider(provider: TopicSearchProviderId): provider is AuthProvider {
@@ -73,7 +73,6 @@ function authProviderTitle(provider: AuthProvider): string {
     weibo: "微博",
     douyin: "抖音",
     bilibili: "哔哩哔哩",
-    kuaishou: "快手",
   }
   return titles[provider]
 }
@@ -128,6 +127,10 @@ function providerBadgeClass(state: TopicSearchProviderState["state"]): string {
   return "topic-search-state topic-search-state-warning"
 }
 
+function hasComments(provider: TopicSearchProviderId) {
+  return ["douyin", "bilibili", "xiaoheihe", "weibo"].includes(provider)
+}
+
 function groupItems(items: TopicSearchItem[]): Map<TopicSearchProviderId, TopicSearchItem[]> {
   const groups = new Map<TopicSearchProviderId, TopicSearchItem[]>()
   for (const item of items) {
@@ -143,11 +146,12 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   const [providers, setProviders] = useState<TopicSearchProviderId[]>(PROVIDERS.map(({ id }) => id))
   const [timeRange, setTimeRange] = useState<"all" | "24h" | "7d" | "30d">("7d")
   const [activeSearch, setActiveSearch] = useState<TopicSearchOptions | null>(null)
+  const [openGroups, setOpenGroups] = useState<TopicSearchProviderId[]>([])
   const [searchResult, setSearchResult] = useState<TopicSearchResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState("")
-  const [preferences, setPreferences] = useState<TopicSearchPreferences>(INITIAL_PREFERENCES)
+  const [checkingAccounts, setCheckingAccounts] = useState(false)
   const [accounts, setAccounts] = useState<Partial<Record<AuthProvider, TopicSearchAuth>>>({})
   const [commentTaskIds, setCommentTaskIds] = useState<string[]>([])
   const [commentTasks, setCommentTasks] = useState<Record<string, TopicSearchCommentTaskResponse>>({})
@@ -159,6 +163,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   const [authDialogOpen, setAuthDialogOpen] = useState(false)
   const [activeLoginProvider, setActiveLoginProvider] = useState<AuthProvider | null>(null)
   const authDialogRef = useRef<HTMLDialogElement>(null)
+  const authGenerationRef = useRef(0)
   const commentPollInFlightRef = useRef(false)
   const searchGenerationRef = useRef(0)
 
@@ -170,25 +175,29 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   }, [authDialogOpen])
 
   useEffect(() => {
+    if (!authDialogOpen) return
     let cancelled = false
-    void Promise.allSettled([
-      getTopicSearchPreferences(),
-      ...AUTH_PROVIDERS.map((provider) => getTopicSearchAuth(provider)),
-    ]).then(([preferenceResult, ...accountResults]) => {
+    setCheckingAccounts(true)
+    setAccounts({})
+    setAuthError("")
+    setAuthMessage("")
+    void Promise.allSettled(AUTH_PROVIDERS.map(getTopicSearchAuth)).then((results) => {
       if (cancelled) return
-      if (preferenceResult.status === "fulfilled") setPreferences(preferenceResult.value)
-      const nextAccounts: Partial<Record<AuthProvider, TopicSearchAuth>> = {}
-      AUTH_PROVIDERS.forEach((provider, index) => {
-        const result = accountResults[index]
-        if (result?.status === "fulfilled") nextAccounts[provider] = result.value
+      const next: Partial<Record<AuthProvider, TopicSearchAuth>> = {}
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") next[AUTH_PROVIDERS[index]] = result.value
       })
-      setAccounts(nextAccounts)
+      setAccounts(next)
+      setCheckingAccounts(false)
     })
-    return () => { cancelled = true }
-  }, [])
+    return () => {
+      cancelled = true
+      authGenerationRef.current += 1
+    }
+  }, [authDialogOpen])
 
   useEffect(() => {
-    if (!authDialogOpen || !activeLoginProvider) return
+    if (!authDialogOpen || !activeLoginProvider || authBusy) return
     let cancelled = false
     let timer = 0
     const pollLogin = async () => {
@@ -198,7 +207,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
         setAuthError("")
         setAccounts((current) => ({ ...current, [activeLoginProvider]: result }))
         setAuthMessage(result.message)
-        if (result.connected || result.state === "login_required") {
+        if (result.state !== "connecting") {
           setActiveLoginProvider(null)
           return
         }
@@ -215,7 +224,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [activeLoginProvider, authDialogOpen, onUnauthorized])
+  }, [activeLoginProvider, authBusy, authDialogOpen, onUnauthorized])
 
   useEffect(() => {
     if (commentTaskIds.length === 0) return
@@ -287,6 +296,18 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   }, [commentTaskIds, onUnauthorized])
 
   const resultGroups = useMemo(() => groupItems(searchResult?.items ?? []), [searchResult?.items])
+  const groups = PROVIDERS.filter(({ id }) => resultGroups.has(id))
+  const allOpen = groups.every(({ id }) => openGroups.includes(id))
+
+  function showGroup(id: TopicSearchProviderId) {
+    setOpenGroups(current => current.includes(id) ? current : [...current, id])
+    requestAnimationFrame(() => {
+      const heading = document.getElementById(`topic-toggle-${id}`)
+      heading?.focus({ preventScroll: true })
+      heading?.closest("section")?.scrollIntoView({ block: "start" })
+    })
+  }
+
   const commentResultsByKey = useMemo(() => {
     const results = new Map<string, TopicSearchCommentTaskResponse["items"][number]>()
     for (const task of Object.values(commentTasks)) {
@@ -357,6 +378,10 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
           return next
         })
       }
+      if (!append) {
+        const first = PROVIDERS.find(({ id }) => result.items.some(item => item.provider === id))
+        setOpenGroups(first ? [first.id] : [])
+      }
       setSearchResult((current) => append && current
         ? { ...result, items: [...current.items, ...result.items] }
         : result)
@@ -365,7 +390,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
         setCommentItemTaskIds((current) => {
           const next = { ...current }
           for (const item of result.items) {
-            if (item.provider === "douyin" || item.provider === "bilibili" || item.provider === "kuaishou") {
+            if (hasComments(item.provider)) {
               next[item.key] = result.commentTaskId!
             }
           }
@@ -382,24 +407,30 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
     }
   }
 
-  async function handleAuthAction(provider: AuthProvider, action: "start" | "cancel" | "disconnect"): Promise<void> {
+  async function handleAuthAction(provider: AuthProvider, action: "start" | "cancel" | "disconnect" | "check"): Promise<void> {
+    const generation = authGenerationRef.current
     setAuthBusy(provider)
     setAuthError("")
     setAuthMessage("")
     try {
-      const result = action === "start"
-        ? await startTopicSearchAuth(provider)
-        : action === "cancel"
-          ? await cancelTopicSearchAuth(provider)
-          : await disconnectTopicSearchAuth(provider)
-      setAccounts((current) => ({ ...current, [provider]: result }))
-      setAuthMessage(result.message)
-      if (action === "start") setActiveLoginProvider(provider)
-      if (action === "cancel") setActiveLoginProvider(null)
-      if (action === "disconnect") {
-        setPreferences((current) => ({ ...current, [provider]: false }))
+      const actions = {
+        start: startTopicSearchAuth,
+        cancel: cancelTopicSearchAuth,
+        disconnect: disconnectTopicSearchAuth,
+        check: checkTopicSearchAuth,
       }
+      const result = await actions[action](provider)
+      if (generation !== authGenerationRef.current) {
+        if (action === "start" && result.state === "connecting") await cancelTopicSearchAuth(provider)
+        return
+      }
+      setAccounts((current) => ({ ...current, [provider]: result }))
+      const notice = authProviderTitle(provider) + " · " + result.message
+      if (result.state === "unavailable" || result.state === "login_required") setAuthError(notice)
+      else setAuthMessage(notice)
+      setActiveLoginProvider(result.state === "connecting" ? provider : null)
     } catch (reason) {
+      if (generation !== authGenerationRef.current) return
       if (reason instanceof NewsApiError && reason.status === 401) onUnauthorized(reason.message)
       else setAuthError(reason instanceof Error ? reason.message : String(reason))
     } finally {
@@ -412,10 +443,10 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
     setAuthError("")
     try {
       const result = await saveTopicSearchPreference(provider, enabled)
-      setPreferences(result.preferences)
+      setAuthMessage(authProviderTitle(provider) + (enabled ? " 将使用账号搜索。" : " 将匿名搜索。"))
       setAccounts((current) => {
         const account = current[provider]
-        return account ? { ...current, [provider]: { ...account, useAuthenticated: enabled } } : current
+        return account ? { ...current, [provider]: { ...account, useAuthenticated: result.preferences[provider] } } : current
       })
     } catch (reason) {
       if (reason instanceof NewsApiError && reason.status === 401) onUnauthorized(reason.message)
@@ -426,10 +457,11 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   }
 
   function closeAuthDialog(): void {
+    authGenerationRef.current += 1
     const provider = activeLoginProvider
     setActiveLoginProvider(null)
     setAuthDialogOpen(false)
-    if (provider) void handleAuthAction(provider, "cancel")
+    if (provider && !authBusy) void handleAuthAction(provider, "cancel")
   }
 
   return (
@@ -485,14 +517,14 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
             </label>
           ))}
         </fieldset>
-        <p className="topic-search-privacy"><ShieldCheck aria-hidden="true" /> 默认匿名搜索。视频评论只短期保存在后端内存和当前页面，不写入订阅、资讯库或搜索历史。</p>
+        <p className="topic-search-privacy"><ShieldCheck aria-hidden="true" /> 默认匿名搜索。评论仅临时显示，不会保存到资讯库或搜索历史。</p>
       </form>
 
       {error && <div className="reader-notice reader-notice-error topic-search-notice" role="alert"><AlertCircle aria-hidden="true" /><span>{error}</span></div>}
 
       <div className="topic-search-auth-launch">
         <span><LockKeyhole aria-hidden="true" />可选账号授权 <small>默认匿名搜索</small></span>
-        <button type="button" className="reader-button reader-button-secondary" onClick={() => setAuthDialogOpen(true)}>
+        <button type="button" className="reader-button reader-button-secondary" disabled={authBusy !== null} onClick={() => setAuthDialogOpen(true)}>
           管理平台账号
         </button>
       </div>
@@ -507,7 +539,6 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
         <div className="reader-provider-dialog-panel">
           <header className="reader-provider-dialog-header">
             <div>
-              <p className="reader-eyebrow">OPTIONAL ACCOUNT ACCESS</p>
               <h2 id="topic-search-auth-title">平台账号授权</h2>
             </div>
             <button className="reader-icon-button" type="button" aria-label="关闭弹窗" onClick={closeAuthDialog}>
@@ -515,7 +546,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
             </button>
           </header>
           <div className="topic-search-auth-dialog-body">
-          <p className="topic-search-auth-help">贴吧和微博使用扫码登录；知乎在已连接的浏览器中新开标签。抖音、哔哩哔哩和快手会在当前 Edge/Chrome 新标签中手动登录或完成验证。授权搜索默认关闭。</p>
+          <p className="topic-search-auth-help">贴吧和微博支持扫码。其他平台由已配对的 TabKeep 扩展打开登录页。勾选「使用账号搜索」后，扩展会在后台标签页中搜索。</p>
             {activeLoginProvider ? (
               <div className="topic-search-login-view">
                 <div className="topic-search-login-heading">
@@ -531,10 +562,8 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                     <LoaderCircle aria-hidden="true" className="reader-spin" />
                     <span>
                       {MANUAL_BROWSER_PROVIDERS.has(activeLoginProvider)
-                        ? `请在当前 Edge/Chrome 新标签中完成${authProviderTitle(activeLoginProvider)}登录；完成后返回此处等待确认。`
-                        : activeLoginProvider === "zhihu"
-                          ? "请在已连接浏览器的知乎标签页中完成页面提示；二维码出现后会显示在这里。"
-                          : "正在生成登录二维码…"}
+                        ? `正在等待${authProviderTitle(activeLoginProvider)}登录确认…`
+                        : "正在生成登录二维码…"}
                     </span>
                   </div>
                 )}
@@ -546,10 +575,8 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                 {!accounts[activeLoginProvider]?.loginImage && !authBusy && (
                   <p className="topic-search-login-hint">
                     {MANUAL_BROWSER_PROVIDERS.has(activeLoginProvider)
-                      ? "请在当前 Edge/Chrome 新标签完成登录或安全验证，再返回此处；TabKeep 不会绕过平台验证。"
-                      : activeLoginProvider === "zhihu"
-                        ? "请在已连接浏览器的知乎标签页按页面提示操作。TabKeep 不会自动绕过平台验证。"
-                        : "二维码暂不可用。可重新生成，或稍后再试；TabKeep 不会打开外部浏览器，也不会绕过平台验证。"}
+                      ? "断开连接不会退出浏览器中的账号。"
+                      : "二维码暂不可用。可重新生成，或稍后再试；TabKeep 不会打开外部浏览器，也不会绕过平台验证。"}
                   </p>
                 )}
                 <div className="topic-search-login-actions">
@@ -567,36 +594,42 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
               {AUTH_PROVIDERS.map((provider) => {
                 const account = accounts[provider]
                 const connected = account?.connected ?? false
-                const busy = authBusy === provider
+                const busy = authBusy !== null || checkingAccounts
+                const saved = connected || account?.state === "unverified" || account?.state === "unavailable"
                 return (
                   <article className="topic-search-auth-card" key={provider}>
                     <div className="topic-search-auth-title">
                       <span className={`reader-account-dot ${connected ? "is-connected" : ""}`} />
                       <strong>{authProviderTitle(provider)}</strong>
-                      <small>{connected ? "账号已连接" : account?.state === "connecting" ? "等待登录确认" : "未连接"}</small>
+                      <small>{authBusy === provider ? "处理中…" : checkingAccounts ? "正在检查…" : account ? ACCOUNT_STATUS[account.state] : "状态读取失败"}</small>
                     </div>
                     <div className="topic-search-auth-controls">
-                      {!connected && account?.state !== "connecting" && (
-                        <button type="button" className="reader-button reader-button-secondary" disabled={busy} onClick={() => void handleAuthAction(provider, "start")}>
-                          {busy ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <LockKeyhole aria-hidden="true" />}
-                          <span>连接账号</span>
+                      {(!account || saved) && (
+                        <button type="button" className="reader-link-button" disabled={busy} onClick={() => void handleAuthAction(provider, "check")}>
+                          重新检测
                         </button>
                       )}
-                      {connected && (
-                        <>
-                          <label className="topic-search-auth-toggle">
-                            <input
-                              type="checkbox"
-                              checked={preferences[provider]}
-                              disabled={busy}
-                              onChange={(event) => void handlePreferenceChange(provider, event.target.checked)}
-                            />
-                            <span>搜索时使用已授权账号</span>
-                          </label>
-                          <button type="button" className="reader-link-button" disabled={busy} onClick={() => void handleAuthAction(provider, "disconnect")}>
-                            <Unplug aria-hidden="true" />断开
-                          </button>
-                        </>
+                      {account && !connected && (
+                        <button type="button" className="reader-button reader-button-secondary" disabled={busy} onClick={() => void handleAuthAction(provider, "start")}>
+                          <LockKeyhole aria-hidden="true" />
+                          <span>{account.state === "disconnected" ? "连接账号" : account.state === "login_required" ? "重新登录" : "重新连接"}</span>
+                        </button>
+                      )}
+                      {account && (saved || account.useAuthenticated) && (
+                        <label className="topic-search-auth-toggle">
+                          <input
+                            type="checkbox"
+                            checked={account.useAuthenticated}
+                            disabled={busy}
+                            onChange={(event) => void handlePreferenceChange(provider, event.target.checked)}
+                          />
+                          <span>使用账号搜索</span>
+                        </label>
+                      )}
+                      {(saved || account?.state === "login_required") && (
+                        <button type="button" className="reader-link-button" disabled={busy} onClick={() => void handleAuthAction(provider, "disconnect")}>
+                          <Unplug aria-hidden="true" />断开
+                        </button>
                       )}
                     </div>
                   </article>
@@ -618,12 +651,36 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
               <span>{searchResult.items.length} 条本页结果</span>
               {searchResult.requestId && <span title="用于定位本次搜索的后端诊断日志">诊断编号 {searchResult.requestId}</span>}
             </div>
+            {groups.length > 1 && (
+              <div className="topic-search-group-actions">
+                <button type="button" className="reader-link-button" disabled={allOpen}
+                  onClick={() => setOpenGroups(groups.map(({ id }) => id))}>全部展开</button>
+                <button type="button" className="reader-link-button" disabled={!openGroups.length}
+                  onClick={() => setOpenGroups([])}>全部收起</button>
+              </div>
+            )}
           </div>
           <div className="topic-search-status-grid">
-            {searchResult.states.filter((state) => state.state !== "not_selected").map((state) => (
+            {searchResult.states.filter((state) => state.state !== "not_selected" && activeSearch?.providers.includes(state.provider)).map((state) => (
               <div className="topic-search-status-card" key={state.provider}>
-                <div><strong>{state.title}</strong><span className={providerBadgeClass(state.state)}>{providerStateLabel(state.state)}</span></div>
-                <p>{state.message || (state.connected && !state.useAuthenticated ? "账号已连接，但本次搜索保持匿名。" : "")}</p>
+                <div>
+                  {resultGroups.has(state.provider) ? (
+                    <button type="button" className="topic-search-jump" onClick={() => showGroup(state.provider)}
+                      aria-label={`查看${state.title}的 ${resultGroups.get(state.provider)?.length} 条结果`}>
+                      {state.title} <ChevronRight aria-hidden="true" size={13} />
+                    </button>
+                  ) : <strong>{state.title}</strong>}
+                  <span className={providerBadgeClass(state.state)}>{providerStateLabel(state.state)}</span>
+                </div>
+                <p>
+                  {isAuthProvider(state.provider) && ["success", "empty"].includes(state.state)
+                    ? (state.useAuthenticated ? "账号搜索" : "匿名搜索") + (state.message ? " · " : "")
+                    : null}
+                  {state.message}
+                  {(state.state === "auth_expired_fallback" || state.state === "login_required") && (
+                    <button type="button" className="reader-link-button" disabled={authBusy !== null} onClick={() => setAuthDialogOpen(true)}>管理账号</button>
+                  )}
+                </p>
               </div>
             ))}
           </div>
@@ -635,27 +692,47 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
             </div>
           ) : (
             <div className="topic-search-result-groups">
-              {PROVIDERS.filter(({ id }) => resultGroups.has(id)).map(({ id, title }) => (
-                <section className="topic-search-result-group" key={id} aria-label={`${title}搜索结果`}>
-                  <h3>{title}<span>{resultGroups.get(id)?.length ?? 0}</span></h3>
-                  {resultGroups.get(id)?.map((item) => {
-                    const taskId = commentItemTaskIds[item.key]
-                    const taskMessage = taskId ? commentTaskMessages[taskId] : undefined
-                    const task = taskId ? commentTasks[taskId] : undefined
-                    return (
-                      <TopicResultCard
-                        item={item}
-                        key={item.key}
-                        commentResult={commentResultsByKey.get(item.key)}
-                        commentState={taskMessage ? taskMessage.state === "expired" ? "expired" : "failed" : undefined}
-                        commentMessage={taskMessage?.message}
-                        waitingForComments={Boolean(taskId && commentTaskIds.includes(taskId))}
-                        taskState={task?.state}
-                      />
-                    )
-                  })}
-                </section>
-              ))}
+              {groups.map(({ id, title }) => {
+                const expanded = openGroups.includes(id)
+                const Chevron = expanded ? ChevronDown : ChevronRight
+                return (
+                  <section className="topic-search-result-group" key={id} aria-label={`${title}搜索结果`}>
+                    <h3>
+                      <button type="button" id={`topic-toggle-${id}`} className="topic-search-toggle"
+                        aria-expanded={expanded} aria-controls={`topic-list-${id}`}
+                        onClick={event => {
+                          const section = event.currentTarget.closest("section")
+                          if (expanded && section && section.getBoundingClientRect().top < 0) {
+                            section.scrollIntoView({ block: "start" })
+                          }
+                          setOpenGroups(current => current.includes(id) ? current.filter(key => key !== id) : [...current, id])
+                        }}>
+                        <Chevron size={16} aria-hidden="true" />
+                        {title}<span>{resultGroups.get(id)?.length}</span>
+                        <small>{expanded ? "收起" : "展开"}</small>
+                      </button>
+                    </h3>
+                    <div id={`topic-list-${id}`} hidden={!expanded}>
+                      {resultGroups.get(id)?.map((item) => {
+                        const taskId = commentItemTaskIds[item.key]
+                        const taskMessage = taskId ? commentTaskMessages[taskId] : undefined
+                        const task = taskId ? commentTasks[taskId] : undefined
+                        return (
+                          <TopicResultCard
+                            item={item}
+                            key={item.key}
+                            commentResult={commentResultsByKey.get(item.key)}
+                            commentState={taskMessage ? taskMessage.state === "expired" ? "expired" : "failed" : undefined}
+                            commentMessage={taskMessage?.message}
+                            waitingForComments={Boolean(taskId && commentTaskIds.includes(taskId))}
+                            taskState={task?.state}
+                          />
+                        )
+                      })}
+                    </div>
+                  </section>
+                )
+              })}
             </div>
           )}
           {searchResult.nextCursor && (
@@ -687,7 +764,6 @@ function TopicResultCard({
   waitingForComments: boolean
   taskState?: TopicSearchCommentTaskState
 }) {
-  const isVideo = item.provider === "douyin" || item.provider === "bilibili" || item.provider === "kuaishou"
   const ranksCommentsByLikes = item.provider === "douyin" || item.provider === "bilibili"
   const comments = commentResult?.comments.slice(0, 10) ?? []
   const resolvedState = commentResult?.state ?? commentState ?? taskState ?? (waitingForComments ? "queued" : undefined)
@@ -696,11 +772,14 @@ function TopicResultCard({
       <div className="topic-search-result-copy">
         <div className="reader-item-meta">
           {item.author && <span>{item.author}</span>}
+          {item.topicName && <span>{item.topicName}</span>}
+          {item.likeLabel && <span>{item.likeLabel} 赞</span>}
+          {(item.commentCount ?? item.commentLabel) != null && <span>{item.commentCount ?? item.commentLabel} 条评论</span>}
           <time dateTime={item.publishedAt ?? undefined}>{formatTime(item.publishedAt)}</time>
         </div>
         <h4>{item.title}</h4>
         {item.content && <p>{item.content}</p>}
-        {isVideo && (
+        {hasComments(item.provider) && (
           <div className="topic-search-comments">
             <p className="topic-search-comments-status" role="status">
               {resolvedState
@@ -716,7 +795,7 @@ function TopicResultCard({
             {comments.length > 0 && (
               <details className="topic-search-comments-details">
                 <summary>
-                  展开 {comments.length} 条一级评论{ranksCommentsByLikes ? "（前 100 条内按点赞排序）" : ""}
+                  展开 {comments.length} 条一级评论{(item.provider === "xiaoheihe" || item.provider === "weibo") ? "（已读取评论按点赞排序）" : ranksCommentsByLikes ? "（前 100 条内按点赞排序）" : ""}
                 </summary>
                 <ul>
                   {comments.map((comment) => (

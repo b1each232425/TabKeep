@@ -4,54 +4,42 @@ LLM 调用统一封装。
 整个后端所有需要调大模型的地方(分类 / 摘要)都通过这一个 chat_completion() 走。
 - 用 OpenAI 兼容协议,所以 modelConfig.baseURL 可以指向 OpenAI / DeepSeek / MiniMax 等
 - 不主动发送 temperature,让模型使用自己的默认值(兼容仅支持默认温度的推理模型)
-- 启用 thinking mode:按上游平台协议让模型先思考再正式回答
-  - 上游 caller 需要在解析前用 _THINK_RE 去除 <think> 部分
+- 推理方式由模型服务决定
 - 统一捕获鉴权 / 限流 / 网络 / API 错误,让上层用 try/except 处理
 """
+import sys
 import time
-from urllib.parse import urlparse
+from collections.abc import Awaitable, Callable
 
 from loguru import logger
-from openai import APIConnectionError, APIError, AsyncOpenAI, AuthenticationError, RateLimitError
+from openai import APIError, AsyncOpenAI
 
 from schemas.config import ModelConfig
-
-
-def _is_siliconflow_base_url(base_url: str) -> bool:
-    """判断是否为 SiliconFlow OpenAI 兼容端点。"""
-    return urlparse(base_url.strip()).netloc.lower() in {
-        "api.siliconflow.cn",
-        "api.siliconflow.com",
-    }
 
 
 def build_chat_completion_kwargs(
     config: ModelConfig,
     messages: list[dict],
 ) -> dict[str, object]:
-    """构造标准 Chat Completions 参数,按配置选择性启用 thinking 扩展。
-
-    不强行发送 ``temperature=0``。部分较新的推理模型只接受默认值
-    ``temperature=1``;省略该字段可以同时兼容这类模型和 OpenAI 兼容服务。
-    """
-    kwargs: dict[str, object] = {
-        "model": config.model,
-        "messages": messages,
-    }
-    if config.enableThinking:
-        # 不同 OpenAI 兼容平台的 thinking 扩展字段并不统一，按端点自动适配。
-        # 官方 GPT 默认不发送任何 thinking 扩展，避免未知字段导致 400。
-        if _is_siliconflow_base_url(config.baseURL):
-            kwargs["extra_body"] = {"enable_thinking": True}
-        else:
-            kwargs["extra_body"] = {"thinking": {"type": "adaptive"}}
-    return kwargs
+    """只传模型和消息，保留服务商默认的推理和采样设置。"""
+    return {"model": config.model, "messages": messages}
 
 
 # ─────────────────────────────────────────────────────────────
 # 唯一公开函数:所有 LLM 调用的入口
 # ─────────────────────────────────────────────────────────────
-async def chat_completion(config: ModelConfig, messages: list[dict]) -> str:
+observer: Callable[[ModelConfig, list[dict], str], Awaitable[str]] | None = None
+
+
+def chat_completion(config: ModelConfig, messages: list[dict]) -> Awaitable[str]:
+    if observer is not None:
+        # Capture only the caller module before wait_for/create_task changes the stack.
+        return observer(config, messages, sys._getframe(1).f_globals.get("__name__", ""))
+    return complete_request(config, messages)
+
+
+async def complete_request(config: ModelConfig, messages: list[dict],
+                           report_model: Callable[[str | None], None] | None = None) -> str:
     """
     给定 LLM 配置和消息列表,返回模型输出的 content 字符串。
 
@@ -61,6 +49,9 @@ async def chat_completion(config: ModelConfig, messages: list[dict]) -> str:
     - APIConnectionError / APIError → 网络或服务端问题,直接 raise
     """
     logger.info(f"LLM input omitted from logs; message_count={len(messages)}")
+    if config.provider == "chatgpt":
+        from services.chatgpt_plan import complete
+        return await complete(config.chatgptAccount, config.chatgptModel, messages, report_model=report_model)
     client = AsyncOpenAI(
         api_key=config.apiKey,
         base_url=config.baseURL,
@@ -68,20 +59,14 @@ async def chat_completion(config: ModelConfig, messages: list[dict]) -> str:
     start = time.time()
     try:
         resp = await client.chat.completions.create(**build_chat_completion_kwargs(config, messages))
-    except AuthenticationError as e:
-        logger.error(f"LLM 鉴权失败: {e.message}")
-        raise
-    except RateLimitError as e:
-        logger.error(f"LLM 限流: {e.message}")
-        raise
-    except APIConnectionError as e:
-        logger.exception(f"LLM 网络异常: {e}")
-        raise
-    except APIError as e:
-        logger.error(f"LLM API 错误 status={e.status_code} body={str(e.body)[:200]}")
+    except APIError as exc:
+        # 接口错误可能回显截图或用户输入，只记录类型和状态码。
+        logger.error(f"LLM 请求失败 {type(exc).__name__} status={getattr(exc, 'status_code', None)}")
         raise
 
     duration = time.time() - start
+    if report_model:
+        report_model(getattr(resp, "model", None))
     content = resp.choices[0].message.content or ""
     usage = resp.usage
     logger.info(

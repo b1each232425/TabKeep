@@ -91,7 +91,7 @@ export async function startTKtranslatorVideoInTab(
     target: { tabId },
     world: "ISOLATED",
     func: injectTKtranslatorVideo,
-    args: [tabId, nonce],
+    args: [tabId, nonce ?? ""],
   })
   const result = results[0]?.result as TKtranslatorVideoResponse | undefined
   if (!result) throw new Error("视频字幕翻译未能在当前页面启动")

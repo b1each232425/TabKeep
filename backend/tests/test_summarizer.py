@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from schemas.summary import SummaryTemplateOptions
 from services.summarizer import parse_summary_markdown
 
 
@@ -34,17 +35,17 @@ class SummarizerTestCase(unittest.TestCase):
 
         markdown = parse_summary_markdown(raw)
 
-        self.assertIn("## 这篇解决什么", markdown)
+        self.assertIn("## 主题", markdown)
         self.assertIn("解释为什么 RAG 需要 rerank。", markdown)
         self.assertIn("## 关键原文摘录", markdown)
         self.assertIn("> Rerank 会重新评估 query 与候选段落的相关性。", markdown)
-        self.assertIn("## 可以怎么用", markdown)
+        self.assertIn("## 适用场景与可复用做法", markdown)
         self.assertIn("- 调参时先看 Recall,再看 MRR。", markdown)
         self.assertIn("## 复习问题", markdown)
         self.assertIn("- 为什么 rerank 能提升 MRR?", markdown)
         self.assertIn("![pipeline](https://example.test/rag.png)", markdown)
 
-    def test_empty_optional_lists_render_placeholders(self) -> None:
+    def test_empty_optional_lists_hide_empty_headings(self) -> None:
         raw = json.dumps(
             {
                 "problem": "说明一个问题。",
@@ -59,10 +60,14 @@ class SummarizerTestCase(unittest.TestCase):
 
         markdown = parse_summary_markdown(raw)
 
-        self.assertIn("> (未提取到关键原文摘录)", markdown)
-        self.assertIn("> (未提取到具体用法)", markdown)
-        self.assertIn("> (未生成复习问题)", markdown)
-        self.assertIn("> (无有意义的配图)", markdown)
+        self.assertEqual(markdown.strip(), "## 主题\n\n说明一个问题。\n\n## 摘要\n\n保留一段摘要。")
+
+    def test_custom_template_only_renders_selected_sections(self) -> None:
+        raw = json.dumps({"problem": "主题", "summary": "正文", "key_excerpts": ["摘录"],
+                          "review_questions": ["问题"]})
+        template = SummaryTemplateOptions(include_sections=["review_questions"],
+            output_template="{{summary}}\n{{key_excerpts_markdown}}\n{{review_questions_markdown}}")
+        self.assertEqual(parse_summary_markdown(raw, template).split(), ["正文", "-", "问题"])
 
     def test_invalid_json_raises_readable_error(self) -> None:
         with self.assertRaisesRegex(ValueError, "合法 JSON"):

@@ -1228,6 +1228,32 @@ class NewsTestCase(unittest.TestCase):
 
         self.assertEqual(replay.status_code, 401)
 
+    def test_news_background_requires_desktop_session_and_trusted_origin(self) -> None:
+        storage._state["apiToken"] = "desktop-token"
+        origin = {"Origin": "http://testserver"}
+        path = "/news/background"
+        with TestClient(app) as client:
+            self.assertEqual(client.get(path).status_code, 401)
+            with patch("services.auth.valid_token", return_value=True):
+                for token, allowed in [("paired-token", False), ("desktop-token", True)]:
+                    ticket = client.post("/news/browser-session", headers={"X-TabKeep-Token": token})
+                    exchange = client.post("/news/browser-session/exchange", headers=origin, json=ticket.json())
+                    self.assertEqual(exchange.status_code, 200)
+                    status = client.get(path)
+                    self.assertEqual(status.headers["cache-control"], "no-store")
+                    self.assertEqual(status.json()["mode"], "off")
+                    self.assertEqual(status.json()["canManage"], allowed)
+                    if not allowed:
+                        self.assertEqual(client.post(path, headers=origin, json={"mode": "all"}).status_code, 403)
+            for headers in [{}, {"Origin": "https://example.test"}]:
+                self.assertEqual(client.post(path, headers=headers, json={"mode": "all"}).status_code, 403)
+            self.assertEqual(db.background_policy(), "off")
+            for mode in ["new", "all", "off"]:
+                result = client.post(path, headers=origin, json={"mode": mode})
+                self.assertEqual(result.json()["mode"], mode)
+                self.assertEqual(client.get(path).json(), result.json())
+                self.assertEqual(db.background_status()["mode"], mode)
+
     def test_browser_session_rejects_expired_ticket_and_untrusted_origin(self) -> None:
         storage._state["apiToken"] = "news-session-test-token"
         headers = {"X-TabKeep-Token": "news-session-test-token"}

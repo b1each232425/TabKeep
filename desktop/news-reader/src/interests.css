@@ -1,0 +1,55 @@
+.rec-stats table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; margin: 10px 0; }
+.rec-stats :is(th,td) { padding: 7px 3px; border-bottom: 1px solid var(--reader-border); text-align: right; }
+.rec-stats th:first-child { text-align: left; font-weight: 500; }
+.rec-stats summary { margin-top: 6px; color: var(--reader-blue-dark); font-size: 12px; cursor: pointer; }
+.rec-stats p { line-height: 1.65; }
+.tk-dialog:has(.interest-manager) { width: min(644px, 94vw); }
+.tk-dialog-content:has(> .interest-manager) { padding: 0; overflow: hidden; display: flex; }
+.interest-manager { display: flex; flex-direction: column; width: 100%; min-width: 0; font-size: 14px; }
+.interest-nav { display: flex; flex: none; gap: 22px; padding: 0 22px; border-bottom: 1px solid var(--reader-border); }
+.interest-nav button { background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 11px 2px; color: #536c85; font-size: 14px; }
+.interest-nav button[aria-pressed=true] { color: var(--reader-blue-dark); border-color: var(--reader-blue); font-weight: 650; }
+.interest-page { overflow: auto; padding: 20px 22px; display: grid; align-content: start; gap: 20px; min-height: 0; grid-template-columns: minmax(0,1fr); }
+.interest-page > section:only-child { min-height: min(300px, 35vh); }
+.interest-page .interest-topics button { border-radius: 16px; padding: 5px 12px; max-width: 100%; overflow-wrap: anywhere; }
+.interest-page .interest-topics .interest-expand { color: var(--reader-blue-dark); border-color: transparent; }
+.interest-page .interest-rule { gap: 5px; padding: 6px 0; margin: 0; flex-wrap: nowrap; }
+.interest-page .interest-rule button { color: var(--reader-blue-dark); flex: none; }
+.interest-page .interest-rule small { margin-right: 10px; border-radius: 5px; padding: 2px 7px; text-align: center; background: #f2f5f8; }
+.interest-rule small[data-action=follow] { color: #165e9c; background: #eaf5ff; }
+.interest-rule small[data-action=block] { color: #9a4343; background: #fff1ef; }
+.interest-page .rec-stats table { margin-block: 16px; }
+.rec-stats thead { background: #f4f8fc; color: #48617a; }
+.rec-stats tr > :is(th,td) { padding: 8px; }
+.rec-stats tbody td:nth-child(2) { font-weight: 600; }
+.rec-stats tbody td:last-child { color: #60758b; }
+.interest-manager section + section { border-top: 1px solid #e7edf3; padding-top: 16px; }
+.interest-manager label, .interest-manager strong { font-weight: 600; }
+.interest-manager p, .interest-status { margin: 7px 0 0; font-size: 12px; color: #566d84; }
+.interest-status { margin: 0 auto 0 0; }
+.interest-manager [role=alert] { color: #ad3434; }
+.interest-line, .interest-controls, .reader-reason-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.interest-line { justify-content: space-between; }
+.interest-controls { margin-top: 10px; }
+.interest-controls input { flex: 1 1 180px; padding: 8px 10px; min-width: 0; font: inherit; border: 1px solid #ccd9e5; border-radius: 7px; }
+.interest-range { display: flex; background: #f2f6fa; padding: 3px; border-radius: 8px; }
+.interest-manager .interest-range button, .interest-manager .interest-rule button { border: 0; padding: 5px 9px; background: transparent; }
+.interest-range button[aria-pressed=true] { background: white; color: #126ab1; box-shadow: 0 1px 3px #24375120; }
+.interest-controls button[aria-pressed=true] { background: #e7f3ff; border-color: #91c1e9; color: #115f9e; }
+.interest-rule { margin-top: 8px; }
+.interest-rule small { display: inline-block; min-width: 66px; color: #566d84; }
+.reader-reason-line { margin: 8px 0; font-size: 12px; color: #506c85; overflow-wrap: anywhere; }
+.reader-reason-line button, .reader-reason-line a { border: 0; background: none; padding: 4px; color: #126ab1; font: inherit; cursor: pointer; }
+.reader-reason-line button:hover { text-decoration: underline; }
+@media (max-width: 530px) {
+  .interest-controls input { flex-basis: 100%; }
+  .interest-nav { padding-inline: 12px; gap: 12px; }
+  .interest-nav button { font-size: 13px; }
+  .interest-page { padding: 15px 12px; }
+  .rec-stats tr > :is(th,td) { padding: 6px 3px; font-size: 12px; }
+}
+
+.interest-cluster { margin-top: 10px; padding: 10px 12px; border: 1px solid #dfe8f2; border-radius: 8px; overflow-wrap: anywhere; }
+.interest-cluster summary { cursor: pointer; font-weight: 600; }
+.interest-cluster small { margin-left: 6px; font-weight: 400; color: #566d84; }
+.interest-cluster ul { padding-left: 20px; font-size: 13px; line-height: 1.7; }

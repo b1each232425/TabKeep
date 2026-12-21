@@ -41,16 +41,14 @@ export function KnowledgeGraphDetailsPanel({
   onCopyRelation: () => void
 }) {
   return (
-    <aside className="rounded-md border border-slate-200 bg-white p-3">
+    <aside aria-label="节点详情" className="p-3">
       {selectedGraphNode ? (
         <div className="space-y-3">
           <div>
             <span className="tk-badge">{formatGraphNodeKind(selectedGraphNode.kind)}</span>
-            <h3 className="mt-2 text-sm font-semibold leading-6 text-slate-900">
-              {selectedGraphNode.label}
-            </h3>
+            <h3 className="mt-2 text-sm font-semibold leading-6 text-slate-900">{selectedGraphNode.label}</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              连接度 {selectedGraphNode.degree} · 直接关联 {(graphRelation.neighborMap.get(selectedGraphNode.id) ?? []).length}
+              直接关联 {(graphRelation.neighborMap.get(selectedGraphNode.id) ?? []).length}
             </p>
           </div>
           {selectedGraphRelation && (
@@ -60,13 +58,11 @@ export function KnowledgeGraphDetailsPanel({
                 <div className="flex items-center gap-2">
                   <span
                     className="rounded-full px-2 py-0.5 text-xs font-medium text-slate-700"
-                    style={{ backgroundColor: graphEdgeColor(selectedGraphRelation.kind) }}>
+                    style={{ backgroundColor: graphEdgeColor(selectedGraphRelation.kind) }}
+                  >
                     {formatGraphEdgeKind(selectedGraphRelation.kind)}
                   </span>
-                  <button
-                    className="tk-icon-button h-7 w-7"
-                    onClick={onCopyRelation}
-                    title="复制关系">
+                  <button className="tk-icon-button h-7 w-7" onClick={onCopyRelation} title="复制关系">
                     <Copy className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -74,13 +70,15 @@ export function KnowledgeGraphDetailsPanel({
               <div className="grid gap-2 text-xs">
                 <button
                   className="rounded-md border border-blue-100 bg-white px-2 py-1.5 text-left hover:border-blue-200"
-                  onClick={() => onSelectNode(selectedGraphRelation.source)}>
+                  onClick={() => onSelectNode(selectedGraphRelation.source)}
+                >
                   <span className="text-muted-foreground">从：</span>
                   <span className="font-medium text-slate-900">{selectedGraphRelation.source.label}</span>
                 </button>
                 <button
                   className="rounded-md border border-blue-100 bg-white px-2 py-1.5 text-left hover:border-blue-200"
-                  onClick={() => onSelectNode(selectedGraphRelation.target)}>
+                  onClick={() => onSelectNode(selectedGraphRelation.target)}
+                >
                   <span className="text-muted-foreground">到：</span>
                   <span className="font-medium text-slate-900">{selectedGraphRelation.target.label}</span>
                 </button>
@@ -101,13 +99,12 @@ export function KnowledgeGraphDetailsPanel({
             <Button
               variant="secondary"
               onClick={() => openGraphNodeSource(selectedGraphNode, onStatus, noteAdapter)}
-              disabled={!graphNodeOpenTarget(selectedGraphNode, noteAdapter)}>
+              disabled={!graphNodeOpenTarget(selectedGraphNode, noteAdapter)}
+            >
               <Folder className="h-4 w-4" />
               打开来源
             </Button>
-            <Button
-              variant="secondary"
-              onClick={() => copyGraphNodeSource(selectedGraphNode, onStatus)}>
+            <Button variant="secondary" onClick={() => copyGraphNodeSource(selectedGraphNode, onStatus)}>
               <Copy className="h-4 w-4" />
               复制名称
             </Button>
@@ -123,18 +120,10 @@ export function KnowledgeGraphDetailsPanel({
           {(selectedOutgoing.length > 0 || selectedIncoming.length > 0) && (
             <div className="space-y-3">
               {selectedOutgoing.length > 0 && (
-                <GraphRelationList
-                  title="指向"
-                  items={selectedOutgoing}
-                  onSelect={onSelectNode}
-                />
+                <GraphRelationList title="指向" items={selectedOutgoing} onSelect={onSelectNode} />
               )}
               {selectedIncoming.length > 0 && (
-                <GraphRelationList
-                  title="来自"
-                  items={selectedIncoming}
-                  onSelect={onSelectNode}
-                />
+                <GraphRelationList title="来自" items={selectedIncoming} onSelect={onSelectNode} />
               )}
             </div>
           )}
@@ -165,18 +154,22 @@ function DirectNeighborList({
           <button
             key={child.id}
             className="rounded-md border border-slate-200 px-3 py-2 text-left text-sm transition-colors hover:border-blue-200 hover:bg-blue-50/60"
-            onClick={() => onSelectNode(child)}>
+            onClick={() => onSelectNode(child)}
+          >
             <div className="flex items-center gap-2">
               <span
                 className="h-2.5 w-2.5 rounded-full"
                 style={{ backgroundColor: graphNodeColor(child.kind) }}
               />
-              <span className="min-w-0 flex-1 truncate font-medium text-slate-900">
-                {child.label}
-              </span>
+              <span className="min-w-0 flex-1 truncate font-medium text-slate-900">{child.label}</span>
             </div>
             <div className="mt-1 text-xs text-muted-foreground">
-              {formatGraphEdgeKind(graphRelation.edgeKindMap.get(`${selectedGraphNode.id}->${child.id}`) ?? graphRelation.edgeKindMap.get(`${child.id}->${selectedGraphNode.id}`) ?? "related")} · {formatGraphNodeKind(child.kind)}
+              {formatGraphEdgeKind(
+                graphRelation.edgeKindMap.get(`${selectedGraphNode.id}->${child.id}`) ??
+                  graphRelation.edgeKindMap.get(`${child.id}->${selectedGraphNode.id}`) ??
+                  "related",
+              )}{" "}
+              · {formatGraphNodeKind(child.kind)}
             </div>
           </button>
         ))}

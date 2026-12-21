@@ -15,7 +15,9 @@ const CONFIG_FILE: &str = "selection-translate-config.json";
 const DEFAULT_HOTKEY: &str = "Ctrl+Alt+T";
 const HOTKEY_ID: i32 = 0x544b;
 const PANEL_WIDTH: f64 = 520.0;
-const PANEL_HEIGHT: f64 = 220.0;
+const PANEL_HEIGHT: f64 = 340.0;
+const PANEL_MIN_WIDTH: f64 = 380.0;
+const PANEL_MIN_HEIGHT: f64 = 180.0;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SelectionTranslateConfig {
@@ -140,6 +142,11 @@ pub fn success_result(
     x: i32,
     y: i32,
 ) -> SelectionTranslateResult {
+    let message = if crate::translation::unchanged(&text, &translated_text) {
+        "译文与原文相同，可尝试只选中外语部分"
+    } else {
+        "翻译完成"
+    };
     SelectionTranslateResult {
         ok: true,
         text,
@@ -149,9 +156,26 @@ pub fn success_result(
         model: Some(model),
         error: None,
         phase: Some("done".to_string()),
-        message: Some("翻译完成".to_string()),
+        message: Some(message.to_string()),
         x,
         y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unchanged_selection_does_not_claim_translation_completed() {
+        let result = super::success_result(
+            "非常的fantastic".into(),
+            "非常的 fantastic".into(),
+            "火山翻译".into(),
+            "auto".into(),
+            "简体中文".into(),
+            0,
+            0,
+        );
+        assert!(result.message.unwrap().contains("译文与原文相同"));
     }
 }
 
@@ -213,16 +237,20 @@ pub fn open_panel_window(app: &AppHandle, x: i32, y: i32) -> Result<tauri::Webvi
         )
         .title("TabKeep Selection Translator")
         .inner_size(PANEL_WIDTH, PANEL_HEIGHT)
+        .min_inner_size(PANEL_MIN_WIDTH, PANEL_MIN_HEIGHT)
         .position(panel_x(x) as f64, panel_y(y) as f64)
         .decorations(false)
         .transparent(true)
         .background_color(Color(0, 0, 0, 0))
         .always_on_top(true)
-        .resizable(false)
+        .resizable(true)
         .visible(false)
         .build()
         .map_err(|err| format!("打开划词翻译窗口失败: {err}"))?
     };
+    window
+        .set_resizable(true)
+        .map_err(|err| format!("启用划词翻译窗口缩放失败: {err}"))?;
     window
         .set_position(Position::Physical(PhysicalPosition::new(
             panel_x(x),

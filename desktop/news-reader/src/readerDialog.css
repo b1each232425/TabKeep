@@ -1,0 +1,17 @@
+.tk-dialog{width:min(568px,94vw);max-width:none;max-height:none;margin:auto;padding:0;overflow:hidden;border:1px solid #dce5ee;border-radius:14px;background:white;color:#192e43;box-shadow:0 16px 54px #102a4526;font:14px/1.55 system-ui,sans-serif}
+.tk-dialog[data-compact=true]{width:min(410px,94vw)}
+.tk-dialog::backdrop{background:#112b454d}
+.tk-dialog-layout{display:flex;flex-direction:column;max-height:88dvh}
+.tk-dialog-heading,.tk-dialog-footer{display:flex;align-items:center;gap:10px;padding:15px 22px;flex:none;flex-wrap:wrap}
+.tk-dialog-heading{border-bottom:1px solid #e7edf3}
+.tk-dialog-heading h2{font-size:18px;font-weight:650;margin:0 auto 0 0}
+.tk-dialog-content{padding:20px 22px;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.tk-dialog-footer{justify-content:flex-end;border-top:1px solid #e7edf3;background:#f9fbfd}
+.tk-dialog button{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:7px 12px;background:white;color:#304760;border:1px solid #dae3ec;border-radius:7px;font:inherit;font-size:13px;cursor:pointer}
+.tk-dialog button:hover{background:#eef6ff;color:#126ab1}
+.tk-dialog button.tk-dialog-close{padding:6px;border:0;color:#60758b}
+.tk-dialog button.primary{background:#126eb7;color:white;border-color:transparent}
+.tk-dialog button.primary:hover{background:#095896}
+.tk-dialog button.danger{color:#ba3131}
+.tk-dialog button:disabled{opacity:.5;cursor:default}
+.tk-dialog :focus-visible{outline:2px solid #4097da;outline-offset:2px}

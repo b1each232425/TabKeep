@@ -1,3 +1,4 @@
+import { TooltipButton } from "../../components/primitives"
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { MouseEvent } from "react"
 import { listen } from "@tauri-apps/api/event"
@@ -12,6 +13,7 @@ import {
   listStickyNoteCategories,
   setStickyNoteSurfaceMode,
 } from "../../api/stickyNotes"
+import { DESKTOP_URL } from "../../api/client"
 import { FeedbackLog } from "../../components/primitives"
 import type { StickyNote, StickyNoteSurfaceMode } from "../../types"
 import { DEFAULT_STICKY_NOTE_COLOR } from "./stickyNoteModel"
@@ -349,7 +351,7 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
   return (
     <div
       className="tk-sticky-window-shell tk-sticky-window-shell-note"
-      style={{ ["--sticky-note-color" as string]: DEFAULT_STICKY_NOTE_COLOR }}>
+      style={{ ["--sticky-note-color" as string]: note?.color || DEFAULT_STICKY_NOTE_COLOR }}>
       {note ? (
         surfaceMode === "tile" ? (
           <StickyNoteTileSurface
@@ -360,31 +362,36 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
           />
         ) : (
           <>
-            <div className="tk-sticky-window-titlebar" onMouseDown={startDrag}>
-              <div className="tk-sticky-window-title">
-                <StickyNoteIcon className="tk-sticky-window-title-mark" aria-hidden="true" />
-                <span>便签</span>
-              </div>
-              <div className="tk-sticky-window-controls">
-                <button
-                  type="button"
-                  title="最小化"
-                  aria-label="最小化便签窗口"
-                  onMouseDown={stopControlDrag}
-                  onClick={minimizeWindow}>
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="关闭"
-                  aria-label="关闭便签窗口"
-                  onMouseDown={stopControlDrag}
-                  onClick={closeWindow}>
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
             <StickyNoteEditor
+              titlebar={{
+                onMouseDown: startDrag,
+                content: (
+                  <>
+                    <div className="tk-sticky-window-title">
+                      <StickyNoteIcon className="tk-sticky-window-title-mark" aria-hidden="true" />
+                      <span>{note.systemKind === "dailyPoetry" ? "今日诗笺" : "便签"}</span>
+                    </div>
+                    <div className="tk-sticky-window-controls">
+                      <TooltipButton plain
+                        type="button"
+                        label="最小化"
+                        aria-label="最小化便签窗口"
+                        onMouseDown={stopControlDrag}
+                        onClick={minimizeWindow}>
+                        <Minus className="h-3.5 w-3.5" />
+                      </TooltipButton>
+                      <TooltipButton plain
+                        type="button"
+                        label="关闭"
+                        aria-label="关闭便签窗口"
+                        onMouseDown={stopControlDrag}
+                        onClick={closeWindow}>
+                        <X className="h-3.5 w-3.5" />
+                      </TooltipButton>
+                    </div>
+                  </>
+                ),
+              }}
               note={note}
               compact
               categories={categories}
@@ -438,7 +445,7 @@ async function postStickyWindowDebugResult(payload: unknown) {
   }).env
   if (env?.PROD === true) return
   try {
-    await fetch("http://127.0.0.1:38472/debug/sticky/frontend-result", {
+    await fetch(`${DESKTOP_URL}/debug/sticky/frontend-result`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

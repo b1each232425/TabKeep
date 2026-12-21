@@ -18,7 +18,6 @@ from services.knowledge.index_health import inspect_index_health, repair_index
 from services.knowledge.qa import ask_knowledge
 from services.knowledge.retrieval import hit_test_knowledge, search_knowledge
 from services.knowledge.siyuan_sync import precheck_siyuan_sync, sync_siyuan_notes
-from services.knowledge.standalone_export import export_skill_archive, generate_skill_draft
 from services.knowledge.sync_all import list_sync_logs, sync_all_knowledge
 from services.knowledge.topics import enrich_topics, export_topic, get_topic_detail, list_topics, rebuild_topics
 from services.knowledge.vector_debug import inspect_vector_store
@@ -92,8 +91,6 @@ __all__ = [
     "ask_knowledge",
     "delete_eval_case",
     "enrich_topics",
-    "export_skill_archive",
-    "generate_skill_draft",
     "export_topic",
     "get_graph",
     "get_eval_run",

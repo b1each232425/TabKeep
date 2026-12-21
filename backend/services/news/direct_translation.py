@@ -49,6 +49,19 @@ def load_config() -> DirectTranslationConfig | None:
         return None
     if not isinstance(payload, dict):
         return None
+    if payload.get("credential"):
+        from services.config_vault import target, vault
+        try:
+            blob = vault._read_blob(target("translation", payload["credential"]))
+            if not blob:
+                return None
+            secrets = json.loads(blob)
+            if not isinstance(secrets, dict):
+                return None
+            for key in ("baiduAppId", "baiduSecret", "volcengineAccessKey", "volcengineSecretKey"):
+                payload[key] = secrets.get(key)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return None
     provider = str(payload.get("provider") or "").strip().lower()
     if provider == "baidu":
         config = DirectTranslationConfig(

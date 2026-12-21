@@ -14,6 +14,7 @@ import httpx
 
 from schemas.ocr import ComicDetectionBounds, ComicDetectionRegion
 from services import storage
+from services.comic_repair import prepare_repairs
 
 MODEL_URL = (
     "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/"
@@ -66,7 +67,77 @@ def detect_regions(image_base64: str, source_lang: str) -> list[ComicDetectionRe
     image = _decode_image(image_base64)
     session = _get_session()
     labels, boxes, scores = _run_inference(session, image)
-    return build_regions(labels, boxes, scores, source_lang)
+    regions = build_regions(labels, boxes, scores, source_lang, image=image)
+    prepare_repairs(image, regions)
+    return regions
+
+
+def _reading_order(items: list, spread_center: float | None) -> list:
+    """Read each page separately, then horizontal tiers from top to bottom."""
+    if spread_center and not any(b.x1 < spread_center < b.x2 for b, *_ in items):
+        right = [item for item in items if item[0].x1 >= spread_center]
+        left = [item for item in items if item[0].x2 <= spread_center]
+        return _reading_order(right, None) + _reading_order(left, None)
+    result = []
+    pending = sorted(items, key=lambda item: item[0].y1)
+    while pending:
+        anchor = pending[0][0]
+        row, rest = [], []
+        for item in pending:
+            box = item[0]
+            overlap = min(anchor.y2, box.y2) - box.y1
+            (row if overlap >= 0.3 * min(anchor.height, box.height) else rest).append(item)
+        result.extend(sorted(row, key=lambda item: -item[0].x2))
+        pending = rest
+    return result
+
+
+def _split_columns(image: Any, box: _Box) -> list[_Box]:
+    """Split dense vertical annotations only at low-ink column gutters."""
+    tall = box.height >= 200 and box.height > box.width * 2.6 and box.width >= 70
+    if not tall and (box.height < 100 or box.width < max(220, box.height * 1.6)):
+        return [box]
+    import numpy as np
+    left, top = max(0, int(box.x1)), max(0, int(box.y1))
+    right, bottom = min(image.width, int(box.x2)), min(image.height, int(box.y2))
+    if right <= left or bottom <= top:
+        return [box]
+    pixels = np.asarray(image.crop((left, top, right, bottom)).convert("L"))
+    if tall:
+        # A short byline beside a much taller title should not be decoded as
+        # one stretched sentence. Require a clear gutter and a blank lower half.
+        width = pixels.shape[1]
+        if width < 70 or len(pixels) < 200:
+            return [box]
+        dark = pixels < 110
+        lo, hi = width // 3, width // 2
+        gutter = lo + int(dark[:, lo:hi].mean(axis=0).argmin())
+        side = dark[:, gutter + 2:]
+        if (dark[:, gutter].mean() < 0.1 and side[:len(side)//3].mean() > 0.18
+                and side[len(side)//2:,:-width//5].mean() < 0.025
+                and dark[len(side)//2:, :gutter].mean() > 0.15):
+            rows = np.flatnonzero(side[:len(side)//2].mean(axis=1) > 0.15)
+            if len(rows):
+                return [_Box(left, top, left + gutter, bottom, box.score),
+                        _Box(left + gutter, top, right, top + int(rows[-1]) + 1, box.score)]
+        return [box]
+    ink = (pixels < 150).mean(axis=0)
+    if not 0.08 < ink.mean() < 0.42:
+        return [box]
+    count = min(5, round(box.width / (box.height * 0.7)))
+    step = len(ink) / count
+    cuts = [0]
+    for i in range(1, count):
+        lo, hi = int((i - 0.25) * step), int((i + 0.25) * step)
+        if hi <= lo:
+            continue
+        pos = lo + int(ink[lo:hi].argmin())
+        if ink[pos] < 0.085:
+            cuts.append(pos)
+    if len(cuts) == 1:
+        return [box]
+    cuts.append(len(ink))
+    return [_Box(left + a, top, left + b, bottom, box.score) for a, b in zip(cuts, cuts[1:])]
 
 
 def build_regions(
@@ -74,8 +145,10 @@ def build_regions(
     boxes: Any,
     scores: Any,
     source_lang: str,
+    *, image: Any = None,
 ) -> list[ComicDetectionRegion]:
     """Convert RT-DETR output into stable bubble-level regions."""
+    effects: list[_Box] = []
     bubble_boxes: list[_Box] = []
     text_boxes: list[_Box] = []
     for label, coordinates, score in zip(
@@ -84,7 +157,7 @@ def build_regions(
         _flatten_values(scores),
     ):
         confidence = float(score)
-        if confidence < CONFIDENCE_THRESHOLD or len(coordinates) < 4:
+        if len(coordinates) < 4 or confidence < 0.02:
             continue
         box = _Box(
             x1=float(coordinates[0]),
@@ -95,10 +168,33 @@ def build_regions(
         )
         if box.width < 4 or box.height < 4:
             continue
+        if confidence < CONFIDENCE_THRESHOLD:
+            if (image is not None and int(label) == 2 and _is_japanese(source_lang)
+                    and box.height >= 28 and 2.5 <= box.width / box.height <= 8
+                    and 0 <= box.x1 < box.x2 <= image.width and 0 <= box.y1 < box.y2 <= image.height):
+                effects.append(box)
+            continue
         if int(label) == 0:
             bubble_boxes.append(box)
         elif int(label) in (1, 2):
             text_boxes.append(box)
+
+    # Recover low-score outlined lettering only when multiple proposals agree.
+    for candidate in _suppress_duplicates(effects):
+        if candidate.score < 0.04 or any(_intersection_area(candidate, b) > 0 for b in text_boxes + bubble_boxes):
+            continue
+        if sum(_intersection_over_union(candidate, other) > 0.85 for other in effects) < 3:
+            continue
+        from PIL import ImageFilter
+        import numpy as np
+        crop = image.crop((candidate.x1, candidate.y1, candidate.x2, candidate.y2)).convert("L")
+        pixels = np.asarray(crop)
+        white = pixels > 225
+        outlined = np.asarray(crop.filter(ImageFilter.MinFilter(11))) < 70
+        if (0.05 < white.mean() < 0.42 and (white & outlined).sum() > white.sum() * 0.5
+                and (pixels < 70).mean() > 0.04
+                and (np.asarray(crop.filter(ImageFilter.MinFilter(3))) > 210).mean() > 0.015):
+            text_boxes.append(candidate)
 
     bubble_boxes = _suppress_duplicates(bubble_boxes)
     text_boxes = _suppress_duplicates(text_boxes)
@@ -120,15 +216,37 @@ def build_regions(
     page_vertical = _is_japanese(source_lang) and sum(
         direction == "vertical" for _, _, _, direction in candidates
     ) * 2 >= max(1, len(candidates))
-    candidates.sort(
-        key=lambda item: (
-            -item[0].x1 if page_vertical else item[0].y1,
-            item[0].y1 if page_vertical else item[0].x1,
-        )
-    )
+    if page_vertical:
+        center = None
+        if image is not None:
+            if image.width > image.height * 1.15:
+                center = image.width / 2
+            expanded = []
+            fragments = []
+            for box, bubble, score, direction in candidates:
+                parts = _split_columns(image, box) if bubble is None else [box]
+                if len(parts) > 1:
+                    fragments.extend(parts)
+                expanded.extend((part, bubble, score, "vertical" if len(parts) > 1 else direction)
+                                for part in parts)
+            if len(expanded) <= MAX_REGIONS:
+                candidates = [item for item in expanded if not any(
+                    part.score > item[2] and item[1] is None and
+                    item[0].area < part.area and _intersection_area(item[0], part) > item[0].area * 0.95
+                    for part in fragments)]
+        candidates = _reading_order(candidates, center)
+    else:
+        candidates.sort(key=lambda item: (item[0].y1, item[0].x1))
 
     regions: list[ComicDetectionRegion] = []
     for index, (text_bounds, bubble, confidence, direction) in enumerate(candidates[:MAX_REGIONS]):
+        if image is not None:
+            interior = _bubble_contour(image, text_bounds, bubble)
+            if interior and not any(
+                other is not text_bounds and _intersection_area(interior, other) > other.area * 0.5
+                for other, *_ in candidates
+            ):
+                bubble = interior
         regions.append(
             ComicDetectionRegion(
                 id=f"region_{index + 1:02}",
@@ -140,6 +258,53 @@ def build_regions(
             )
         )
     return regions
+
+
+def _bubble_contour(image: Any, text: _Box, hint: _Box | None) -> _Box | None:
+    """Estimate the usable white interior. Keep the model box for open outlines."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    base = hint or text
+    pad = max(12, min(base.width, base.height) * 0.8)
+    left, top = max(0, int(base.x1 - pad)), max(0, int(base.y1 - pad))
+    right, bottom = min(image.width, int(base.x2 + pad)), min(image.height, int(base.y2 + pad))
+    if right - left < 12 or bottom - top < 12:
+        return None
+    # Bound the cost of tracing large panels and retain thin outlines.
+    scale = min(1, 192 / max(right - left, bottom - top))
+    w, h = round((right - left) * scale), round((bottom - top) * scale)
+    if min(w, h) < 10:
+        return None
+    sx, sy = w / (right - left), h / (bottom - top)
+    crop = image.crop((left, top, right, bottom)).convert("L")
+    pixels = np.asarray(crop.resize((w, h), Image.Resampling.BOX))
+    mask = Image.fromarray((pixels >= 215).astype("uint8"))
+    # Remove lettering inside the OCR box without erasing the balloon edge.
+    x1, x2 = round((text.x1 - left) * sx), round((text.x2 - left) * sx)
+    y1, y2 = round((text.y1 - top) * sy), round((text.y2 - top) * sy)
+    if not (0 < x1 < x2 < w and 0 < y1 < y2 < h):
+        return None
+    ImageDraw.Draw(mask).rectangle((x1, y1, x2 - 1, y2 - 1), fill=1)
+    ImageDraw.floodfill(mask, (x1, y1), 2)
+    inside = np.asarray(mask) == 2
+    if inside[[0, -1]].any() or inside[:, [0, -1]].any():
+        return None
+    area = inside.sum()
+    if not 1.12 * (x2 - x1) * (y2 - y1) <= area <= 5 * base.area * sx * sy:
+        return None
+    # Trim thin tails and the narrow tips of rounded balloons.
+    xs = np.flatnonzero(inside.sum(axis=0) >= inside.sum(axis=0).max() * 0.5)
+    ys = np.flatnonzero(inside.sum(axis=1) >= inside.sum(axis=1).max() * 0.5)
+    if not len(xs) or not len(ys):
+        return None
+    box = _Box(left + xs[0] / sx, top + ys[0] / sy,
+               left + (xs[-1] + 1) / sx, top + (ys[-1] + 1) / sy, base.score)
+    if _intersection_area(box, text) < text.area * 0.85:
+        return None
+    if hint and _intersection_area(box, hint) < max(box.area, hint.area) * 0.55:
+        return None
+    return box
 
 
 def _decode_image(image_base64: str) -> Any:
@@ -169,6 +334,10 @@ def _decode_image(image_base64: str) -> Any:
 
 
 def _get_session() -> Any:
+    from services.ocr_components import ROOT, complete
+    folder = ROOT / "manga"
+    if not complete(folder, "manga"):
+        raise ComicDetectorUnavailableError("请在「翻译 → 截图与区域」安装 MangaOCR 组件。")
     global _SESSION
     if _SESSION is not None:
         return _SESSION
@@ -184,7 +353,7 @@ def _get_session() -> Any:
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             _SESSION = ort.InferenceSession(
-                str(_ensure_model()),
+                str(folder / "detector.onnx"),
                 sess_options=options,
                 providers=["CPUExecutionProvider"],
             )

@@ -50,9 +50,11 @@ class TabGroupAssignment(BaseModel):
 
 class TabGroupSnapshotResponse(BaseModel):
     assignments: list[TabGroupAssignment]
+    supportsLocalFiles: bool = True
 
 
 class TabGroupArchive(BaseModel):
+    variants: list["TabGroupArchive"] = Field(default_factory=list)
     id: str
     browserInstanceId: str
     browser: Literal["chrome", "edge"]

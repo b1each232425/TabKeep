@@ -8,6 +8,14 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
+class MonitorRecheckRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class MonitorRecheckResponse(BaseModel):
+    notified: int
+
+
 class NewsSourceCreateRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
     xiaoheiheSection: Literal["news", "discount"] = "news"
@@ -37,7 +45,7 @@ class NewsSource(BaseModel):
     url: str
     title: str
     iconUrl: str | None = None
-    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai"] = "rss"
+    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "web_monitor"] = "rss"
     xiaoheiheSection: Literal["news", "discount", "topic"] | None = None
     xiaoheihePlatform: Literal["pc", "switch", "psn", "xbox"] | None = None
     xiaoheiheTopicId: str | None = None
@@ -54,7 +62,7 @@ class NewsSourceListResponse(BaseModel):
     totalItemCount: int = 0
 
 
-class GitHubWatchedRepository(BaseModel):
+class GitHubStarredRepository(BaseModel):
     fullName: str
     description: str | None = None
     url: str
@@ -63,13 +71,13 @@ class GitHubWatchedRepository(BaseModel):
     isSubscribed: bool = False
 
 
-class GitHubWatchImportRequest(BaseModel):
+class GitHubStarImportRequest(BaseModel):
     token: str | None = None
 
 
-class GitHubWatchImportResponse(BaseModel):
+class GitHubStarImportResponse(BaseModel):
     viewerLogin: str
-    items: list[GitHubWatchedRepository]
+    items: list[GitHubStarredRepository]
     truncated: bool = False
     credentialSaved: bool = False
 
@@ -82,7 +90,7 @@ class GitHubCredentialDeleteResponse(BaseModel):
     deleted: bool
 
 
-class GitHubWatchSubscribeRequest(BaseModel):
+class GitHubStarSubscribeRequest(BaseModel):
     repositories: list[str] = Field(min_length=1, max_length=100)
 
     @field_validator("repositories")
@@ -106,7 +114,8 @@ class GitHubWatchSubscribeRequest(BaseModel):
         return normalized
 
 
-class GitHubWatchSubscribeResponse(BaseModel):
+class GitHubStarSubscribeResponse(BaseModel):
+    syncPending: bool = False
     sources: list[NewsSource]
     newItems: int = 0
     historicalItems: int = 0
@@ -167,6 +176,79 @@ class CivitaiFavoriteSubscribeResponse(BaseModel):
     alreadySubscribed: int = 0
 
 
+class DailyRelated(BaseModel):
+    day: str
+    title: str
+    url: str
+
+
+class DailyStory(BaseModel):
+    id: str
+    section: Literal["focus", "projects", "monitors"]
+    title: str
+    source: str
+    url: str | None
+    summary: str
+    reason: str | None = None
+    otherSources: list[str] = Field(default_factory=list)
+    feedback: Literal["like"] | None = None
+    related: DailyRelated | None = None
+    # 原始依据只在本次提炼中使用，不在日报接口返回。
+    evidence: str = Field(default="", exclude=True)
+    channel: str = Field(default="", exclude=True)
+    platform: str = Field(default="", exclude=True)
+    sourceId: str = Field(default="", exclude=True)
+    rating: float | None = Field(default=None, exclude=True)
+    dailyTheme: str = Field(default="", exclude=True)
+    previous: DailyRelated | None = Field(default=None, exclude=True)
+    changeEvidence: str = Field(default="", exclude=True)
+    interestTopic: str = ""
+    signals: list[str] = Field(default_factory=list, exclude=True)
+    followed: bool = Field(default=False, exclude=True)
+    reduced: bool = Field(default=False, exclude=True)
+
+
+class DailyInsight(BaseModel):
+    headline: str = ""
+    text: str
+    attribution: str = ""
+    references: list[int]
+    previous: DailyRelated | None = None
+
+
+class DailyPrior(BaseModel):
+    day: str
+    headline: str
+    text: str
+    sources: list[DailyStory]
+
+
+class DailyBrief(BaseModel):
+    history: list[DailyPrior] = Field(default_factory=list, exclude=True)
+    shortlist: list[DailyStory] = Field(default_factory=list, exclude=True)
+    day: str
+    revision: str
+    stories: list[DailyStory]
+    canSummarize: bool
+    autoGenerate: bool = False
+    generated: bool = False
+    insights: list[DailyInsight] = Field(default_factory=list)
+    diagnostics: dict[str, int] = Field(default_factory=dict)
+
+
+class DailySchedule(BaseModel):
+    time: str = Field(default="08:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+class DailyEdition(DailySchedule):
+    day: str
+    savedAt: str | None = None
+    brief: DailyBrief | None = None
+    generating: bool = False
+    modelFailed: bool = False
+    modelAvailable: bool = False
+
+
 class NewsItem(BaseModel):
     id: str
     sourceId: str
@@ -188,6 +270,8 @@ class NewsItem(BaseModel):
     fetchedAt: str
     isHistorical: bool = False
     recommendationReason: str | None = None
+    recommendationTopic: str | None = None
+    relatedSources: list[dict[str, str]] = Field(default_factory=list)
     userFeedback: Literal["like", "not_interested"] | None = None
     githubActivityDay: str | None = None
     githubActivityRepositoryDigest: bool = False
@@ -214,6 +298,7 @@ class GitHubActivityEventListResponse(BaseModel):
 
 
 class NewsItemListResponse(BaseModel):
+    snapshot: str | None = None
     items: list[NewsItem]
     total: int
     limit: int
@@ -222,7 +307,7 @@ class NewsItemListResponse(BaseModel):
     recommendationState: Literal["not_applicable", "ready", "warming_up", "no_matches", "keyword_fallback"] = "not_applicable"
 
 
-VideoTopicSearchProvider = Literal["douyin", "bilibili", "kuaishou"]
+TopicCommentProvider = Literal["douyin", "bilibili", "kuaishou", "xiaoheihe", "weibo"]
 TopicSearchProvider = Literal[
     "local", "tieba", "xiaoheihe", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"
 ]
@@ -255,6 +340,10 @@ class TopicSearchRequest(BaseModel):
 
 
 class TopicSearchItem(BaseModel):
+    topicName: str | None = None
+    commentCount: int | None = None
+    commentLabel: str | None = None
+    likeLabel: str | None = None
     key: str
     provider: TopicSearchProvider
     providerTitle: str
@@ -312,7 +401,7 @@ TopicSearchCommentTaskState = Literal[
 
 class TopicSearchVideoComments(BaseModel):
     key: str
-    provider: VideoTopicSearchProvider
+    provider: TopicCommentProvider
     providerTitle: str
     title: str
     url: str | None = None
@@ -322,7 +411,7 @@ class TopicSearchVideoComments(BaseModel):
 
 
 class TopicSearchCommentProviderState(BaseModel):
-    provider: VideoTopicSearchProvider
+    provider: TopicCommentProvider
     title: str
     state: TopicSearchCommentState
     message: str = ""
@@ -343,7 +432,7 @@ class TopicSearchCommentTaskResponse(BaseModel):
 class TopicSearchAuthResponse(BaseModel):
     provider: Literal["tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"]
     connected: bool
-    state: Literal["disconnected", "connecting", "connected", "login_required"]
+    state: Literal["disconnected", "connecting", "connected", "login_required", "unverified", "unavailable"]
     useAuthenticated: bool = False
     loginImage: str | None = None
     message: str = ""
@@ -477,7 +566,12 @@ class NewsBrowserSessionExchangeResponse(BaseModel):
 
 class InterestEventInput(BaseModel):
     eventKey: str = Field(min_length=8, max_length=128)
-    eventType: Literal["reader_impression", "open_original", "like", "not_interested", "less_like_this"]
+    surface: Literal["daily", "feed"] | None = None
+    topic: str | None = Field(default=None, max_length=120)
+    eventType: Literal[
+        "reader_impression", "recommendation_click", "reader_select", "reader_read", "reader_deep_read",
+        "open_original", "like", "not_interested", "clear_feedback", "less_like_this",
+    ]
     itemId: str = Field(min_length=1, max_length=128)
 
 
@@ -490,6 +584,7 @@ class InterestEventsResponse(BaseModel):
 
 
 class BrowserHistoryVisitInput(BaseModel):
+    browser: str = Field(default="unknown", pattern="^(chrome|edge|unknown)$")
     clientId: str = Field(pattern=r"^[a-f0-9]{32}$")
     visitId: str = Field(min_length=1, max_length=128)
     url: str = Field(min_length=8, max_length=4096)
@@ -569,9 +664,31 @@ class InterestTopic(BaseModel):
     key: str
     label: str
     score: float
+    recentScore: float = 0
+    established: bool = False
     evidenceCount: int
     lastSeenAt: str | None = None
     keywords: list[str] = Field(default_factory=list)
+
+
+class InterestPreference(BaseModel):
+    kind: Literal["topic", "source"]
+    value: str = Field(min_length=1, max_length=128)
+    action: Literal["follow", "ignore", "block", "reduce", "reset"]
+
+
+class ClusterTopic(InterestTopic):
+    kind: str = ""
+    examples: list[str]
+    subtopics: list[str] = Field(default_factory=list)
+
+
+class InterestPreferencesResponse(BaseModel):
+    clusters: list[ClusterTopic] = Field(default_factory=list)
+    analysisEnabled: bool = False
+    canAnalyze: bool = False
+    topics: list[InterestTopic]
+    preferences: list[InterestPreference]
 
 
 class InterestProfile(BaseModel):

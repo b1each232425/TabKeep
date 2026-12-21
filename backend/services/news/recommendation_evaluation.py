@@ -301,6 +301,7 @@ def prepare_evaluation(sample_size: int = DEFAULT_SAMPLE_SIZE, seed: int = 20261
         str(profile.get("windowEnd") or _iso(now)),
     )
     source_scores = interest._source_affinity_scores(profile_events, now)
+    read_ids = interest._read_item_ids(profile_events)
     run_id = uuid.uuid4().hex[:12]
     group_by_id = {
         str(row["id"]): group
@@ -320,6 +321,7 @@ def prepare_evaluation(sample_size: int = DEFAULT_SAMPLE_SIZE, seed: int = 20261
             "sampleGroup": group_by_id.get(item_id, "other"),
             "keywordRank": rank,
             "keywordRankBand": rank_band,
+            "wasRead": item_id in read_ids,
             "sourceId": str(row.get("source_id") or ""),
             "publishedMonth": _publication_month(row),
         })
@@ -477,8 +479,9 @@ def _semantic_scores(
     profile_topics: list[dict[str, object]],
     topic_vectors: list[list[float]],
     item_vectors: dict[str, list[float]],
+    item_terms: dict[str, set[str]] | None = None,
 ) -> dict[str, dict[str, object]]:
-    return semantic.semantic_scores(profile_topics, topic_vectors, item_vectors)
+    return semantic.semantic_scores(profile_topics, topic_vectors, item_vectors, item_terms)
 
 
 def _dcg(relevances: list[int], limit: int) -> float:
@@ -704,6 +707,7 @@ async def evaluate_run(run_id: str) -> dict[str, object]:
         semantic_topics,
         topic_vectors,
         dict(zip(item_ids, item_vectors_flat, strict=True)),
+        interest._semantic_terms(selected_rows),
     )
 
     source_scores = {
@@ -712,7 +716,11 @@ async def evaluate_run(run_id: str) -> dict[str, object]:
     }
     ranking_time = _parse_time(str(manifest.get("rankingTime") or _iso(_now())))
     selected_ids = set(labels)
-    profile_events: list[dict[str, object]] = []
+    # 只还原抽样时的已读状态，避免标注期间的阅读行为污染排序。
+    profile_events: list[dict[str, object]] = [
+        {"news_item_id": item_id, "event_type": "reader_read"}
+        for item_id in selected_ids if records[item_id].get("wasRead")
+    ]
     rankings = {
         mode: interest._rank_candidate_rows(
             all_candidates,
@@ -746,7 +754,7 @@ async def evaluate_run(run_id: str) -> dict[str, object]:
     random_baseline = _random_ranking_baseline(labels)
     result: dict[str, object] = {
         "runId": run_id,
-        "algorithmVersion": manifest.get("algorithmVersion"),
+        "algorithmVersion": interest.ALGORITHM_VERSION,
         "embeddingModel": config.model,
         "rrfRankConstant": RRF_RANK_CONSTANT,
         "sampleSize": len(records),

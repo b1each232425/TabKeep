@@ -1,13 +1,15 @@
 """资讯 API 的 Token 与阅读网页会话鉴权。"""
 
+import os
+
 from fastapi import Cookie, Header, HTTPException, Request, status
 
 from services import storage
-from services.auth import is_auth_disabled
+from services.auth import is_auth_disabled, valid_token
 from services.news import web_sessions
 
 NEWS_SESSION_COOKIE = "tabkeep_news_session"
-NEWS_READER_DEV_ORIGIN = "http://127.0.0.1:5176"
+NEWS_READER_DEV_ORIGIN = f"http://localhost:{int(os.getenv('TABKEEP_UI_PORT', '38474'))}"
 
 
 def require_news_access(
@@ -19,7 +21,7 @@ def require_news_access(
         return
 
     expected = storage.get_api_token()
-    if expected and x_tabkeep_token and x_tabkeep_token == expected:
+    if valid_token(x_tabkeep_token):
         return
     if web_sessions.is_session_valid(tabkeep_news_session):
         return

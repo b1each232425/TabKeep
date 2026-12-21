@@ -1,21 +1,24 @@
 {
   "name": "extension",
-  "displayName": "Extension",
-  "version": "1.0.0",
-  "description": "暂无",
+  "displayName": "TabKeep",
+  "version": "1.0.1",
+  "description": "整理标签页、归档分组和稍后再看，连接 TabKeep 桌面端管理本机资料。",
   "author": "ywxx252324",
   "scripts": {
     "dev": "plasmo dev",
-    "build": "plasmo build",
+    "build": "plasmo build && node scripts/production-id.cjs",
+    "typecheck": "tsc --noEmit --incremental false",
+    "test": "node tests/safety.test.cjs",
     "package": "plasmo package"
   },
   "dependencies": {
     "@joplin/turndown-plugin-gfm": "^1.0.67",
     "@plasmohq/storage": "^1.15.0",
     "@radix-ui/react-slot": "^1.2.4",
+    "@vimeo/player": "^2.30.4",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "defuddle": "^0.18.1",
+    "defuddle": "^0.19.1",
     "lucide-react": "^1.17.0",
     "plasmo": "0.90.5",
     "react": "18.2.0",
@@ -31,7 +34,7 @@
     "@types/react": "18.2.48",
     "@types/react-dom": "18.2.18",
     "autoprefixer": "^10.5.0",
-    "postcss": "^8.5.15",
+    "postcss": "^8.5.23",
     "prettier": "3.2.4",
     "tailwindcss": "3",
     "typescript": "5.3.3"
@@ -42,11 +45,13 @@
     "entrypoints": [
       "src/background.ts",
       "src/popup.tsx",
-      "src/contents/extract.ts"
+      "src/contents/extract.ts",
+      "src/contents/vimeo.ts"
     ]
   },
   "manifest": {
     "manifest_version": 3,
+    "incognito": "not_allowed",
     "name": "TabKeep",
     "minimum_chrome_version": "116",
     "host_permissions": [
@@ -62,18 +67,56 @@
         ]
       }
     ],
+    "optional_permissions": [
+      "history"
+    ],
     "permissions": [
+      "nativeMessaging",
+      "contextMenus",
+      "webRequest",
       "storage",
       "tabs",
       "tabGroups",
       "alarms",
+      "idle",
       "activeTab",
       "scripting",
-      "notifications",
-      "history"
+      "notifications"
     ],
     "background": {
       "service_worker": "background.js"
+    }
+  },
+  "pnpm": {
+    "overrides": {
+      "vue@3.3.4": "3.5.42",
+      "@xmldom/xmldom@0.8": "0.8.15",
+      "baseline-browser-mapping": "^2.11.0",
+      "browserslist": "^4.28.7",
+      "content-security-policy-parser": "0.6.0",
+      "cross-spawn@7": "^7.1.1",
+      "css-what": "8.1.0",
+      "fflate": "^0.8.3",
+      "immutable@5": "^5.1.8",
+      "js-yaml@4": "^4.3.2",
+      "msgpackr": "^1.10.1",
+      "nanoid@3": "^3.3.18",
+      "postcss@8": "^8.5.23",
+      "postcss-selector-parser@6": "^6.1.5",
+      "semver@5": "5.7.3",
+      "semver@6": "6.3.2",
+      "semver@7": "^7.8.6",
+      "sharp": "0.35.5",
+      "source-map-js": "^1.2.2",
+      "svelte": "^5.55.7",
+      "svgo@2": "2.8.4",
+      "tsup": "^8.5.0",
+      "esbuild": "0.28.1",
+      "@parcel/optimizer-htmlnano>svgo": "3.3.5",
+      "@parcel/config-default@2.9.3>@parcel/reporter-dev-server": "-"
+    },
+    "patchedDependencies": {
+      "@parcel/config-default@2.9.3": "patches/parcel-config-default.patch"
     }
   }
 }

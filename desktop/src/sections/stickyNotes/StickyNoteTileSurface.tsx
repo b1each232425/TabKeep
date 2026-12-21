@@ -1,12 +1,18 @@
 import { useEffect, useRef, useState } from "react"
 import type { MouseEvent } from "react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { Copy, FileText, Pin, X } from "lucide-react"
+import { Bell, Check, Copy, Folder, ListChecks, Pencil, Pin, X } from "lucide-react"
 
 import { startStickyNoteDragWithOffset } from "../../api/stickyNotes"
 import type { StickyNote } from "../../types"
-import { DEFAULT_STICKY_NOTE_COLOR } from "./stickyNoteModel"
+import {
+  DEFAULT_STICKY_NOTE_COLOR,
+  formatStickyReminderTime,
+  stickyReminderIsOverdue,
+  stickyTaskProgress,
+} from "./stickyNoteModel"
 import { StickyMarkdownPreview } from "./StickyMarkdownPreview"
+import { useNoteTheme } from "./NoteTheme"
 
 interface StickyNoteTileSurfaceProps {
   note: StickyNote | null
@@ -29,6 +35,7 @@ export function StickyNoteTileSurface({
   onEdit,
   onClose,
 }: StickyNoteTileSurfaceProps) {
+  const theme = useNoteTheme(note?.id ?? "")
   const [copied, setCopied] = useState(false)
   const dragCandidate = useRef<DragCandidate | null>(null)
   const suppressDoubleClickUntil = useRef(0)
@@ -97,34 +104,40 @@ export function StickyNoteTileSurface({
     void getCurrentWindow().startResizeDragging("SouthEast").catch(() => undefined)
   }
 
+  const progress = stickyTaskProgress(note?.content ?? "")
+  const reminder = note?.reminder && note.reminder.status !== "completed" ? note.reminder : null
+  const overdue = stickyReminderIsOverdue(reminder)
+
   return (
     <div
       className="tk-sticky-tile-shell"
       data-surface-mode="tile"
-      style={{ ["--sticky-note-color" as string]: note?.color ?? DEFAULT_STICKY_NOTE_COLOR }}
+      data-theme-mode={theme.mode}
+      data-shape={theme.controls?.shape}
+      style={{ ...theme.style, ["--sticky-note-color" as string]: note?.color ?? DEFAULT_STICKY_NOTE_COLOR }}
       onMouseDown={handleMouseDown}
       onDoubleClick={handleDoubleClick}>
       <header className="tk-sticky-tile-titlebar">
         <div className="tk-sticky-tile-mark" aria-hidden="true">
           <Pin className="h-3.5 w-3.5" />
         </div>
-        <span className="tk-sticky-tile-window-title" title={note?.title || "便签"}>
+        <h1 className="tk-sticky-tile-window-title" title={note?.title || "便签"}>
           {note?.title.trim() || "便签"}
-        </span>
+        </h1>
         <div className="tk-sticky-tile-controls" data-sticky-no-drag>
           <button
             type="button"
             title={copied ? "已复制" : "复制正文"}
             aria-label={copied ? "已复制正文" : "复制正文"}
             onClick={() => void copyContent()}>
-            <Copy className="h-3.5 w-3.5" />
+            {copied ? <Check className="h-4 w-4 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
           </button>
           <button
             type="button"
-            title="打开便签编辑器"
+            title="打开便签编辑器（也可双击磁贴）"
             aria-label="打开便签编辑器"
             onClick={() => void onEdit()}>
-            <FileText className="h-3.5 w-3.5" />
+            <Pencil className="h-3.5 w-3.5" />
           </button>
           <button type="button" title="关闭磁贴" aria-label="关闭磁贴" onClick={() => void onClose()}>
             <X className="h-3.5 w-3.5" />
@@ -135,10 +148,26 @@ export function StickyNoteTileSurface({
       {note ? (
         <>
           <main className="tk-sticky-tile-content">
-            {note.category && <div className="tk-sticky-tile-category">{note.category}</div>}
-            <h1>{note.title.trim() || "未命名便签"}</h1>
             <StickyMarkdownPreview content={note.content} noteId={note.id} />
           </main>
+          {(note.category || progress.total > 0 || reminder) && (
+            <footer className="tk-sticky-tile-meta">
+              {note.category && (
+                <span className="min-w-0" title={note.category}>
+                  <Folder className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{note.category}</span>
+                </span>
+              )}
+              {progress.total > 0 && (
+                <span title="已完成任务"><ListChecks className="h-3.5 w-3.5" />{progress.completed}/{progress.total}</span>
+              )}
+              {reminder && (
+                <span className={overdue ? "tk-sticky-reminder-overdue" : ""}>
+                  <Bell className="h-3.5 w-3.5" />{overdue ? "已到期" : formatStickyReminderTime(reminder.dueAt)}
+                </span>
+              )}
+            </footer>
+          )}
           {error && <div className="tk-sticky-tile-error" role="status">{error}</div>}
         </>
       ) : (

@@ -6,19 +6,23 @@ Pydantic 数据模型 — 三类配置。
 3. NoteAdapterConfig — 笔记适配器(provider / endpoint / token / 默认目标)
 4. SyncConfigRequest — 前端 POST /config/sync 的请求体,所有字段可选
 """
+from typing import Literal
 from pydantic import BaseModel
 
-from schemas.knowledge import KnowledgeConfig
+from schemas.knowledge import EmbeddingConfig, KnowledgeConfig
 
 
 # ─────────────────────────────────────────────────────────────
 # LLM 配置 — 每次调 chat_completion 都用这个
 # ─────────────────────────────────────────────────────────────
 class ModelConfig(BaseModel):
+    provider: Literal["api", "chatgpt"] = "api"
+    chatgptAccount: str = ""
+    chatgptModel: str = ""
+    enabled: bool = True
     model: str                       # 模型名,如 "gpt-4" / "MiniMax-M3"
     baseURL: str                     # OpenAI 兼容 API base URL
-    apiKey: str                      # 鉴权 key
-    enableThinking: bool = False     # 是否发送兼容平台的 thinking 扩展参数
+    apiKey: str = ""                 # 鉴权 key
 
 
 # ─────────────────────────────────────────────────────────────
@@ -51,5 +55,6 @@ class SyncConfigRequest(BaseModel):
     modelConfig: ModelConfig | None = None
     tabCategories: list[TabCategory] = []
     noteAdapter: NoteAdapterConfig | None = None
+    embedding: EmbeddingConfig | None = None
     knowledgeConfig: KnowledgeConfig | None = None
     apiToken: str | None = None

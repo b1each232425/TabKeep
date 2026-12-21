@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 
 from schemas.knowledge import (
     KnowledgeAskRequest,
@@ -22,10 +22,6 @@ from schemas.knowledge import (
     KnowledgeReindexResponse,
     KnowledgeSearchRequest,
     KnowledgeSearchResponse,
-    KnowledgeSkillExportRequest,
-    KnowledgeSkillExportResponse,
-    KnowledgeSkillDraftRequest,
-    KnowledgeSkillDraftResponse,
     KnowledgeSession,
     KnowledgeStats,
     KnowledgeSyncLogResponse,
@@ -47,22 +43,63 @@ from schemas.knowledge import (
     RgbEvalRunSummary,
     RgbEvalStatusResponse,
 )
+from schemas.page_knowledge import PageKnowledge, PageKnowledgeRequest
+from services.knowledge.page import inspect_page
 from services import storage
-from services.auth import require_api_token
-from services.knowledge import db, service, vector_store
+from services.auth import require_api_token, require_owner
+from services.news import automation
+from services.knowledge import background, db, service, vector_store
 
 router = APIRouter(prefix="/knowledge", tags=["知识库"], dependencies=[Depends(require_api_token)])
 
 
+@router.get("/page/note/{document_id}")
+def page_note(document_id: str) -> dict[str, str]:
+    """仅从本机索引读取正文，不打开原始文件或请求外部来源。"""
+    if not storage.get_knowledge_config().enabled:
+        raise HTTPException(403, "知识库索引已关闭")
+    with db.connection() as conn:
+        rows = conn.execute("SELECT content FROM paragraphs WHERE document_id=? ORDER BY paragraph_index",
+                            (document_id,)).fetchall()
+    if not rows:
+        raise HTTPException(404, "该笔记已移除或没有索引内容")
+    return {"content": "\n\n".join(row["content"] for row in rows)}
+
+
+@router.post("/page", response_model=PageKnowledge)
+def page_knowledge(req: PageKnowledgeRequest) -> PageKnowledge:
+    return inspect_page(req)
+
+
 @router.get("/config", response_model=KnowledgeConfig, summary="读取知识库配置")
 def get_config() -> KnowledgeConfig:
-    return storage.get_knowledge_config()
+    from services.config_vault import MASK
+    config = storage.get_knowledge_config()
+    if config.embedding.apiKey:
+        config.embedding.apiKey = MASK
+    return config
 
 
-@router.post("/config", response_model=KnowledgeConfig, summary="保存知识库配置")
+@router.post("/config", response_model=KnowledgeConfig, summary="保存知识库配置", dependencies=[Depends(require_owner)])
 def set_config(config: KnowledgeConfig) -> KnowledgeConfig:
     storage.set_knowledge_config(config)
-    return storage.get_knowledge_config()
+    automation.sync()
+    return get_config()
+
+
+@router.get("/background", dependencies=[Depends(require_owner)])
+def maintenance_status() -> dict:
+    return background.status()
+
+
+@router.post("/background", dependencies=[Depends(require_owner)])
+def maintain(scope: str | None = None) -> dict:
+    if scope is not None:
+        if scope and scope != background.scope():
+            raise HTTPException(409, "笔记来源已变化，请刷新后重试")
+        background.record("approved", scope)
+    background.request_sync(retry=True)
+    return background.status()
 
 
 @router.get("/stats", response_model=KnowledgeStats, summary="读取知识库统计")
@@ -78,12 +115,14 @@ def list_document_indexes(sourceType: str | None = None, limit: int = 200) -> Kn
 
 @router.post("/reindex", response_model=KnowledgeReindexResponse, summary="重建知识库索引")
 async def reindex() -> KnowledgeReindexResponse:
-    return await service.reindex_all()
+    async with background.maintenance_lock:
+        return await service.reindex_all()
 
 
 @router.post("/sync/all", response_model=KnowledgeSyncAllResponse, summary="同步所有已配置知识来源")
 async def sync_all() -> KnowledgeSyncAllResponse:
-    return await service.sync_all_knowledge()
+    async with background.maintenance_lock:
+        return await service.sync_all_knowledge()
 
 
 @router.get("/sync/logs", response_model=KnowledgeSyncLogResponse, summary="读取最近知识库同步记录")
@@ -108,49 +147,20 @@ async def precheck_siyuan() -> KnowledgeSiyuanPrecheckResponse:
 
 @router.post("/sync/siyuan", response_model=KnowledgeSiyuanSyncResponse, summary="同步 SiYuan 到知识库")
 async def sync_siyuan(req: KnowledgeSiyuanSyncRequest) -> KnowledgeSiyuanSyncResponse:
-    return await service.sync_siyuan_notes(req)
+    async with background.maintenance_lock:
+        return await service.sync_siyuan_notes(req)
+
+
+@router.post("/local-search", dependencies=[Depends(require_owner)])
+def local_search(q: str = Body(embed=True, max_length=120)):
+    if not storage.get_knowledge_config().enabled or not q.strip():
+        return []
+    return db.find_local_notes(q.strip())
 
 
 @router.post("/search", response_model=KnowledgeSearchResponse, summary="搜索知识库")
 async def search(req: KnowledgeSearchRequest) -> KnowledgeSearchResponse:
     return await service.search_knowledge(req.query, req.limit)
-
-
-@router.post("/skill/export", response_model=KnowledgeSkillExportResponse, summary="按目标导出独立 Skill")
-def export_skill(req: KnowledgeSkillExportRequest) -> KnowledgeSkillExportResponse:
-    try:
-        result = service.export_skill_archive(
-            goal=req.goal,
-            document_ids=req.documentIds,
-            paragraph_ids=req.paragraphIds,
-            skill_name=req.skillName,
-            display_name=req.displayName,
-            description=req.description,
-            skill_version=req.skillVersion,
-            triggers=req.triggers,
-            capabilities=req.capabilities,
-        )
-        return KnowledgeSkillExportResponse(**result)
-    except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/skill/draft", response_model=KnowledgeSkillDraftResponse, summary="根据已选知识生成 Skill 草稿")
-async def draft_skill(req: KnowledgeSkillDraftRequest) -> KnowledgeSkillDraftResponse:
-    try:
-        result = await service.generate_skill_draft(
-            goal=req.goal,
-            document_ids=req.documentIds,
-            paragraph_ids=req.paragraphIds,
-        )
-        return KnowledgeSkillDraftResponse(**result)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Skill 草稿生成失败（{type(exc).__name__}），请检查模型 API 或稍后重试",
-        ) from exc
 
 
 @router.post("/hit-test", response_model=KnowledgeHitTestResponse, summary="调试知识库检索")

@@ -1,8 +1,13 @@
+import { createMangaMonitor, regionNotice } from "../lib/mangaMonitor"
 import { useEffect, useMemo, useRef, useState } from "react"
 import type { MouseEvent } from "react"
 import { emit, listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { BookOpen, Clipboard, Copy, Keyboard, Languages, MousePointer2, Move, X } from "lucide-react"
+import { Clipboard, Copy, Keyboard, Languages, MousePointer2, Move, X } from "lucide-react"
+import { buildInlineTextRegions, comicTokens, dialogueLines, sizeRestoredTitles, wordColumns } from "../lib/regionLayout"
+import { backendRequest } from "../api/client"
+import { OcrComponents } from "./OcrComponents"
+import { Dialog } from "../components/overlays"
 
 import {
   DEFAULT_REGION_BOX_CONFIG,
@@ -11,18 +16,16 @@ import {
   finishScreenSelection,
   getLatestOcrResult,
   getLatestSelectionTranslateResult,
-  getOcrConfig,
+  regionFrameKey,
   getRegionBoxConfig,
   runRegionMonitorOcr,
   runRegionTranslate,
-  setOcrConfig,
   setRegionBoxConfig,
   setRegionBoxPassthrough,
   translateRegionLiveText,
+  translateText,
 } from "../api"
 import type {
-  ComicTextRegion,
-  OcrConfig,
   OcrFlowResult,
   RegionBoxConfig,
   SelectionTranslateResult,
@@ -42,6 +45,21 @@ type ResizeDirection =
   | "SouthWest"
   | "West"
 
+const PANEL_RESIZE_HANDLES: {
+  direction: ResizeDirection
+  className: string
+  label: string
+}[] = [
+  { direction: "North", className: "tk-region-panel-resize-n", label: "上" },
+  { direction: "South", className: "tk-region-panel-resize-s", label: "下" },
+  { direction: "West", className: "tk-region-panel-resize-w", label: "左" },
+  { direction: "East", className: "tk-region-panel-resize-e", label: "右" },
+  { direction: "NorthWest", className: "tk-region-panel-resize-nw", label: "左上" },
+  { direction: "NorthEast", className: "tk-region-panel-resize-ne", label: "右上" },
+  { direction: "SouthWest", className: "tk-region-panel-resize-sw", label: "左下" },
+  { direction: "SouthEast", className: "tk-region-panel-resize-se", label: "右下" },
+]
+
 export function CaptureOverlay() {
   const [drag, setDrag] = useState<{
     startX: number
@@ -59,7 +77,7 @@ export function CaptureOverlay() {
     document.body.style.background = "transparent"
 
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !finishingRef.current) {
         finishingRef.current = true
         cancelScreenSelection().catch(() => undefined)
       }
@@ -145,16 +163,26 @@ export function OcrResultWindow() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined
-    getLatestOcrResult()
-      .then(setResult)
-      .catch((err) => setNotice(errorMessage(err)))
-    listen<OcrFlowResult>("ocr-result-updated", (event) => {
-      setResult(event.payload)
-      setNotice(event.payload.message ?? null)
-    }).then((value) => {
-      unlisten = value
+    let disposed = false
+    let received = false
+    const display = (value: OcrFlowResult | null) => {
+      setResult(value)
+      setNotice(value?.message ?? null)
+    }
+    listen<OcrFlowResult | null>("ocr-result-updated", (event) => {
+      if (disposed) return
+      received = true
+      display(event.payload)
+    }).then(async (stop) => {
+      if (disposed) return stop()
+      unlisten = stop
+      const initial = await getLatestOcrResult()
+      if (!disposed && !received) display(initial)
+    }).catch((err) => {
+      if (!disposed && !received) setNotice(errorMessage(err))
     })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [])
@@ -169,7 +197,25 @@ export function OcrResultWindow() {
     }
   }
 
-  const providerLabel = result?.provider === "paddleocr_json" ? "PaddleOCR-json" : "Windows OCR"
+  const translateRecognized = async () => {
+    if (!result?.text || result.phase === "translate") return
+    const source = { ...result, error: null }
+    const pending = { ...result, error: null, phase: "translate" as const }
+    setResult(pending)
+    setNotice(null)
+    try {
+      const { translatedText, model } = await translateText(
+        { text: result.text, sourceLang: "auto", targetLang: "简体中文" },
+        "/input_translate",
+      )
+      setResult(current => current === pending ? { ...source, translatedText, model } : current)
+    } catch (err) {
+      setResult(current => current === pending ? { ...result, error: errorMessage(err) } : current)
+    }
+  }
+
+  const providerLabel = result?.ocrEngine || "PP-OCRv6"
+  const install = result?.phase === "install-manga" ? "manga" : result?.phase === "install-paddle" ? "paddle" : null
 
   return (
     <div className="tk-result-shell">
@@ -180,13 +226,14 @@ export function OcrResultWindow() {
         </div>
         {result && (
           <span className={`tk-badge ${result.ok ? "tk-badge-success" : "tk-badge-warning"}`}>
-            {result.phase === "translate" ? "翻译中" : result.ok ? "完成" : "需处理"}
+            {install ? "等待安装" : result.phase === "ocr" ? "识别中" : result.phase === "translate" ? "翻译中" : result.ok ? "完成" : "需处理"}
           </span>
         )}
       </header>
 
       {notice && <Notice tone="neutral">{notice}</Notice>}
-      {result?.error && <Notice tone="warning">{result.error}</Notice>}
+      {result?.error && !result.text && <Notice tone="warning">{result.error}</Notice>}
+      {install && <OcrComponents key={install} only={install} />}
 
       {result?.imageDataUrl && (
         <section className="tk-result-image-wrap">
@@ -194,17 +241,25 @@ export function OcrResultWindow() {
         </section>
       )}
 
-      <section className="tk-panel">
+      {!install && result?.phase !== "ocr" && <section className="tk-panel">
         <div className="tk-panel-header">
           <h2 className="tk-panel-title">识别文本</h2>
-          <button className="tk-icon-button" onClick={() => copy(result?.text)} title="复制识别文本">
-            <Copy className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            {result?.text && !result.translatedText && (
+              <button className="tk-icon-button" onClick={translateRecognized}
+                disabled={result.phase === "translate"} title="翻译为简体中文" aria-label="翻译为简体中文">
+                <Languages className="h-4 w-4" />
+              </button>
+            )}
+            <button className="tk-icon-button" onClick={() => copy(result?.text)} title="复制识别文本">
+              <Copy className="h-4 w-4" />
+            </button>
+          </div>
         </div>
         <div className="tk-panel-body">
           <pre className="tk-result-text">{result?.text || "暂无识别文本"}</pre>
         </div>
-      </section>
+      </section>}
 
       {(result?.translatedText || result?.model || result?.phase === "translate" || (result?.error && result?.text)) && (
         <section className="tk-panel">
@@ -236,7 +291,30 @@ export function OcrResultWindow() {
   )
 }
 
+function Dialogue({ text, width, fontSize, erase }: ReturnType<typeof buildInlineTextRegions>[number]) {
+  const available = width - (erase ? 2 : 10)
+  const lines = dialogueLines(text, Math.floor(available / fontSize))
+  if (lines) return <span style={{ width: available }}>{lines.map((line, i) => {
+    const units = Array.from(line).reduce((sum, c) => sum + (c === "." ? 0.32 : 1), 0)
+    const scale = Math.min(1, available / (units * fontSize))
+    return <span key={i} className="block whitespace-nowrap" style={{
+      width: `${100 / scale}%`, transformOrigin: "left", transform: `scaleX(${scale})`, textAlign: "center",
+    }}>{line}</span>
+  })}</span>
+  return <span>{comicTokens(text).map((token, i) =>
+    /^[a-zA-Z]/.test(token) && wordColumns(token) * fontSize <= available
+      ? <span key={i} className="inline-block whitespace-nowrap font-mono">{token}</span>
+      : token
+  )}</span>
+}
+
 export function RegionBoxWindow() {
+  const [repairs, setRepairs] = useState<Record<string, string>>({})
+  const [original, setOriginal] = useState(false)
+  useEffect(() => {
+    const subscription = listen<boolean>("region-original", e => setOriginal(e.payload))
+    return () => { void subscription.then(off => off()) }
+  }, [])
   const [config, setConfig] = useState<RegionBoxConfig>(DEFAULT_REGION_BOX_CONFIG)
   const [result, setResult] = useState<OcrFlowResult | null>(null)
   const configRef = useRef(config)
@@ -268,7 +346,7 @@ export function RegionBoxWindow() {
         try {
           const [position, size] = await Promise.all([
             currentWindow.outerPosition(),
-            currentWindow.outerSize(),
+            currentWindow.innerSize(),
           ])
           const next = await setRegionBoxConfig({
             ...configRef.current,
@@ -301,7 +379,7 @@ export function RegionBoxWindow() {
     }).then((value) => {
       unlistenConfig = value
     })
-    listen<OcrFlowResult>("region-result-updated", (event) => {
+    listen<OcrFlowResult | null>("region-result-updated", (event) => {
       setResult(event.payload)
     }).then((value) => {
       unlistenResult = value
@@ -338,13 +416,23 @@ export function RegionBoxWindow() {
     }
   }
 
+  useEffect(() => {
+    const ids = result?.translatedRegions?.filter(r => r.translatedText && r.id.startsWith("patch_")).map(r => r.id)
+    if (!ids?.length) return
+    let active = true
+    backendRequest<Record<string, string>>("POST", "/ocr/comic/repairs", ids)
+      .then(tiles => { if (active) setRepairs(tiles) })
+      .catch(() => { /* Keep the regular translation box when a repair expires. */ })
+    return () => { active = false }
+  }, [result])
+
   const inlineTranslation = result?.translatedText
     ? formatTranslationForPanel(result.translatedText)
     : result?.phase === "translate"
       ? "翻译中..."
       : null
   const shouldShowInlineTranslation = Boolean(
-    inlineTranslation &&
+    !original && inlineTranslation &&
     (config.translationDisplayMode === "inline" || config.translationDisplayMode === "both")
   )
   const inlineRegions = shouldShowInlineTranslation
@@ -357,6 +445,10 @@ export function RegionBoxWindow() {
       )
     : []
   const shouldUseRegionOverlay = inlineRegions.length > 0
+  if (shouldUseRegionOverlay && result?.imageWidth && result.imageHeight) {
+    sizeRestoredTitles(inlineRegions, result.translatedRegions ?? [], repairs,
+      window.innerWidth / result.imageWidth, window.innerHeight / result.imageHeight)
+  }
 
   const handles: { direction: ResizeDirection; className: string }[] = [
     { direction: "North", className: "tk-region-handle-n" },
@@ -390,18 +482,31 @@ export function RegionBoxWindow() {
       {!config.passThrough && <div className="tk-region-drag-surface" onMouseDown={startDrag} />}
       {shouldShowInlineTranslation && shouldUseRegionOverlay && (
         <div className="tk-region-box-translation-layer" aria-live="polite">
+          {result?.translatedRegions?.map(({ id, textBounds: b, translatedText }) =>
+            translatedText && repairs[id] && result.imageWidth && result.imageHeight ? (
+              <img key={id} alt="" className="absolute" src={`data:image/png;base64,${repairs[id]}`}
+                style={{ left: `${100 * b.x / result.imageWidth}%`, top: `${100 * b.y / result.imageHeight}%`,
+                  width: `${100 * b.width / result.imageWidth}%`, height: `${100 * b.height / result.imageHeight}%` }} />
+            ) : null)}
+          {inlineRegions.map(item => item.erase && (
+            <div key={item.id} aria-hidden="true" className="absolute rounded-[28%] bg-white" style={item.erase} />
+          ))}
           {inlineRegions.map((item) => (
             <div
               key={item.id}
               className="tk-region-box-translation-chip"
+              data-balloon={item.erase ? "true" : undefined}
+              data-repaired={repairs[item.id] ? "true" : undefined}
               style={{
                 left: `${item.centerX}px`,
                 top: `${item.centerY}px`,
                 width: `${item.width}px`,
-                minHeight: `${item.minHeight}px`,
+                height: `${item.minHeight}px`,
                 fontSize: `${item.fontSize}px`,
               }}>
-              {item.text}
+                {item.vertical
+                  ? <span style={{ writingMode: "vertical-rl", maxHeight: "100%", textOrientation: "upright" }}>{item.text}</span>
+                  : <Dialogue {...item} />}
             </div>
           ))}
         </div>
@@ -429,59 +534,6 @@ export function RegionBoxWindow() {
   )
 }
 
-function buildInlineTextRegions(
-  regions: ComicTextRegion[],
-  imageWidth: number | null | undefined,
-  imageHeight: number | null | undefined,
-  viewportWidth: number,
-  viewportHeight: number,
-) {
-  const scaleX = imageWidth && imageWidth > 0 ? viewportWidth / imageWidth : 1
-  const scaleY = imageHeight && imageHeight > 0 ? viewportHeight / imageHeight : 1
-
-  return regions
-    .filter((region) => region.translatedText?.trim())
-    .slice(0, 20)
-    .map((region) => {
-      const bounds = region.bubbleBounds ?? region.textBounds
-      const text = formatTranslationForPanel(region.translatedText ?? "").trim()
-      const textLength = Array.from(text).length
-      const scaledWidth = bounds.width * scaleX
-      const scaledHeight = bounds.height * scaleY
-      const maxWidth = Math.max(104, Math.min(420, viewportWidth - 24))
-      const width = clamp(
-        Math.max(scaledWidth * 1.12, Math.min(textLength * 10 + 28, scaledWidth * 2.15), 104),
-        104,
-        maxWidth,
-      )
-      const minHeight = clamp(
-        Math.max(scaledHeight * 0.72, Math.ceil(textLength / 18) * 23 + 18, 44),
-        44,
-        Math.max(44, Math.min(200, viewportHeight - 24)),
-      )
-      const fontSize = clamp(
-        Math.round(18 - Math.max(0, textLength - 24) * 0.08),
-        13,
-        scaledHeight < 38 ? 15 : 18,
-      )
-      const sourceCenterX = (bounds.x + bounds.width / 2) * scaleX
-      const sourceCenterY = (bounds.y + bounds.height / 2) * scaleY
-
-      return {
-        id: region.id,
-        text,
-        centerX: clamp(sourceCenterX, width / 2 + 8, viewportWidth - width / 2 - 8),
-        centerY: clamp(sourceCenterY, minHeight / 2 + 8, viewportHeight - minHeight / 2 - 8),
-        width,
-        minHeight,
-        fontSize,
-      }
-    })
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.min(Math.max(value, min), max)
-}
 
 function normalizeLiveCaption(value: string): string {
   return value.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase()
@@ -490,12 +542,16 @@ function normalizeLiveCaption(value: string): string {
 export function RegionPanelWindow() {
   const [result, setResult] = useState<OcrFlowResult | null>(null)
   const [config, setConfig] = useState<RegionBoxConfig>(DEFAULT_REGION_BOX_CONFIG)
-  const [mangaMode, setMangaMode] = useState(false)
+  const [mode, setMode] = useState<"normal" | "subtitle" | "manga" | "vision">("normal")
+  const vision = mode === "vision"
+  const mangaMode = mode === "manga" || vision
+  const [setup, setSetup] = useState<"live" | "once" | null>(null)
   const [busy, setBusy] = useState<"translate" | null>(null)
   const [liveMonitoring, setLiveMonitoring] = useState(false)
+  const retryPage = useRef<(() => void) | null>(null)
+  const [canRetry, setCanRetry] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const configRef = useRef(config)
-  const ocrConfigRef = useRef<OcrConfig | null>(null)
   const liveMonitoringRef = useRef(false)
   const liveGenerationRef = useRef(0)
   const previousPassThroughRef = useRef<boolean | null>(null)
@@ -573,12 +629,6 @@ export function RegionPanelWindow() {
       configRef.current = value
       setConfig(value)
     })
-    getOcrConfig()
-      .then((value) => {
-        ocrConfigRef.current = value
-        setMangaMode(value.textLayoutMode === "manga")
-      })
-      .catch((err) => setNotice(errorMessage(err)))
     currentWindow.onMoved(syncPanelGeometry).then((value) => {
       unlistenMoved = value
     })
@@ -591,9 +641,10 @@ export function RegionPanelWindow() {
     }).then((value) => {
       unlistenConfig = value
     })
-    listen<OcrFlowResult>("region-result-updated", (event) => {
+    listen<OcrFlowResult | null>("region-result-updated", (event) => {
       setResult(event.payload)
-      setNotice(event.payload.message ?? (event.payload.ok ? "完成" : event.payload.error ?? "未完成"))
+      if (!event.payload) return
+      setNotice(regionNotice(event.payload))
       if (event.payload.phase !== "translate") {
         setBusy(null)
       }
@@ -645,26 +696,27 @@ export function RegionPanelWindow() {
       const next = await setRegionBoxPassthrough(!configRef.current.passThrough)
       configRef.current = next
       setConfig(next)
-      setNotice(next.passThrough ? "内容区域已穿透，按钮仍可使用" : "已回到编辑模式")
+      setNotice(next.passThrough ? "可以操作框下的页面" : "拖动边框调整区域")
     } catch (err) {
       setNotice(errorMessage(err))
     }
   }
 
-  const toggleMangaMode = async () => {
+  async function startRegion(action: "live" | "once") {
+    if (liveMonitoringRef.current || busy) return
+    setBusy("translate")
     try {
-      const current = ocrConfigRef.current ?? await getOcrConfig()
-      const enabled = current.textLayoutMode !== "manga"
-      const next: OcrConfig = {
-        ...current,
-        textLayoutMode: enabled ? "manga" : "auto",
+      const packages = await backendRequest<{ id: string; installed: boolean }[]>("GET", "/ocr/components")
+      if (!packages.some(p => p.id === (mangaMode ? "manga" : "paddle") && p.installed)) {
+        setSetup(action)
+        return
       }
-      await setOcrConfig(next)
-      ocrConfigRef.current = next
-      setMangaMode(enabled)
-      setNotice(enabled ? "已开启漫画模式" : "已关闭漫画模式")
+      if (action === "live") await toggleLiveMonitoring()
+      else await runTranslate()
     } catch (err) {
       setNotice(errorMessage(err))
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -673,9 +725,9 @@ export function RegionPanelWindow() {
     setBusy("translate")
     setNotice("正在识别并翻译区域...")
     try {
-      const value = await runRegionTranslate()
+      const value = await runRegionTranslate(mangaMode, undefined, vision)
       setResult(value)
-      setNotice(value.message ?? (value.ok ? "翻译完成" : value.error ?? "翻译未完成"))
+      setNotice(regionNotice(value))
     } catch (err) {
       setNotice(errorMessage(err))
     } finally {
@@ -699,7 +751,7 @@ export function RegionPanelWindow() {
         return
       }
     }
-    setNotice("实时字幕监测已停止")
+    setNotice("已停止自动翻译")
   }
 
   const toggleLiveMonitoring = async () => {
@@ -739,7 +791,7 @@ export function RegionPanelWindow() {
       liveGenerationRef.current += 1
       liveMonitoringRef.current = true
       setLiveMonitoring(true)
-      setNotice("实时字幕监测已开启，检测到文字变化后会自动翻译")
+      setNotice(mangaMode ? "翻页后请稍停，画面稳定后自动翻译" : "字幕变化后自动翻译")
     } catch (err) {
       setNotice(errorMessage(err))
     }
@@ -750,6 +802,37 @@ export function RegionPanelWindow() {
     let active = true
     let timer: number | undefined
     const generation = liveGenerationRef.current
+    const current = () => active && generation === liveGenerationRef.current
+    if (mangaMode) {
+      setCanRetry(false)
+      const monitor = createMangaMonitor({
+        current,
+        read: regionFrameKey,
+        translate: (key, preview, context) => runRegionTranslate(true, key, vision, preview, context),
+        publish: page => emit("region-result-updated", page),
+        notice: setNotice,
+        retryable: setCanRetry,
+        error: errorMessage,
+      })
+      retryPage.current = monitor.retry
+      const scan = async () => {
+        const delay = await monitor.scan()
+        if (current()) timer = window.setTimeout(scan, delay)
+      }
+      void scan()
+      return () => {
+        active = false
+        retryPage.current = null
+        window.clearTimeout(timer)
+      }
+    }
+    const cache = new Map<string, OcrFlowResult>()
+    const remember = (key: string, value: OcrFlowResult) => {
+      if (!value.ok || !value.translatedText || value.translatedRegions?.some(r => !r.translatedText)) return
+      cache.set(key, value)
+      if (cache.size > 80) cache.delete(cache.keys().next().value!)
+    }
+    let previous = ""
 
     const translateCaption = (fingerprint: string) => {
       if (
@@ -767,8 +850,9 @@ export function RegionPanelWindow() {
       lastRequestedCaptionRef.current = fingerprint
       translationInFlightRef.current = true
       setNotice("正在翻译字幕…")
-      void translateRegionLiveText(sourceText)
+      void Promise.resolve(cache.get(fingerprint) ?? translateRegionLiveText(sourceText))
         .then(async (translated) => {
+          remember(fingerprint, translated)
           if (
             !active ||
             generation !== liveGenerationRef.current ||
@@ -803,7 +887,10 @@ export function RegionPanelWindow() {
     const poll = async () => {
       let nextDelay = 200
       try {
+        const key = await regionFrameKey()
+        if (!current() || (key === previous && emptySamplesRef.current !== 1)) return
         const value = await runRegionMonitorOcr()
+        previous = key
         if (!active || generation !== liveGenerationRef.current) return
 
         const caption = value.text.trim()
@@ -860,7 +947,30 @@ export function RegionPanelWindow() {
       active = false
       if (timer) window.clearTimeout(timer)
     }
-  }, [liveMonitoring])
+  }, [liveMonitoring, mangaMode, vision])
+
+  useEffect(() => {
+    const restore = () => { void emit("region-original", false) }
+    const down = (e: KeyboardEvent) => {
+      if (!e.altKey || e.repeat) return
+      if (e.code === "KeyO") void emit("region-original", true)
+      else if (!busy && e.code === "KeyM" && mode !== "normal") void toggleLiveMonitoring()
+      else if (!busy && !liveMonitoring && e.code === "KeyT") void runTranslate()
+      else if (!busy && !liveMonitoring && e.code === "KeyP") void togglePassthrough()
+      else if (!busy && !liveMonitoring && e.code === "KeyR" && configRef.current.passThrough) void togglePassthrough()
+      else return
+      e.preventDefault()
+    }
+    const up = (e: KeyboardEvent) => { if (e.code === "KeyO" || e.key === "Alt") restore() }
+    window.addEventListener("keydown", down)
+    window.addEventListener("keyup", up)
+    window.addEventListener("blur", restore)
+    return () => {
+      window.removeEventListener("keydown", down)
+      window.removeEventListener("keyup", up)
+      window.removeEventListener("blur", restore)
+    }
+  })
 
   const startPanelDrag = async (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
@@ -881,17 +991,6 @@ export function RegionPanelWindow() {
     }
   }
 
-  const panelResizeHandles: { direction: ResizeDirection; className: string }[] = [
-    { direction: "North", className: "tk-region-panel-resize-n" },
-    { direction: "South", className: "tk-region-panel-resize-s" },
-    { direction: "West", className: "tk-region-panel-resize-w" },
-    { direction: "East", className: "tk-region-panel-resize-e" },
-    { direction: "NorthWest", className: "tk-region-panel-resize-nw" },
-    { direction: "NorthEast", className: "tk-region-panel-resize-ne" },
-    { direction: "SouthWest", className: "tk-region-panel-resize-sw" },
-    { direction: "SouthEast", className: "tk-region-panel-resize-se" },
-  ]
-
   const translationText =
     result?.translatedText ||
     (result?.error ? `翻译失败: ${result.error}` : "等待译文")
@@ -909,8 +1008,18 @@ export function RegionPanelWindow() {
         title="按住拖动译文窗口">
         <div className="tk-region-result-title-inline">
           <Languages className="h-4 w-4 text-blue-700" />
-          <span>固定区域翻译{result?.model ? ` · ${result.model}` : ""}</span>
+          <span title="面板快捷键：Alt+T 翻译，Alt+M 自动翻译，Alt+P 穿透，Alt+R 调整区域，按住 Alt+O 看原图">固定区域翻译</span>
         </div>
+        {mangaMode && result?.translatedText && config.translationDisplayMode !== "panel" && (
+          <button className="px-2 text-xs" title="按住查看原图（Alt+O）"
+            onPointerDown={e => {
+              e.currentTarget.setPointerCapture(e.pointerId)
+              void emit("region-original", true)
+            }}
+            onLostPointerCapture={() => void emit("region-original", false)}>
+            按住看原图
+          </button>
+        )}
         <button
           className="tk-icon-button"
           onClick={() => copy(result?.translatedText)}
@@ -924,7 +1033,19 @@ export function RegionPanelWindow() {
       </div>
 
       <div className="tk-region-panel-controls">
-        <select
+        <select className="tk-select tk-region-select" title="翻译模式" value={mode}
+          disabled={liveMonitoring || !!busy}
+          onChange={e => {
+            setMode(e.target.value as typeof mode)
+            setNotice(null)
+            void emit("region-result-updated", null)
+          }}>
+          <option value="normal">普通</option>
+          <option value="subtitle">字幕</option>
+          <option value="manga">漫画</option>
+          <option value="vision">漫画＋视觉校对</option>
+        </select>
+        <select disabled={liveMonitoring || !!busy}
           className="tk-select tk-region-select"
           value={config.sourceLang}
           onChange={(event) => updateConfig({ sourceLang: event.target.value })}
@@ -938,7 +1059,7 @@ export function RegionPanelWindow() {
               </option>
             ))}
         </select>
-        <select
+        <select disabled={liveMonitoring || !!busy}
           className="tk-select tk-region-select"
           value={config.targetLang}
           onChange={(event) => updateConfig({ targetLang: event.target.value })}
@@ -951,7 +1072,7 @@ export function RegionPanelWindow() {
               </option>
             ))}
         </select>
-        <select
+        <select disabled={liveMonitoring || !!busy}
           className="tk-select tk-region-select"
           value={config.translationDisplayMode}
           onChange={(event) =>
@@ -966,31 +1087,23 @@ export function RegionPanelWindow() {
         </select>
         <Button
           className="h-8"
-          variant={mangaMode ? "primary" : "ghost"}
-          onClick={toggleMangaMode}
-          disabled={liveMonitoring}
-          aria-pressed={mangaMode}
-          title={mangaMode ? "关闭漫画模式" : "开启漫画模式"}>
-          <BookOpen className="h-4 w-4" />
-          漫画
-        </Button>
-        <Button
-          className="h-8"
-          onClick={runTranslate}
-          disabled={busy !== null || liveMonitoring}>
+          onClick={liveMonitoring ? () => retryPage.current?.() : () => void startRegion("once")}
+          disabled={busy !== null || (liveMonitoring && !(mangaMode && canRetry))}>
           <Languages className={`h-4 w-4 ${busy === "translate" ? "animate-pulse" : ""}`} />
-          {busy === "translate" ? "翻译中" : "翻译"}
+          {liveMonitoring && mangaMode ? "重译本页" : busy === "translate" ? "翻译中" : "翻译"}
         </Button>
+        {mode !== "normal" && (
         <Button
           className="h-8"
           variant={liveMonitoring ? "primary" : "ghost"}
-          onClick={toggleLiveMonitoring}
+          onClick={liveMonitoring ? toggleLiveMonitoring : () => void startRegion("live")}
           disabled={busy !== null}
           aria-pressed={liveMonitoring}
-          title="开启后，字幕文字变化时自动触发翻译">
+          title="内容变化后自动翻译">
           <Languages className={`h-4 w-4 ${liveMonitoring ? "animate-pulse" : ""}`} />
-          {liveMonitoring ? "停止监测" : "实时字幕"}
+          {liveMonitoring ? "停止监测" : mangaMode ? "翻页自动译" : "实时字幕"}
         </Button>
+        )}
         <Button
           className="h-8"
           variant="ghost"
@@ -1001,6 +1114,16 @@ export function RegionPanelWindow() {
         </Button>
       </div>
 
+      {setup && <Dialog open title="文字识别" onClose={() => setSetup(null)}>
+        <OcrComponents only={mangaMode ? "manga" : "paddle"} onReady={() => {
+          setSetup(null)
+          if (setup === "live") void toggleLiveMonitoring()
+          else void runTranslate()
+        }} />
+      </Dialog>}
+      {vision && <div className="mt-1 text-xs text-slate-600">
+        仅将难识别的文字截图发送给已配置的模型，校对失败时保留本地识别结果。
+      </div>}
       {notice && <div className="tk-region-notice">{notice}</div>}
 
       {shouldShowPanelTranslation ? (
@@ -1015,9 +1138,10 @@ export function RegionPanelWindow() {
           译文显示在框选区域内
         </div>
       )}
-      {panelResizeHandles.map((handle) => (
+      {PANEL_RESIZE_HANDLES.map((handle) => (
         <button
           key={handle.direction}
+          type="button"
           className={`tk-region-panel-resize-handle ${handle.className}`}
           onMouseDown={(event) => {
             event.preventDefault()
@@ -1107,6 +1231,14 @@ export function SelectionPanelWindow() {
     }
   }
 
+  const startPanelResize = async (direction: ResizeDirection) => {
+    try {
+      await getCurrentWindow().startResizeDragging(direction)
+    } catch (err) {
+      setNotice(errorMessage(err))
+    }
+  }
+
   const translationText = result?.translatedText
     ? formatTranslationForPanel(result.translatedText)
     : result?.phase === "copy"
@@ -1118,7 +1250,7 @@ export function SelectionPanelWindow() {
           : "等待划词翻译"
 
   return (
-    <div className="tk-region-panel tk-region-translation-panel">
+    <div className="tk-region-panel tk-region-translation-panel tk-region-panel-resizable">
       <div
         className="tk-region-panel-toolbar tk-region-panel-dragbar"
         onMouseDown={startPanelDrag}
@@ -1147,6 +1279,20 @@ export function SelectionPanelWindow() {
         }`}>
         {translationText}
       </pre>
+      {PANEL_RESIZE_HANDLES.map((handle) => (
+        <button
+          key={handle.direction}
+          type="button"
+          className={`tk-region-panel-resize-handle ${handle.className}`}
+          onMouseDown={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            startPanelResize(handle.direction)
+          }}
+          title={`拖动${handle.label}边缘调整大小`}
+          aria-label={`拖动${handle.label}边缘调整大小`}
+        />
+      ))}
     </div>
   )
 }

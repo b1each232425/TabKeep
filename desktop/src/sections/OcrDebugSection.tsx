@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 
 import { DEFAULT_OCR_CONFIG, debugRegionOcr, getOcrConfig, getOcrDebugRecords, openRegionBox, setOcrConfig } from "../api"
-import type { OcrConfig, OcrDebugRecord, OcrDebugResult, OcrProvider, OcrTextLayoutMode } from "../types"
+import type { OcrConfig, OcrDebugRecord, OcrDebugResult, OcrTextLayoutMode } from "../types"
 import { Button, Checkbox, Notice, TextField } from "../components/primitives"
 import { errorMessage } from "../lib/errors"
 import { OCR_TEXT_LAYOUT_OPTIONS } from "../lib/ocr"
@@ -206,37 +206,10 @@ export function OcrDebugSection() {
           <div className="tk-panel-header">
             <div>
               <h2 className="tk-panel-title">调试参数</h2>
-              <p className="mt-1 text-xs text-muted-foreground">保存后会同步影响截图 OCR、固定区域翻译和划词外的 OCR 流程</p>
+              <p className="mt-1 text-xs text-muted-foreground">保存后，截图识字和固定区域翻译都会使用这些参数。</p>
             </div>
           </div>
           <div className="tk-panel-body space-y-4">
-            <label className="tk-field">
-              <span className="tk-label">OCR 引擎</span>
-              <select
-                className="tk-select"
-                value={ocrConfig.provider}
-                onChange={(event) =>
-                  setOcrConfigState({
-                    ...ocrConfig,
-                    provider: event.target.value as OcrProvider,
-                  })
-                }>
-                <option value="paddleocr_json">PaddleOCR-json</option>
-                <option value="windows_ocr">Windows OCR</option>
-              </select>
-            </label>
-            <TextField
-              label="PaddleOCR-json.exe"
-              value={ocrConfig.paddleExePath}
-              onChange={(value) => setOcrConfigState({ ...ocrConfig, paddleExePath: value })}
-              placeholder="E:\\Applications\\OpenWikii\\PaddleOCR-json_v1.4.1\\PaddleOCR-json.exe"
-            />
-            <TextField
-              label="模型目录"
-              value={ocrConfig.paddleModelsPath}
-              onChange={(value) => setOcrConfigState({ ...ocrConfig, paddleModelsPath: value })}
-              placeholder="models"
-            />
             <TextField
               label="最低置信度"
               type="number"
@@ -343,7 +316,7 @@ function DebugRecordCard({ record }: { record: OcrDebugRecord }) {
         <span className="tk-badge">{record.mode === "translate" ? "翻译" : "识别"}</span>
         <span className="tk-badge">{record.sourceLang} → {record.targetLang}</span>
         <span className="tk-badge">
-          {record.ocrEngine || (record.provider === "paddleocr_json" ? "PaddleOCR-json" : "Windows OCR")}
+          {record.ocrEngine || record.provider}
         </span>
         <span className="tk-badge">文本框 {record.textBoxes?.length ?? 0}</span>
         <span className="tk-badge">文本区域 {record.translatedRegions?.length ?? 0}</span>

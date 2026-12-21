@@ -1,575 +1,247 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import {
-  BookOpen,
-  FileText,
-  KeyRound,
-  ListChecks,
-  Monitor,
-  PanelsTopLeft,
-  RefreshCw,
-  RotateCcw,
-  Server,
+  AppWindow, ArrowUpRight, Bookmark, ChevronRight, Clock3, History, Languages,
+  Library, Newspaper, PanelsTopLeft, RefreshCw, StickyNote, Trash2, type LucideIcon,
 } from "lucide-react"
-import type { LucideIcon } from "lucide-react"
-
-import type { DesktopStatus, TabData, TabGroupColor, TabGroupStyleOptions } from "../types"
-import {
-  DEFAULT_SUMMARY_TEMPLATE,
-  getSummaryTemplate,
-  saveSummaryTemplate,
-} from "../api"
-import type { SummaryIntent, SummarySection, SummaryTemplateOptions } from "../api"
+import { backendRequest, listKnowledgeDocuments, openExternalTarget } from "../api"
+import { Button, Notice, PageHeader, Popover, ShareBar } from "../components"
+import type { DesktopStatus, TabData } from "../types"
 import { groupTabsByDomain } from "../utils"
-import { Button, Checkbox, Notice, StatusCard } from "../components/primitives"
+import { ConnectionPanel } from "./ConnectionPanel"
+import { query } from "./historyData"
+import type { TabView, LaterPage } from "./TabManagement"
+import type { WorkspaceVersion } from "./Workspaces"
+import "./overview.css"
 
-const TAB_GROUP_STYLE_KEY = "tabkeep.desktop.tabGroupStyle"
-const COLORS: TabGroupColor[] = [
-  "grey",
-  "blue",
-  "red",
-  "yellow",
-  "green",
-  "pink",
-  "purple",
-  "cyan",
-  "orange",
-]
-
-const COLOR_LABEL: Record<TabGroupColor, string> = {
-  grey: "灰色",
-  blue: "蓝色",
-  red: "红色",
-  yellow: "黄色",
-  green: "绿色",
-  pink: "粉色",
-  purple: "紫色",
-  cyan: "青色",
-  orange: "橙色",
+type Edition = {
+  day: string
+  time: string
+  generating: boolean
+  brief: { stories: { id: string; title: string; source: string; url?: string | null }[] } | null
 }
 
-const DEFAULT_STYLE: TabGroupStyleOptions = {
-  colorMode: "random",
-  uniformColor: "blue",
-  useDomainAsTitle: true,
-  collapsedByDefault: false,
+const loaders = {
+  workspace: async () => (await backendRequest<WorkspaceVersion[]>("GET", "/workspaces"))[0] ?? null,
+  later: () => backendRequest<LaterPage[]>("GET", "/read-later"),
+  visits: async () => {
+    const { rows } = await query({ q: "", browser: "", domain: "", url: "" })
+    return rows.filter((v, i) => rows.findIndex(x => x.url === v.url) === i).slice(0, 3)
+  },
+  favorites: async () => (await listKnowledgeDocuments("tabkeep_note", 3)).items,
+  edition: () => backendRequest<Edition>("GET", "/news/daily/edition"),
 }
 
-const SUMMARY_INTENTS: Array<{
-  id: SummaryIntent
-  title: string
-  description: string
-  icon: LucideIcon
-  options: Pick<
-    SummaryTemplateOptions,
-    "length" | "include_sections" | "preserve_technical_details"
-  >
-}> = [
-  {
-    id: "overview",
-    title: "快速浏览",
-    description: "用较短篇幅了解主题和结论。",
-    icon: FileText,
-    options: {
-      length: "short",
-      include_sections: [],
-      preserve_technical_details: false,
-    },
-  },
-  {
-    id: "learning",
-    title: "学习笔记",
-    description: "整理核心内容、原文依据和注意事项。",
-    icon: BookOpen,
-    options: {
-      length: "standard",
-      include_sections: ["key_excerpts", "reusable_points", "limitations"],
-      preserve_technical_details: true,
-    },
-  },
-  {
-    id: "practical",
-    title: "实操指南",
-    description: "突出前置条件、步骤和关键技术细节。",
-    icon: ListChecks,
-    options: {
-      length: "detailed",
-      include_sections: ["key_excerpts", "reusable_points", "limitations"],
-      preserve_technical_details: true,
-    },
-  },
-]
+function dailyDelay(edition: Edition) {
+  if (edition.generating) return 3000
+  const next = new Date(edition.day + "T" + (edition.brief ? "00:00" : edition.time))
+  next.setDate(next.getDate() + (edition.brief ? 2 : 1))
+  return Math.max(10000, next.getTime() - Date.now())
+}
 
-function matchesSummaryIntentOptions(
-  template: SummaryTemplateOptions,
-  preset: (typeof SUMMARY_INTENTS)[number],
-) {
-  const currentSections = [...template.include_sections].sort()
-  const presetSections = [...preset.options.include_sections].sort()
-  return (
-    template.length === preset.options.length &&
-    template.preserve_technical_details === preset.options.preserve_technical_details &&
-    currentSections.length === presetSections.length &&
-    currentSections.every((section, index) => section === presetSections[index])
-  )
+function useOverviewData<T>(load: () => Promise<T>, ready: boolean | null, refreshing: boolean,
+                            nextDelay?: (value: T) => number) {
+  const [data, setData] = useState<T>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (!ready || refreshing) return
+    let active = true
+    setFailed(false)
+    let timer: number | undefined
+    async function read() {
+      try {
+        const value = await load()
+        if (!active) return
+        setData(value)
+        setFailed(false)
+        if (nextDelay) timer = window.setTimeout(read, nextDelay(value))
+      } catch {
+        if (!active) return
+        setFailed(true)
+        if (nextDelay) timer = window.setTimeout(read, 30000)
+      }
+    }
+    void read()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [load, ready, refreshing, nextDelay])
+  const message = ready === false ? "请先连接本机服务" : failed ? "暂时无法读取，请刷新重试" :
+    !ready || data === undefined ? "正在读取…" : ""
+  return { data: message ? undefined : data, message }
+}
+
+const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+})
+function time(value: string) {
+  return Number.isFinite(Date.parse(value)) ? dateFormat.format(new Date(value)) : ""
+}
+
+function domain(url?: string | null) {
+  try {
+    const parsed = new URL(url ?? "")
+    return ["https:", "http:"].includes(parsed.protocol) ? parsed.hostname.replace(/^www\./, "") : ""
+  } catch {
+    return ""
+  }
+}
+
+function ListPanel({ icon: Icon, title, action, onClick, message, children, disabled }: {
+  icon: LucideIcon; title: string; action: string; onClick: () => void
+  message: string; children: ReactNode; disabled?: boolean
+}) {
+  return <section className="tk-panel min-w-0">
+    <div className="tk-panel-header">
+      <h2 className="tk-panel-title flex items-center gap-2"><Icon size={16} />{title}</h2>
+      <Button size="sm" variant="ghost" onClick={onClick} disabled={disabled}>{action}<ChevronRight size={14} /></Button>
+    </div>
+    {message ? <p className="tk-panel-body text-sm text-muted-foreground">{message}</p> :
+      <div className="px-2 py-1">{children}</div>}
+  </section>
+}
+
+function LinkRow({ title, detail, onClick }: { title: string; detail: string; onClick: () => void }) {
+  return <button className="tk-home-row" title={title} onClick={onClick}>
+    <span className="truncate">{title}</span>
+    <span className="truncate text-xs text-muted-foreground">{detail}</span>
+    <ArrowUpRight size={14} aria-hidden />
+  </button>
 }
 
 export function OverviewSection({
-  tabs,
-  backendReady,
-  desktopStatus,
-  connectionError,
-  onRefresh,
-  refreshing,
+  tabs, onNavigate, onTabs, onDaily, openingNews, newsError, backendReady, desktopStatus,
+  connectionError, onRefresh, refreshing,
 }: {
   tabs: TabData[]
+  onNavigate: (target: "stickyNotes" | "knowledge" | "translate") => void
+  onTabs: (view: TabView, workspaceId?: string) => void
+  onDaily: () => void
+  openingNews: boolean
+  newsError: string
   backendReady: boolean | null
   desktopStatus: DesktopStatus | null
   connectionError: string | null
   onRefresh: () => Promise<void>
   refreshing: boolean
 }) {
-  const groupedTabs = useMemo(() => groupTabsByDomain(tabs), [tabs])
-  const groupableCount = groupedTabs.reduce(
-    (sum, group) => sum + (group.tabs.length >= 2 ? group.tabs.length : 0),
-    0,
-  )
-  const [style, setStyle] = useState<TabGroupStyleOptions>(() => loadTabGroupStyle())
-  const [saved, setSaved] = useState(false)
-  const [summaryTemplate, setSummaryTemplate] = useState<SummaryTemplateOptions>(
-    DEFAULT_SUMMARY_TEMPLATE,
-  )
-  const [summaryTemplateLoading, setSummaryTemplateLoading] = useState(true)
-  const [summaryTemplateSaving, setSummaryTemplateSaving] = useState(false)
-  const [summaryTemplateSaved, setSummaryTemplateSaved] = useState(false)
-  const [summaryTemplateError, setSummaryTemplateError] = useState<string | null>(null)
-  const selectedIntent = SUMMARY_INTENTS.find((intent) => intent.id === summaryTemplate.intent)
-  const selectedIntentCustomized =
-    selectedIntent !== undefined && !matchesSummaryIntentOptions(summaryTemplate, selectedIntent)
-
-  useEffect(() => {
-    let cancelled = false
-    getSummaryTemplate()
-      .then(({ template }) => {
-        if (!cancelled) setSummaryTemplate(template)
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setSummaryTemplateError(error instanceof Error ? error.message : String(error))
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setSummaryTemplateLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  const saveStyle = () => {
-    localStorage.setItem(TAB_GROUP_STYLE_KEY, JSON.stringify(style))
-    setSaved(true)
-    window.setTimeout(() => setSaved(false), 1500)
+  const { data: workspace, message } = useOverviewData(loaders.workspace, backendReady, refreshing)
+  const later = useOverviewData(loaders.later, backendReady, refreshing)
+  const visits = useOverviewData(loaders.visits, backendReady, refreshing)
+  const favorites = useOverviewData(loaders.favorites, backendReady, refreshing)
+  const edition = useOverviewData(loaders.edition, backendReady, refreshing, dailyDelay)
+  const stories = edition.data?.brief?.stories
+  const groups = backendReady ? groupTabsByDomain(tabs) : []
+  const groupable = groups.reduce((sum, group) => sum + (group.count >= 2 ? group.count : 0), 0)
+  const [error, setError] = useState("")
+  const [openingLater, setOpeningLater] = useState(false)
+  const history = () => onTabs("浏览记录")
+  const knowledge = () => onNavigate("knowledge")
+  const open = async (url: string) => {
+    setError("")
+    if (!domain(url)) return setError("该地址无法从概览打开。")
+    try { await openExternalTarget(url) }
+    catch { setError("无法打开网页，请检查默认浏览器。") }
   }
-
-  const updateSummaryTemplate = (patch: Partial<SummaryTemplateOptions>) => {
-    setSummaryTemplate((current) => ({ ...current, ...patch }))
-    setSummaryTemplateSaved(false)
-  }
-
-  const updateSummarySection = (section: SummarySection, enabled: boolean) => {
-    const includeSections = new Set(summaryTemplate.include_sections)
-    if (enabled) includeSections.add(section)
-    else includeSections.delete(section)
-    updateSummaryTemplate({ include_sections: [...includeSections] })
-  }
-
-  const saveTemplate = async () => {
-    setSummaryTemplateSaving(true)
-    setSummaryTemplateError(null)
+  const read = async (page: LaterPage) => {
+    if (openingLater) return
+    setOpeningLater(true)
+    setError("")
     try {
-      const result = await saveSummaryTemplate({
-        ...summaryTemplate,
-        output_template: summaryTemplate.output_template.slice(0, 8000),
-      })
-      setSummaryTemplate(result.template)
-      setSummaryTemplateSaved(true)
-      window.setTimeout(() => setSummaryTemplateSaved(false), 1800)
-    } catch (error) {
-      setSummaryTemplateError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setSummaryTemplateSaving(false)
-    }
+      const clients = await backendRequest<{ id: string }[]>("GET", "/tab-groups/clients")
+      if (clients.length !== 1) return onTabs("稍后再看")
+      const result = await backendRequest<{ error?: string }>("POST",
+        "/tab-groups/tools/" + encodeURIComponent(clients[0].id), { action: "open", saved: [page.id], group: false })
+      if (result.error) throw new Error(result.error)
+      await onRefresh()
+    } catch { setError("打开失败，请在「稍后再看」中检查浏览器连接。") }
+    finally { setOpeningLater(false) }
   }
-
-  return (
-    <div className="space-y-5">
-      <header className="tk-topbar">
-        <div>
-          <h1 className="tk-page-title">概览</h1>
-          <p className="tk-page-subtitle">今日概况</p>
+  return <div className="space-y-3">
+    <PageHeader title="概览" actions={<>
+      <Popover label="连接详情" button="连接详情">
+        <div className="space-y-2 p-1">
+          <p>桌面端 · {desktopStatus?.ok ? "在线" : "未就绪"} {desktopStatus?.version}</p>
+          <p>本地服务 · {backendReady === null ? "检查中" : backendReady ? "已连接" : "未连接"}</p>
         </div>
-        <Button variant="secondary" onClick={onRefresh} disabled={refreshing}>
-          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-          刷新
-        </Button>
-      </header>
-
-      <section className="tk-status-grid">
-        <StatusCard
-          icon={<Monitor className="h-4 w-4" />}
-          title="桌面端"
-          value={desktopStatus?.ok ? "在线" : "未就绪"}
-          tone={desktopStatus?.ok ? "success" : "warning"}
-          detail={desktopStatus?.version ? `v${desktopStatus.version}` : "等待状态"}
-        />
-        <StatusCard
-          icon={<Server className="h-4 w-4" />}
-          title="后端连接"
-          value={backendReady === null ? "检查中" : backendReady ? "已连接" : "未连接"}
-          tone={backendReady ? "success" : backendReady === false ? "error" : "warning"}
-          detail={backendReady ? "服务正常" : "等待连接"}
-        />
-        <StatusCard
-          icon={<KeyRound className="h-4 w-4" />}
-          title="扩展连接"
-          value={desktopStatus?.token_cached ? "凭据已获取" : "等待扩展"}
-          tone={desktopStatus?.token_cached ? "success" : "warning"}
-          detail="自动连接"
-        />
-        <StatusCard
-          icon={<PanelsTopLeft className="h-4 w-4" />}
-          title="标签页"
-          value={`${tabs.length} 个`}
-          tone="neutral"
-          detail={groupableCount > 0 ? `${groupableCount} 个可分组` : "暂无可分组标签"}
-        />
-      </section>
-
-      {connectionError && <Notice tone="warning">{connectionError}</Notice>}
-
-      <section className="tk-panel">
-        <div className="tk-panel-header">
-          <div>
-            <h2 className="tk-panel-title">网页摘要模板</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              设置浏览器扩展保存摘要时的默认方式
-            </p>
-          </div>
-          {summaryTemplateSaved && <span className="tk-badge">已保存</span>}
+      </Popover>
+      <Button variant="secondary" onClick={onRefresh} disabled={refreshing}>
+        <RefreshCw className={refreshing ? "animate-spin" : ""} size={16} />刷新
+      </Button>
+    </>} />
+    {connectionError && <Notice tone="warning">{connectionError}</Notice>}
+    {backendReady && <ConnectionPanel onHistory={history} onRefresh={onRefresh} />}
+    {(error || newsError) && <Notice tone="warning">{error || newsError}</Notice>}
+    <div className="tk-settings-columns">
+      <section className="tk-home-work tk-panel">
+        <div className="flex items-center gap-2 text-sm font-medium text-sky-800">
+          <AppWindow size={17} />最近保存的工作空间
         </div>
-        <div className="tk-panel-body space-y-4">
-          {summaryTemplateError && <Notice tone="warning">{summaryTemplateError}</Notice>}
-          {summaryTemplateLoading && (
-            <p className="text-sm text-muted-foreground">正在读取摘要设置…</p>
-          )}
-          <fieldset
-            className="space-y-4 border-0 p-0"
-            disabled={summaryTemplateLoading || summaryTemplateSaving}>
-            <fieldset className="space-y-2 border-0 p-0">
-              <legend className="tk-label mb-2">选择摘要方式</legend>
-              <div className="grid gap-3 md:grid-cols-3">
-                {SUMMARY_INTENTS.map((intent) => {
-                  const Icon = intent.icon
-                  const selected = summaryTemplate.intent === intent.id
-                  return (
-                    <label key={intent.id} className="block cursor-pointer">
-                      <input
-                        className="peer sr-only"
-                        type="radio"
-                        name="summary-intent"
-                        value={intent.id}
-                        checked={selected}
-                        onChange={() =>
-                          updateSummaryTemplate({ intent: intent.id, ...intent.options })
-                        }
-                      />
-                      <span
-                        className={`flex min-h-28 gap-3 rounded-lg border p-4 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-sky-500 ${
-                          selected
-                            ? "border-sky-300 bg-sky-50"
-                            : "border-border hover:border-sky-200 hover:bg-slate-50"
-                        }`}>
-                        <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-sky-100 bg-white text-sky-700">
-                          <Icon className="h-4 w-4" />
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block font-medium text-foreground">
-                            {intent.title}
-                          </span>
-                          <span className="mt-1 block text-xs leading-5 text-muted-foreground">
-                            {intent.description}
-                          </span>
-                          {selected && (
-                            <span className="mt-2 block text-xs font-medium text-sky-700">
-                              {selectedIntentCustomized ? "已自定义" : "当前方式"}
-                            </span>
-                          )}
-                        </span>
-                      </span>
-                    </label>
-                  )
-                })}
-              </div>
-            </fieldset>
-
-            <details className="rounded-lg border border-border">
-              <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-foreground">
-                高级设置
-                <span className="ml-2 text-xs font-normal text-muted-foreground">
-                  语言、长度、摘要内容和输出格式
-                </span>
-              </summary>
-              <div className="space-y-4 border-t border-border p-4">
-                <div className="grid gap-4 md:grid-cols-2">
-                  <label className="tk-field">
-                    <span className="tk-label">摘要长度</span>
-                    <select
-                      className="tk-select"
-                      value={summaryTemplate.length}
-                      onChange={(event) =>
-                        updateSummaryTemplate({
-                          length: event.target.value as SummaryTemplateOptions["length"],
-                        })
-                      }>
-                      <option value="short">简洁</option>
-                      <option value="standard">标准</option>
-                      <option value="detailed">详细</option>
-                    </select>
-                  </label>
-                  <label className="tk-field">
-                    <span className="tk-label">输出语言</span>
-                    <select
-                      className="tk-select"
-                      value={summaryTemplate.language}
-                      onChange={(event) =>
-                        updateSummaryTemplate({
-                          language: event.target.value as SummaryTemplateOptions["language"],
-                        })
-                      }>
-                      <option value="zh-CN">中文</option>
-                      <option value="en">英文</option>
-                    </select>
-                  </label>
-                </div>
-
-                <fieldset className="space-y-2 border-0 p-0">
-                  <legend className="tk-label mb-2">摘要内容</legend>
-                  <div className="grid gap-2 md:grid-cols-2">
-                    <Checkbox
-                      label="关键原文摘录"
-                      checked={summaryTemplate.include_sections.includes("key_excerpts")}
-                      onChange={(checked) => updateSummarySection("key_excerpts", checked)}
-                    />
-                    <Checkbox
-                      label="适用场景与可复用做法"
-                      checked={summaryTemplate.include_sections.includes("reusable_points")}
-                      onChange={(checked) => updateSummarySection("reusable_points", checked)}
-                    />
-                    <Checkbox
-                      label="局限与注意事项"
-                      checked={summaryTemplate.include_sections.includes("limitations")}
-                      onChange={(checked) => updateSummarySection("limitations", checked)}
-                    />
-                    <Checkbox
-                      label="复习问题"
-                      checked={summaryTemplate.include_sections.includes("review_questions")}
-                      onChange={(checked) => updateSummarySection("review_questions", checked)}
-                    />
-                    <Checkbox
-                      label="保留重要配图"
-                      checked={summaryTemplate.include_sections.includes("images")}
-                      onChange={(checked) => updateSummarySection("images", checked)}
-                    />
-                  </div>
-                </fieldset>
-
-                <Checkbox
-                  label="保留代码、命令和关键参数"
-                  checked={summaryTemplate.preserve_technical_details}
-                  onChange={(checked) =>
-                    updateSummaryTemplate({
-                      preserve_technical_details: checked,
-                    })
-                  }
-                />
-
-                <div className="tk-field">
-                  <label className="tk-label" htmlFor="summary-output-template">
-                    Markdown 输出模板
-                  </label>
-                  <p className="text-xs leading-5 text-muted-foreground">
-                    调整摘要保存后的标题、章节顺序和排版。模板只负责格式，摘要内容仍由上面的选项决定。
-                  </p>
-                  <textarea
-                    id="summary-output-template"
-                    className="tk-textarea min-h-80 resize-y font-mono text-xs leading-6"
-                    maxLength={8000}
-                    spellCheck={false}
-                    value={summaryTemplate.output_template}
-                    onChange={(event) =>
-                      updateSummaryTemplate({ output_template: event.target.value })
-                    }
-                    aria-describedby="summary-template-help"
-                  />
-                  <span className="text-right text-xs text-muted-foreground">
-                    {summaryTemplate.output_template.length} / 8000
-                  </span>
-                  <details id="summary-template-help" className="rounded-md border border-border px-3 py-2">
-                    <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-                      查看可用变量与语法
-                    </summary>
-                    <div className="mt-3 space-y-3 text-xs leading-5 text-muted-foreground">
-                      <p>
-                        变量用双大括号插入。常用变量：<code>{"{{title}}"}</code> 标题、
-                        <code>{"{{url}}"}</code> 链接、<code>{"{{domain}}"}</code> 域名、
-                        <code>{"{{date}}"}</code> 日期、<code>{"{{problem}}"}</code> 主题、
-                        <code>{"{{summary}}"}</code> 摘要。
-                      </p>
-                      <p>
-                        可选章节有 <code>key_excerpts</code>、<code>reusable_points</code>、
-                        <code>limitations</code>、<code>review_questions</code>、<code>images</code>；
-                        对应的 <code>_markdown</code> 变量会预先排好引用或列表格式。也可使用对应的
-                        <code>_heading</code> 变量插入章节名称。
-                      </p>
-                      <pre className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">{`{% if key_excerpts %}
-## {{key_excerpts_heading}}
-{{key_excerpts_markdown}}
-{% endif %}
-
-{% for item in reusable_points %}
-- {{item}}
-{% endfor %}`}</pre>
-                      <p>支持变量、if/else 条件和 for 循环；不执行 JavaScript。</p>
-                    </div>
-                  </details>
-                </div>
-              </div>
-            </details>
-          </fieldset>
-        </div>
-        <div className="tk-command-bar">
-          <Button
-            onClick={() => void saveTemplate()}
-            disabled={summaryTemplateLoading || summaryTemplateSaving}>
-            {summaryTemplateSaving ? "保存中…" : summaryTemplateSaved ? "已保存" : "保存模板"}
+        <h2 className="truncate text-xl font-semibold" title={workspace?.name}>
+          {workspace?.name || message || "保存当前工作进度"}
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          {workspace ? [workspace.browser === "edge" ? "Edge" : "Chrome", workspace.windows + " 个窗口",
+            workspace.groups + " 组", workspace.tabs + " 页", time(workspace.saved)].filter(Boolean).join(" · ")
+            : !message && "保存窗口和标签组，下次可按需恢复。"}
+        </p>
+        <div className="mt-auto flex flex-wrap gap-2">
+          <Button onClick={() => onTabs("工作空间", workspace?.id)}>
+            {workspace ? "查看工作空间" : "管理工作空间"}<ChevronRight size={15} />
           </Button>
-          <Button
-            variant="ghost"
-            disabled={summaryTemplateLoading || summaryTemplateSaving}
-            onClick={() => {
-              setSummaryTemplate(DEFAULT_SUMMARY_TEMPLATE)
-              setSummaryTemplateSaved(false)
-              setSummaryTemplateError(null)
-            }}>
-            <RotateCcw className="h-4 w-4" />
-            恢复默认
-          </Button>
+          <Button variant="ghost" onClick={() => onTabs("标签归档")}>标签归档</Button>
         </div>
       </section>
-
-      <section className="tk-panel">
+      <section className="tk-panel min-w-0">
         <div className="tk-panel-header">
-          <div>
-            <h2 className="tk-panel-title">标签分组样式</h2>
-          </div>
-          <span className="tk-badge">{saved ? "已保存" : "本地"}</span>
+          <h2 className="tk-panel-title flex items-center gap-2"><PanelsTopLeft size={16} />当前标签页</h2>
+          <Button variant="ghost" size="sm" onClick={() => onTabs("智能清理标签页")}><Trash2 size={14} />智能清理</Button>
         </div>
-        <div className="tk-panel-body space-y-4">
-          <div className="tk-form-grid">
-            <label className="tk-field">
-              <span className="tk-label">颜色模式</span>
-              <select
-                className="tk-select"
-                value={style.colorMode}
-                onChange={(event) =>
-                  setStyle({
-                    ...style,
-                    colorMode: event.target.value as TabGroupStyleOptions["colorMode"],
-                  })
-                }>
-                <option value="random">按域名随机</option>
-                <option value="uniform">统一颜色</option>
-              </select>
-            </label>
-
-            {style.colorMode === "uniform" && (
-              <label className="tk-field">
-                <span className="tk-label">统一颜色</span>
-                <select
-                  className="tk-select"
-                  value={style.uniformColor}
-                  onChange={(event) =>
-                    setStyle({ ...style, uniformColor: event.target.value as TabGroupColor })
-                  }>
-                  {COLORS.map((color) => (
-                    <option key={color} value={color}>
-                      {COLOR_LABEL[color]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-
-          <div className="grid gap-2">
-            <Checkbox
-              label="使用域名作为分组标题"
-              checked={style.useDomainAsTitle}
-              onChange={(checked) => setStyle({ ...style, useDomainAsTitle: checked })}
-            />
-            <Checkbox
-              label="默认折叠分组"
-              checked={style.collapsedByDefault}
-              onChange={(checked) => setStyle({ ...style, collapsedByDefault: checked })}
-            />
-          </div>
-        </div>
-        <div className="tk-command-bar">
-          <Button onClick={saveStyle}>{saved ? "已保存" : "保存设置"}</Button>
-          <Button variant="ghost" onClick={() => setStyle(DEFAULT_STYLE)}>
-            <RotateCcw className="h-4 w-4" />
-            重置
-          </Button>
-        </div>
-      </section>
-
-      <section className="tk-panel">
-        <div className="tk-panel-header">
-          <h2 className="tk-panel-title">域名分布</h2>
-          <span className="tk-badge">{groupedTabs.length} 组</span>
-        </div>
-        <div className="tk-panel-body">
-          {groupedTabs.length === 0 ? (
-            <p className="text-sm text-muted-foreground">暂无标签页数据</p>
-          ) : (
-            <div className="grid gap-2">
-              {groupedTabs.map((group) => (
-                <div
-                  key={group.domain}
-                  className="flex items-center gap-3 rounded-md border border-border px-3 py-2 text-sm">
-                  <span className="min-w-0 flex-1 truncate">{group.domain}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {group.count} 个{group.tabs.length >= 2 ? " · 可分组" : ""}
-                  </span>
-                </div>
-              ))}
+        <div className="tk-panel-body space-y-2">
+          {backendReady ? <dl className="tk-home-counts">
+            <div><dt>标签页</dt><dd>{tabs.length}</dd></div>
+            <div><dt>域名</dt><dd>{groups.length}</dd></div>
+            <div><dt>可按域名分组</dt><dd>{groupable}</dd></div>
+          </dl> : <p className="text-sm text-muted-foreground">暂时无法读取标签页</p>}
+          {groups.length > 0 && <details className="text-sm">
+            <summary className="cursor-pointer text-sky-800">域名分布</summary>
+            <div className="mt-2 grid max-h-44 gap-2 overflow-auto pr-2">
+              {groups.map(g => <div key={g.domain} className="min-w-0">
+                <div className="flex justify-between gap-2"><span className="truncate">{g.domain}</span><span>{g.count}</span></div>
+                <ShareBar percent={100 * g.count / Math.max(1, tabs.length)} />
+              </div>)}
             </div>
-          )}
-          {groupableCount > 0 && (
-            <p className="mt-3 text-xs text-muted-foreground">当前可分组标签：{groupableCount} 个</p>
-          )}
+          </details>}
         </div>
       </section>
     </div>
-  )
-}
-
-function loadTabGroupStyle(): TabGroupStyleOptions {
-  try {
-    const stored = localStorage.getItem(TAB_GROUP_STYLE_KEY)
-    if (!stored) return DEFAULT_STYLE
-    return { ...DEFAULT_STYLE, ...JSON.parse(stored) }
-  } catch {
-    return DEFAULT_STYLE
-  }
+    <div className="tk-dashboard-links">
+      <button onClick={knowledge}><Library size={17} />搜索笔记</button>
+      <button onClick={() => onNavigate("stickyNotes")}><StickyNote size={17} />打开便签</button>
+      <button onClick={() => onNavigate("translate")}><Languages size={17} />翻译文本</button>
+    </div>
+    <div className="tk-settings-columns">
+      <ListPanel icon={Clock3} title={"稍后再看" + (later.data ? " · " + later.data.length : "")}
+        action="查看全部" onClick={() => onTabs("稍后再看")}
+        message={later.message || (!later.data?.length ? "暂无待阅读的网页" : "")}>
+        {later.data?.slice(0, 3).map(p => <LinkRow key={p.id} title={p.title || p.url}
+          detail={domain(p.url)} onClick={() => void read(p)} />)}
+      </ListPanel>
+      <ListPanel icon={Newspaper} title="智能日报" action="阅读日报" onClick={onDaily} disabled={openingNews}
+        message={edition.message || (stories?.length ? "" : edition.data?.generating ? "日报正在生成…" :
+          edition.data?.brief ? "本期暂无日报内容" : "等待自动生成，完成后会自动显示。")}>
+        {stories?.slice(0, 3).map(s => <LinkRow key={s.id} title={s.title} detail={s.source}
+          onClick={() => s.url && domain(s.url) ? void open(s.url) : onDaily()} />)}
+      </ListPanel>
+    </div>
+    <div className="tk-settings-columns">
+      <ListPanel icon={History} title="最近浏览" action="查看浏览记录" onClick={history}
+        message={visits.message || (!visits.data?.length ? "暂无浏览记录" : "")}>
+        {visits.data?.map(v => <LinkRow key={v.id} title={v.title || v.domain} detail={time(v.at)}
+          onClick={() => void open(v.url)} />)}
+      </ListPanel>
+      <ListPanel icon={Bookmark} title="最近收藏" action="搜索收藏" onClick={knowledge}
+        message={favorites.message || (!favorites.data?.length ? "暂无已收录的网页收藏" : "")}>
+        {favorites.data?.slice(0, 3).map(f => <LinkRow key={f.documentId} title={f.title}
+          detail={domain(f.url)} onClick={() => f.url && domain(f.url) ? void open(f.url) : knowledge()} />)}
+      </ListPanel>
+    </div>
+  </div>
 }

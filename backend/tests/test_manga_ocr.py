@@ -27,6 +27,65 @@ class FakeImage:
 
 
 class MangaOcrServiceTestCase(unittest.TestCase):
+    def test_cuda_failure_switches_encoder_to_cpu_once(self):
+        from unittest.mock import Mock
+        from services.manga_onnx import _encoder
+
+        ort = Mock()
+        ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        gpu, cpu = Mock(), Mock()
+        gpu.run.side_effect = RuntimeError("out of memory")
+        cpu.run.return_value = ["encoded"]
+        ort.InferenceSession.side_effect = [gpu, cpu]
+        encode = _encoder(ort, "encoder.onnx", None)
+        for _ in range(2):
+            self.assertEqual(encode(None, {}), ["encoded"])
+        gpu.run.assert_called_once()
+        self.assertEqual(ort.InferenceSession.call_count, 2)
+
+    def test_disconnect_signals_worker_and_skips_vision(self):
+        import asyncio
+        from threading import Event
+        from unittest.mock import AsyncMock
+        from routers.ocr import recognize_manga
+        from schemas.ocr import MangaOcrRequest
+
+        stopped = Event()
+
+        def worker(data, regions, stop):
+            if stop.wait(2):
+                stopped.set()
+            return []
+
+        request = MangaOcrRequest(imageBase64="ignored", regions=[])
+        connection = AsyncMock()
+        connection.is_disconnected.return_value = True
+        with patch("routers.ocr.recognize_regions", worker), patch("routers.ocr.refine") as refine:
+            response = asyncio.run(recognize_manga(request, connection))
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(response.ok)
+        refine.assert_not_called()
+
+    def test_reuses_only_matching_model_inputs_and_nonempty_results(self):
+        from PIL import Image
+        from services.manga_onnx import _reuse_recognition
+
+        calls = []
+
+        @_reuse_recognition
+        def read(image):
+            calls.append(image.mode)
+            return "" if len(calls) == 1 else str(len(calls))
+
+        crop = Image.new("RGB", (48, 90), "white")
+        self.assertEqual(read(crop), "")
+        self.assertEqual(read(crop), "2")
+        self.assertEqual(read(crop.copy()), "2")
+        crop.putpixel((5, 5), (0, 0, 0))
+        self.assertEqual(read(crop), "3")
+        self.assertEqual(calls, ["RGB"] * 3)
+        self.assertEqual(_reuse_recognition(lambda _: "new")(crop), "new")
+
     def test_recognizes_regions_in_order_and_clamps_crop_bounds(self) -> None:
         image = FakeImage()
         model_calls: list[tuple[int, int, int, int]] = []
@@ -54,6 +113,18 @@ class MangaOcrServiceTestCase(unittest.TestCase):
         )
         self.assertEqual(image.crops[0][0:2], (0, 0))
         self.assertEqual(image.crops[1][2:4], (100, 80))
+
+    def test_batch_restores_original_region_order(self) -> None:
+        regions = [MangaOcrRegionRequest(id=str(n), x=15, y=15, width=n, height=n)
+                   for n in (30, 10, 40, 20, 50)]
+        with (
+            patch.object(manga_ocr, "_decode_image", return_value=FakeImage()),
+            patch.object(manga_ocr, "_get_model", return_value=object()),
+            patch.object(manga_ocr, "_read_batch", side_effect=[["a","b","c","d"],["e"]]) as read,
+        ):
+            results = manga_ocr.recognize_regions("ignored", regions)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual([r.text for r in results], ["c", "a", "d", "b", "e"])
 
     def test_rejects_invalid_region_size(self) -> None:
         region = MangaOcrRegionRequest(id="bad", x=1, y=1, width=0, height=10)

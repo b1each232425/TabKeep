@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 
-from services import storage
+from services import history_archive, storage
 from services.news.tieba import parse_forum_name
 from services.news.url_utils import canonicalize_url
 
@@ -104,6 +104,24 @@ def connect() -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
+# 列表状态和实际领取使用同一授权条件。只处理新内容时，重建的旧文章任务也不应上传。
+_AGENT_ALLOWED_SQL = """
+    EXISTS (
+        SELECT 1 FROM news_agent_metadata m WHERE m.key='background_policy'
+        AND (m.value='all' OR (m.value<>'off' AND julianday(t.created_at)>julianday(m.value)
+            AND NOT EXISTS (SELECT 1 FROM news_items original WHERE original.id=t.target_id
+                AND t.task_type='item'
+                AND julianday(COALESCE(original.first_seen_at,original.fetched_at))<=julianday(m.value))))
+    )
+"""
+_AGENT_STATUS_SQL = f"""
+    (SELECT CASE WHEN t.status IN ('pending','waiting_model','retry')
+        AND NOT {_AGENT_ALLOWED_SQL} THEN NULL ELSE t.status END
+     FROM news_agent_tasks t WHERE t.target_id = i.id
+     ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1)
+"""
+
+
 def _add_agent_results(rows: list[sqlite3.Row]) -> list[dict[str, object]]:
     """把任务状态及当前结果加入资讯列表行。"""
     items: list[dict[str, object]] = []
@@ -170,6 +188,7 @@ def init_db() -> None:
                 author TEXT,
                 published_at TEXT,
                 fetched_at TEXT NOT NULL,
+                first_seen_at TEXT,
                 is_historical INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(source_id, dedupe_key)
             );
@@ -195,6 +214,18 @@ def init_db() -> None:
                 history_loaded INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS github_backfill_limit (
+                id INTEGER PRIMARY KEY CHECK(id = 1), retry_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS github_backfill (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id TEXT NOT NULL REFERENCES news_sources(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL, url TEXT NOT NULL, context TEXT NOT NULL,
+                since_at TEXT NOT NULL, until_at TEXT NOT NULL,
+                retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(source_id, url, since_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_github_backfill_due ON github_backfill(retry_at, id);
             CREATE TABLE IF NOT EXISTS github_activity_events (
                 id TEXT PRIMARY KEY,
                 source_id TEXT NOT NULL REFERENCES news_sources(id) ON DELETE CASCADE,
@@ -251,6 +282,13 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS news_agent_metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS news_daily_reports (
+                day TEXT PRIMARY KEY,
+                saved_at TEXT NOT NULL,
+                brief TEXT NOT NULL,
+                monitor_ids TEXT NOT NULL,
+                model_failed INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_news_items_published
                 ON news_items(published_at DESC, fetched_at DESC);
@@ -324,6 +362,12 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_interest_topics_profile
                 ON interest_topics(profile_id, score DESC);
+            CREATE TABLE IF NOT EXISTS interest_preferences (
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL,
+                action TEXT NOT NULL,
+                PRIMARY KEY(kind, value)
+            );
             CREATE TABLE IF NOT EXISTS topic_suggestions (
                 id TEXT PRIMARY KEY,
                 profile_id TEXT NOT NULL REFERENCES interest_profile_runs(id) ON DELETE CASCADE,
@@ -387,6 +431,8 @@ def init_db() -> None:
             connection.execute("ALTER TABLE news_items ADD COLUMN image_asset TEXT")
         if "canonical_url" not in item_columns:
             connection.execute("ALTER TABLE news_items ADD COLUMN canonical_url TEXT")
+        if "first_seen_at" not in item_columns:
+            connection.execute("ALTER TABLE news_items ADD COLUMN first_seen_at TEXT")
         if "is_historical" not in item_columns:
             connection.execute(
                 "ALTER TABLE news_items ADD COLUMN is_historical INTEGER NOT NULL DEFAULT 0"
@@ -415,6 +461,11 @@ def init_db() -> None:
             connection.execute(
                 "ALTER TABLE github_activity_events ADD COLUMN is_historical INTEGER NOT NULL DEFAULT 0"
             )
+        topic_columns = {row[1] for row in connection.execute("PRAGMA table_info(interest_topics)")}
+        if "recent_score" not in topic_columns:
+            connection.execute("ALTER TABLE interest_topics ADD COLUMN recent_score REAL NOT NULL DEFAULT 0")
+        if "established" not in topic_columns:
+            connection.execute("ALTER TABLE interest_topics ADD COLUMN established INTEGER NOT NULL DEFAULT 0")
         event_columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(interest_events)").fetchall()
@@ -530,6 +581,9 @@ def init_db() -> None:
             )
 
 
+        history_archive.initialize(connection)
+
+
 def get_source(source_id: str) -> dict[str, object] | None:
     """按 ID 查询订阅源及条目数。"""
     with connect() as connection:
@@ -616,6 +670,10 @@ def save_github_activity_batch(
     is_historical: bool = False,
     history_loaded: bool = False,
     historical_before: str | None = None,
+    *,
+    pending: list[tuple[str, str, str]] | None = None,
+    since_at: str = "",
+    completed_job: int | None = None,
 ) -> int:
     """幂等写入一轮动态，并在同一事务中推进同步游标。"""
     inserted = 0
@@ -656,15 +714,54 @@ def save_github_activity_batch(
             if cursor is None:
                 if not event_is_historical:
                     inserted += 1
-        connection.execute(
-            """
-            UPDATE github_activity_state
-            SET cursor_at = ?, default_branch = ?, history_loaded = ?, updated_at = ?
-            WHERE source_id = ?
-            """,
-            (cursor_at, default_branch, int(history_loaded), updated_at, source_id),
-        )
+        if completed_job is not None:
+            # Historical pages must never roll back the live sync cursor.
+            connection.execute("DELETE FROM github_backfill WHERE id = ?", (completed_job,))
+        else:
+            connection.execute(
+                """
+                UPDATE github_activity_state
+                SET cursor_at = ?, default_branch = ?, history_loaded = ?, updated_at = ?
+                WHERE source_id = ?
+                """,
+                (cursor_at, default_branch, int(history_loaded), updated_at, source_id),
+            )
+        if pending:
+            connection.executemany(
+                """INSERT OR IGNORE INTO github_backfill
+                   (source_id, kind, url, context, since_at, until_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [(source_id, kind, url, context, since_at, cursor_at)
+                 for kind, url, context in pending],
+            )
     return inserted
+
+
+def next_github_backfill(now: int) -> dict[str, object] | None:
+    with connect() as connection:
+        row = connection.execute(
+            """SELECT b.*, s.url AS source_url, s.created_at AS subscribed_at
+               FROM github_backfill b JOIN news_sources s ON s.id = b.source_id
+               WHERE s.is_active = 1 AND s.is_deleted = 0 AND b.retry_at <= ?
+                 AND NOT EXISTS (SELECT 1 FROM github_backfill_limit WHERE retry_at > ?)
+               ORDER BY b.kind IN ('timeline', 'reviews'), b.id LIMIT 1""", (now, now),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delay_github_backfill(job_id: int, retry_at: int, shared: bool) -> None:
+    with connect() as connection:
+        if shared:
+            connection.execute(
+                """INSERT INTO github_backfill_limit VALUES (1, ?)
+                   ON CONFLICT(id) DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)""",
+                (retry_at,),
+            )
+        else:
+            connection.execute(
+                "UPDATE github_backfill SET retry_at = ?, attempts = attempts + 1 WHERE id = ?",
+                (retry_at, job_id),
+            )
 
 
 def list_github_release_activity(source_id: str, since: str) -> list[dict[str, str | None]]:
@@ -756,6 +853,8 @@ def _github_repository_unsummarized_events(
         LEFT JOIN github_repository_digest_events AS summarized
             ON summarized.source_id = e.source_id AND summarized.event_key = e.event_key
         WHERE e.source_id = ?
+          AND NOT EXISTS (SELECT 1 FROM news_agent_metadata m WHERE m.key='background_policy'
+              AND m.value NOT IN ('all','off') AND (e.is_historical=1 OR julianday(e.occurred_at)<=julianday(m.value)))
         ORDER BY e.occurred_at, e.event_key
         """,
         (source_id,),
@@ -945,7 +1044,7 @@ def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
         return 0
     placeholders = ",".join("?" for _ in source_ids)
     queued = 0
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         items = connection.execute(
@@ -971,17 +1070,6 @@ def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
                 "SELECT id, status FROM news_agent_tasks WHERE task_key = ?", (task_key,)
             ).fetchone()
             if existing:
-                if str(existing["status"]) == "failed":
-                    connection.execute(
-                        """
-                        UPDATE news_agent_tasks
-                        SET status = 'pending', attempt_count = 0, next_attempt_at = NULL,
-                            last_error = NULL, result_json = NULL, created_at = ?, updated_at = ?
-                        WHERE id = ? AND status = 'failed'
-                        """,
-                        (now, now, existing["id"]),
-                    )
-                    queued += 1
                 continue
             connection.execute(
                 """
@@ -1032,7 +1120,7 @@ def enqueue_github_activity_digest_task(
     task_payload: dict[str, object],
 ) -> str | None:
     """为变更过的 GitHub 日动态建立摘要任务并准备摘要条目。"""
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     task_key = f"github-day:{source_id}:{local_day}:{fingerprint}:{NEWS_AGENT_PIPELINE_VERSION}"
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -1127,7 +1215,7 @@ def enqueue_github_repository_digest_task(
     task_payload: dict[str, object],
 ) -> str | None:
     """为新增或变更的仓库动态建立唯一的累计摘要卡片与任务。"""
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     task_key = f"github-repository:{source_id}:{fingerprint}:{NEWS_AGENT_PIPELINE_VERSION}"
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -1197,7 +1285,7 @@ def enqueue_github_repository_digest_task(
                 """,
                 (
                     item_id, source_id, title, url, canonicalize_url(url),
-                    "Agent 正在整理该仓库的项目动态。", latest_event_at, now,
+                    "仓库动态已收录，可查看原始记录。", latest_event_at, now,
                     int(not has_nonhistorical_event),
                 ),
             )
@@ -1212,16 +1300,7 @@ def enqueue_github_repository_digest_task(
         if existing_task:
             status = str(existing_task["status"])
             if status == "failed":
-                connection.execute(
-                    """
-                    UPDATE news_agent_tasks
-                    SET status = 'pending', attempt_count = 0, next_attempt_at = NULL,
-                        last_error = NULL, result_json = NULL, created_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (now, now, existing_task["id"]),
-                )
-                return item_id
+                return None
             elif status in {"pending", "waiting_model", "processing", "retry"}:
                 return item_id
             elif status in {"completed", "superseded"}:
@@ -1323,6 +1402,48 @@ def requeue_failed_news_agent_tasks(source_ids: list[str], now: str) -> int:
     return int(cursor.rowcount)
 
 
+def background_policy() -> str:
+    with connect() as conn:
+        row = conn.execute("SELECT value FROM news_agent_metadata WHERE key='background_policy'").fetchone()
+        return row[0] if row else "off"
+
+
+def sync_model_policy(ready: bool) -> None:
+    """只在模型就绪状态变化时切换，保留暂停、积压授权和已有起算时间。"""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        values = dict(conn.execute(
+            "SELECT key,value FROM news_agent_metadata WHERE key IN ('background_policy','models_ready')"
+        ))
+        current = values.get("background_policy")
+        previous = values.get("models_ready")
+        flag = "1" if ready else "0"
+        if previous == flag:
+            return
+        if ready and (current is None or (previous == "0" and current == "off")):
+            conn.execute("INSERT OR REPLACE INTO news_agent_metadata VALUES ('background_policy',?)",
+                         (datetime.now(timezone.utc).isoformat(timespec="milliseconds"),))
+        elif not ready and previous == "1":
+            conn.execute("INSERT OR REPLACE INTO news_agent_metadata VALUES ('background_policy','off')")
+        conn.execute("INSERT OR REPLACE INTO news_agent_metadata VALUES ('models_ready',?)", (flag,))
+
+
+def set_background_policy(mode: str) -> None:
+    if mode == "new" and background_policy() not in {"off", "all"}:
+        return  # 重复保存时保留原有起算时间。
+    value = datetime.now(timezone.utc).isoformat(timespec="milliseconds") if mode == "new" else mode
+    with connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO news_agent_metadata VALUES ('background_policy',?)", (value,))
+
+
+def background_status() -> dict:
+    value = background_policy()
+    with connect() as conn:
+        count = conn.execute("""SELECT count(*) FROM news_agent_tasks
+            WHERE status IN ('pending','retry','waiting_model')""").fetchone()[0]
+    return {"mode": value if value in {"off", "all"} else "new", "queued": count}
+
+
 def claim_news_agent_task(
     now: str, task_types: list[str] | None = None
 ) -> dict[str, object] | None:
@@ -1337,10 +1458,11 @@ def claim_news_agent_task(
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             f"""
-            SELECT * FROM news_agent_tasks
+            SELECT * FROM news_agent_tasks AS t
             WHERE status IN ('pending', 'waiting_model', 'retry')
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                 {task_type_filter}
+                AND {_AGENT_ALLOWED_SQL}
             ORDER BY created_at, id LIMIT 1
             """,
             params,
@@ -1360,6 +1482,17 @@ def claim_news_agent_task(
         task["status"] = "processing"
         task["attempt_count"] = int(row["attempt_count"]) + 1
     return task
+
+
+def update_news_agent_task_payload(task_id: str, payload: dict[str, object], now: str) -> None:
+    """保存一次已读取的公开详情片段，重试时复用并遵守每轮读取上限。"""
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with connect() as connection:
+        connection.execute(
+            """UPDATE news_agent_tasks SET payload_json=?,updated_at=?
+               WHERE id=? AND status='processing'""",
+            (serialized, now, task_id),
+        )
 
 
 def fail_news_agent_task(
@@ -1478,6 +1611,10 @@ def complete_news_agent_task(task_id: str, result: dict[str, object], model: str
                     for event in events
                 ],
             )
+        elif str(task["task_type"]) == "monitor_evaluate":
+            from services.news import monitors
+
+            monitors.resolve_agent_result(connection, task, result, model, now)
         else:
             digest = connection.execute(
                 """
@@ -1668,7 +1805,7 @@ def list_due_source_ids(cutoff: str, daily_cutoff: str | None = None) -> list[st
             rows = connection.execute(
                 """
                 SELECT id FROM news_sources
-                WHERE is_active = 1 AND is_deleted = 0
+                WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor'
                     AND (last_checked_at IS NULL OR last_checked_at <= ?)
                 ORDER BY created_at
                 """,
@@ -1678,7 +1815,7 @@ def list_due_source_ids(cutoff: str, daily_cutoff: str | None = None) -> list[st
             rows = connection.execute(
                 """
                 SELECT id FROM news_sources
-                WHERE is_active = 1 AND is_deleted = 0
+                WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor'
                     AND (
                         (source_type IN ('github', 'civitai')
                             AND (last_checked_at IS NULL OR last_checked_at <= ?))
@@ -1746,6 +1883,7 @@ def complete_fetch(
                     """
                     UPDATE news_items
                     SET title = ?, url = ?, canonical_url = ?, content = ?, author = ?,
+                        first_seen_at = COALESCE(first_seen_at, NULLIF(published_at, ''), fetched_at),
                         published_at = ?, fetched_at = ?,
                         image_url = COALESCE(?, image_url),
                         image_asset = CASE
@@ -1766,15 +1904,15 @@ def complete_fetch(
                     """
                     INSERT INTO news_items (
                         id, source_id, dedupe_key, title, url, canonical_url, content, author,
-                        published_at, fetched_at, image_url, image_asset, is_historical
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        published_at, fetched_at, first_seen_at, image_url, image_asset, is_historical
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry["id"],
                         source_id,
                         entry["dedupe_key"],
                         values[0], values[1], values[2], values[3], values[6], values[7], values[8],
-                        values[4], values[5], int(entry["dedupe_key"] in historical_keys),
+                        timestamp, values[4], values[5], int(entry["dedupe_key"] in historical_keys),
                     ),
                 )
                 if entry["dedupe_key"] not in historical_keys:
@@ -1886,15 +2024,93 @@ def record_failure(source_id: str, timestamp: str, message: str) -> None:
         )
 
 
+# 只取最后一次明确操作。撤销保留事件历史，列表中返回空反馈。
+_ITEM_FEEDBACK_SQL = """(
+    SELECT NULLIF(f.event_type, 'clear_feedback') FROM interest_events AS f
+    WHERE f.news_item_id = i.id AND f.event_type IN ('like', 'not_interested', 'clear_feedback')
+    ORDER BY f.occurred_at DESC, f.created_at DESC, f.rowid DESC LIMIT 1
+)"""
+
+
+def daily_report_items(ids: list[str]) -> dict[str, dict[str, object]]:
+    """仅回读入选条目的反馈和监控内容，删除监控资讯时不留下副本。"""
+    if not ids:
+        return {}
+    with connect() as conn:
+        rows = conn.execute(f"""
+            SELECT i.id, i.title, i.url, s.title AS source_title, s.source_type,
+                   CASE WHEN s.source_type='web_monitor' THEN i.content END AS content,
+                   {_ITEM_FEEDBACK_SQL} AS user_feedback
+            FROM news_items i JOIN news_sources s ON i.source_id=s.id
+            WHERE i.id IN ({','.join('?' for _ in ids)})
+        """, ids)
+        return {row["id"]: dict(row) for row in rows}
+
+
+def daily_candidates(day: str) -> list[dict[str, object]]:
+    """按本地收录日取新资讯。仓库累计卡仅使用所选日期内的真实事件。"""
+    # 普通刷新会覆盖 fetched_at。旧版没有首次收录时间，优先采用发布时间。
+    seen = "COALESCE(i.first_seen_at, NULLIF(i.published_at, ''), i.fetched_at)"
+    with connect() as connection:
+        rows = connection.execute(
+            f"""
+            SELECT i.id, i.source_id, i.title, i.dedupe_key, i.url, i.content,
+                   i.published_at, {seen} AS fetched_at, s.source_type, s.title AS source_title,
+                   t.translated_title, t.translated_content, {_ITEM_FEEDBACK_SQL} AS user_feedback,
+                   (SELECT a.result_json FROM news_agent_tasks a
+                    WHERE a.task_type='item' AND a.target_id=i.id AND a.status='completed'
+                    ORDER BY a.completed_at DESC, a.rowid DESC LIMIT 1) AS agent_result_json
+            FROM news_items i JOIN news_sources s ON s.id=i.source_id
+            LEFT JOIN news_item_translations t ON t.item_id=i.id
+            WHERE s.is_active=1 AND s.is_deleted=0 AND i.is_historical=0
+              AND i.dedupe_key NOT LIKE 'github-digest:%'
+              AND date({seen}, 'localtime')=?
+            ORDER BY fetched_at DESC, i.id
+            """, (day,),
+        ).fetchall()
+        events = connection.execute(
+            f"""
+            SELECT i.id, i.source_id, i.title, i.dedupe_key, i.url, s.source_type,
+                   s.title AS source_title, {_ITEM_FEEDBACK_SQL} AS user_feedback,
+                   e.title AS event_title, e.occurred_at AS fetched_at
+            FROM github_activity_events e JOIN news_sources s ON s.id=e.source_id
+            JOIN news_items i ON i.source_id=s.id AND i.dedupe_key='github-digest:repository'
+            WHERE e.local_day=? AND e.is_historical=0 AND s.is_active=1 AND s.is_deleted=0
+            ORDER BY e.occurred_at DESC, e.id
+            """, (day,),
+        ).fetchall()
+    items = _add_agent_results(rows)
+    projects: dict[str, dict[str, object]] = {}
+    titles: dict[str, list[str]] = {}
+    for event in events:
+        key = event["id"]
+        projects.setdefault(key, dict(event))
+        lines = titles.setdefault(key, [])
+        if len(lines) < 4 and event["event_title"] not in lines:
+            lines.append(event["event_title"])
+    for key, project in projects.items():
+        items.append({**project, "content": " · ".join(titles[key])})
+    return sorted((item for item in items if item["user_feedback"] != "not_interested"),
+                  key=lambda item: str(item["fetched_at"]), reverse=True)
+
+
 def list_items(
     source_id: str | None,
     limit: int,
     offset: int,
     source_types: list[str] | None = None,
+    *,
+    recommendation_fallback: bool = False,
+    monitor_scope: str | None = None,
 ) -> tuple[list[dict[str, object]], int]:
     """分页读取条目，可选按来源 ID 或来源类型筛选。"""
     conditions: list[str] = [_visible_item_predicate()]
+    if recommendation_fallback:
+        conditions.append(f"{_ITEM_FEEDBACK_SQL} IS NOT 'not_interested'")
     params: list[object] = []
+    if monitor_scope in ("current", "stopped"):
+        conditions.append("s.source_type = 'web_monitor' AND s.is_deleted = ?")
+        params.append(int(monitor_scope == "stopped"))
     if source_id:
         conditions.append("i.source_id = ?")
         params.append(source_id)
@@ -1931,13 +2147,8 @@ def list_items(
                        WHERE ge.source_id = i.source_id
                            AND ge.local_day = substr(i.dedupe_key, 15)
                    ) ELSE 0 END AS github_activity_event_count,
-                   (SELECT e.event_type FROM interest_events AS e
-                    WHERE e.news_item_id = i.id AND e.event_type IN ('like', 'not_interested')
-                    ORDER BY e.occurred_at DESC, e.created_at DESC, e.rowid DESC LIMIT 1)
-                    AS user_feedback,
-                   (SELECT t.status FROM news_agent_tasks AS t
-                    WHERE t.target_id = i.id
-                    ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1) AS agent_status,
+                   {_ITEM_FEEDBACK_SQL} AS user_feedback,
+                   {_AGENT_STATUS_SQL} AS agent_status,
                    (SELECT t.result_json FROM news_agent_tasks AS t
                     WHERE t.target_id = i.id AND t.status = 'completed'
                     ORDER BY t.completed_at DESC, t.rowid DESC LIMIT 1) AS agent_result_json
@@ -1962,6 +2173,7 @@ def search_items(
     """在本机已采集资讯标题、正文和来源名中按关键词检索。"""
     terms = [part.strip() for part in query.split() if part.strip()]
     conditions: list[str] = [_visible_item_predicate()]
+    conditions.append("s.source_type <> 'web_monitor'")
     params: list[object] = []
     for term in terms:
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -2000,7 +2212,7 @@ def list_recommendation_candidates(
     source_types: list[str] | None = None,
 ) -> list[dict[str, object]]:
     """读取启用订阅源的资讯，供本地推荐排序使用。"""
-    where_sql = f"WHERE s.is_active = 1 AND {_visible_item_predicate()}"
+    where_sql = f"WHERE s.is_active = 1 AND s.source_type <> 'web_monitor' AND {_visible_item_predicate()}"
     params: list[object] = []
     if source_id:
         where_sql += " AND i.source_id = ?"
@@ -2027,13 +2239,8 @@ def list_recommendation_candidates(
                        WHERE ge.source_id = i.source_id
                            AND ge.local_day = substr(i.dedupe_key, 15)
                    ) ELSE 0 END AS github_activity_event_count,
-                   (SELECT e.event_type FROM interest_events AS e
-                    WHERE e.news_item_id = i.id AND e.event_type IN ('like', 'not_interested')
-                    ORDER BY e.occurred_at DESC, e.created_at DESC, e.rowid DESC LIMIT 1)
-                    AS user_feedback,
-                   (SELECT t.status FROM news_agent_tasks AS t
-                    WHERE t.target_id = i.id
-                    ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1) AS agent_status,
+                   {_ITEM_FEEDBACK_SQL} AS user_feedback,
+                   {_AGENT_STATUS_SQL} AS agent_status,
                    (SELECT t.result_json FROM news_agent_tasks AS t
                     WHERE t.target_id = i.id AND t.status = 'completed'
                     ORDER BY t.completed_at DESC, t.rowid DESC LIMIT 1) AS agent_result_json
@@ -2053,7 +2260,7 @@ def get_item(item_id: str) -> dict[str, object] | None:
     with connect() as connection:
         row = connection.execute(
             """
-            SELECT i.*, s.title AS source_title
+            SELECT i.*, s.title AS source_title, s.source_type
             FROM news_items AS i
             JOIN news_sources AS s ON s.id = i.source_id
             WHERE i.id = ?
@@ -2103,7 +2310,7 @@ def find_items_by_canonical_urls(canonical_urls: list[str]) -> dict[str, dict[st
 
 def count_interest_events(window_start: str | None = None, window_end: str | None = None) -> int:
     """统计全部或指定时间范围内的本地行为事件数量。"""
-    conditions: list[str] = []
+    conditions: list[str] = ["origin != 'recommendation'"]
     params: list[object] = []
     if window_start is not None:
         conditions.append("occurred_at >= ?")
@@ -2141,14 +2348,26 @@ def insert_interest_event(event: dict[str, object]) -> bool:
     return cursor.rowcount > 0
 
 
-def insert_interest_events(events: list[dict[str, object]], cancel_event: Event | None = None) -> int:
+def insert_interest_events(events: list[dict[str, object]], cancel_event: Event | None = None, *, extension: bool = False) -> int:
     """在一个事务中追加多条事件，返回实际新增数量。"""
     inserted = 0
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        rules = history_archive.policy(connection)
+        # 在同一写事务检查，避免暂停同步时仍有在途批次写入历史或兴趣。
+        since = 0
+        if extension:
+            mode, since = connection.execute("SELECT mode,since FROM history_consent").fetchone()
+            if mode == "off":
+                return 0
+        history_archive.expire(connection, rules[0])
         for event in events:
+            if extension and datetime.fromisoformat(str(event["raw_time"]).replace("Z", "+00:00")).timestamp()*1000 < since:
+                continue
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("浏览器历史导入已取消")
+            if event["event_type"] == "history_visit" and not history_archive.record(connection, event, rules):
+                continue
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO interest_events (
@@ -2169,20 +2388,21 @@ def insert_interest_events(events: list[dict[str, object]], cancel_event: Event 
     return inserted
 
 
-def list_interest_events(window_start: str, window_end: str) -> list[dict[str, object]]:
+def list_interest_events(window_start: str, window_end: str, *, reader_only: bool = False) -> list[dict[str, object]]:
     """读取画像时间范围内的兴趣事件。"""
     with connect() as connection:
         rows = connection.execute(
             """
             SELECT e.*, COALESCE(e.title, i.title, s.title, '') AS display_title,
-                   i.title AS linked_item_title, i.content AS linked_item_content
+                   i.title AS linked_item_title, i.content AS linked_item_content, s.source_type AS source_type
             FROM interest_events AS e
             LEFT JOIN news_items AS i ON i.id = e.news_item_id
             LEFT JOIN news_sources AS s ON s.id = e.source_id
-            WHERE e.occurred_at >= ? AND e.occurred_at <= ?
+            WHERE e.origin != 'recommendation' AND e.occurred_at >= ? AND e.occurred_at <= ?
+              AND (? = 0 OR e.origin = 'reader')
             ORDER BY e.occurred_at DESC, e.created_at DESC, e.rowid DESC
             """,
-            (window_start, window_end),
+            (window_start, window_end, reader_only),
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -2219,13 +2439,8 @@ def list_reading_history(limit: int, offset: int) -> tuple[list[dict[str, object
                            AND ge.local_day = substr(i.dedupe_key, 15)
                    ) ELSE 0 END AS github_activity_event_count,
                    MAX(e.occurred_at) AS last_opened_at, COUNT(e.id) AS open_count,
-                   (SELECT f.event_type FROM interest_events AS f
-                    WHERE f.news_item_id = i.id AND f.event_type IN ('like', 'not_interested')
-                    ORDER BY f.occurred_at DESC, f.created_at DESC, f.rowid DESC LIMIT 1)
-                    AS user_feedback,
-                   (SELECT t.status FROM news_agent_tasks AS t
-                    WHERE t.target_id = i.id
-                    ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1) AS agent_status,
+                   {_ITEM_FEEDBACK_SQL} AS user_feedback,
+                   {_AGENT_STATUS_SQL} AS agent_status,
                    (SELECT t.result_json FROM news_agent_tasks AS t
                     WHERE t.target_id = i.id AND t.status = 'completed'
                     ORDER BY t.completed_at DESC, t.rowid DESC LIMIT 1) AS agent_result_json
@@ -2318,14 +2533,14 @@ def save_interest_profile(
             """
             INSERT INTO interest_topics (
                 id, profile_id, topic_key, label, score, evidence_count,
-                last_seen_at, keywords_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                last_seen_at, keywords_json, recent_score, established
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     topic["id"], profile_id, topic["topic_key"], topic["label"],
                     topic["score"], topic["evidence_count"], topic.get("last_seen_at"),
-                    topic["keywords_json"],
+                    topic["keywords_json"], topic.get("recent_score", 0), topic.get("established", False),
                 )
                 for topic in topics
             ],
@@ -2336,7 +2551,7 @@ def get_latest_interest_profile() -> dict[str, object] | None:
     """读取最近一次兴趣画像及主题列表。"""
     with connect() as connection:
         profile = connection.execute(
-            "SELECT * FROM interest_profile_runs ORDER BY generated_at DESC LIMIT 1"
+            "SELECT * FROM interest_profile_runs ORDER BY generated_at DESC, rowid DESC LIMIT 1"
         ).fetchone()
         if profile is None:
             return None
@@ -2424,6 +2639,32 @@ def decide_topic_suggestion(
     return cursor.rowcount > 0
 
 
+def has_interest_profile(profile_id: str) -> bool:
+    with connect() as connection:
+        return connection.execute(
+            "SELECT 1 FROM interest_profile_runs WHERE id=?", (profile_id,)
+        ).fetchone() is not None
+
+
+def interest_preferences() -> list[dict[str, str]]:
+    with connect() as connection:
+        return [dict(row) for row in connection.execute(
+            "SELECT kind, value, action FROM interest_preferences ORDER BY rowid DESC"
+        )]
+
+
+def set_interest_preference(kind: str, value: str, action: str) -> None:
+    """只更新当前一条偏好，避免多个阅读窗口互相覆盖。"""
+    with connect() as connection:
+        if action == "reset":
+            connection.execute("DELETE FROM interest_preferences WHERE kind=? AND value=?", (kind, value))
+        else:
+            connection.execute(
+                "INSERT OR REPLACE INTO interest_preferences(kind, value, action) VALUES (?, ?, ?)",
+                (kind, value, action),
+            )
+
+
 def clear_interest_data() -> dict[str, int]:
     """清除行为、导入批次和派生兴趣结果，不触碰订阅与资讯内容。"""
     with connect() as connection:
@@ -2435,6 +2676,8 @@ def clear_interest_data() -> dict[str, int]:
         }
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("DELETE FROM topic_suggestions")
+        connection.execute("DELETE FROM news_agent_metadata WHERE key IN ('interest_clusters_auto','interest_clusters_manual')")
+        connection.execute("DELETE FROM interest_preferences")
         connection.execute("DELETE FROM interest_profile_runs")
         connection.execute("DELETE FROM interest_import_batches")
         connection.execute("DELETE FROM interest_events")

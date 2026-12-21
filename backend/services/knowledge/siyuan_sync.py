@@ -41,7 +41,7 @@ async def precheck_siyuan_sync() -> KnowledgeSiyuanPrecheckResponse:
         ok=True,
         provider="siyuan",
         endpoint=adapter.endpoint,
-        notebooks=[notebook.model_dump() for notebook in notebooks],
+        notebooks=[{"id": notebook.id, "name": notebook.name} for notebook in notebooks],
     )
 
 

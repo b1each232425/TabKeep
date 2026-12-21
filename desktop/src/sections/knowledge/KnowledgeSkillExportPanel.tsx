@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react"
-import { Download, Sparkles, X } from "lucide-react"
+import { Download, X } from "lucide-react"
+import { AiMark } from "../../components/AiMark"
 import { save } from "@tauri-apps/plugin-dialog"
 
 import { Button, Notice } from "../../components/primitives"
@@ -23,7 +24,7 @@ export function KnowledgeSkillExportTrigger({
 }) {
   return (
     <Button onClick={onClick}>
-      <Sparkles className="h-4 w-4" />
+      <AiMark />
       创建 Skill
     </Button>
   )
@@ -196,7 +197,7 @@ export function KnowledgeSkillExportPanel({
         </label>
         <div className="tk-command-bar px-0">
           <Button onClick={runCandidateSearch} disabled={searching || drafting}>
-            <Sparkles className="h-4 w-4" />
+            <AiMark />
             {searching ? "召回中..." : "召回候选知识"}
           </Button>
           {visibleCandidates.length > 0 && (
@@ -257,7 +258,7 @@ export function KnowledgeSkillExportPanel({
                 </p>
               </div>
               <Button onClick={generateDraft} disabled={drafting || searching || !selectedKeys.size}>
-                <Sparkles className="h-4 w-4" />
+                <AiMark />
                 {drafting ? "生成中..." : draft ? "重新生成草稿" : "生成 Skill 草稿"}
               </Button>
             </div>

@@ -108,6 +108,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
         )
 
         with (
+            patch.object(topic_search, "_fetch_tieba_search_response", new=AsyncMock(side_effect=RuntimeError("API offline"))),
             patch.object(topic_search.browser_sessions, "_is_connected", return_value=True),
             patch.object(
                 topic_search.browser_sessions,
@@ -131,6 +132,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
         fallback = topic_search.ProviderResult([], "error", "platform blocked", http_status=403)
 
         with (
+            patch.object(topic_search, "_fetch_tieba_search_response", new=AsyncMock(side_effect=RuntimeError("API offline"))),
             patch.object(topic_search.browser_sessions, "_is_connected", return_value=True),
             patch.object(
                 topic_search.browser_sessions,
@@ -143,7 +145,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
 
         self.assertEqual(result.state, "timeout")
         self.assertIn("匿名回退同时收到 HTTP 403", result.message)
-        self.assertEqual(result.diagnostic_stage, "authenticated_navigation_timeout_fallback")
+        self.assertEqual(result.diagnostic_stage, "authenticated_api_request_error_dom_navigation_timeout_fallback")
         self.assertIsNone(result.authenticated_http_status)
 
     def test_authenticated_body_timeout_logs_auth_and_fallback_status_separately(self) -> None:
@@ -159,6 +161,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
         fallback = topic_search.ProviderResult([], "error", "platform blocked", http_status=403)
 
         with (
+            patch.object(topic_search, "_fetch_tieba_search_response", new=AsyncMock(side_effect=RuntimeError("API offline"))),
             patch.object(topic_search.browser_sessions, "_is_connected", return_value=True),
             patch.object(
                 topic_search.browser_sessions,
@@ -169,7 +172,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
         ):
             result = asyncio.run(topic_search._search_provider("tieba", "测试", 1, True))
 
-        self.assertEqual(result.diagnostic_stage, "authenticated_body_read_timeout_fallback")
+        self.assertEqual(result.diagnostic_stage, "authenticated_api_request_error_dom_body_read_timeout_fallback")
         self.assertEqual(result.authenticated_http_status, 200)
         self.assertEqual(result.http_status, 403)
 

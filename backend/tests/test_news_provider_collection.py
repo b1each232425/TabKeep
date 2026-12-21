@@ -31,7 +31,7 @@ ATOM_RELEASES = '''<?xml version="1.0" encoding="utf-8"?>
     <title>TabKeep v1.2.0</title>
     <link href="https://github.com/openwikii/tabkeep/releases/tag/v1.2.0" />
     <content type="html">&lt;p&gt;新增模型版本跟踪。&lt;/p&gt;</content>
-    <updated>2026-11-20T10:00:00Z</updated>
+    <updated>2020-11-20T10:00:00Z</updated>
   </entry>
 </feed>'''.encode("utf-8")
 
@@ -86,7 +86,27 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
 
         return patch("services.news.collector.httpx.AsyncClient", side_effect=create_client)
 
-    def test_github_watch_import_subscribe_and_release_refresh(self) -> None:
+    def test_github_background_subscription_is_idempotent(self) -> None:
+        headers = {"X-TabKeep-Token": "news-provider-test-token"}
+        url = "/news/github/star-list/subscribe?background=true"
+        payload = {"repositories": ["example/a", "example/b", "example/c"]}
+        # Exercise the HTTP route without starting the periodic collection loop.
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        with patch.object(collector, "refresh_sources", new=AsyncMock(return_value=[])) as refresh:
+            first = client.post(url, headers=headers, json=payload)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertTrue(first.json()["syncPending"])
+            ids = [row["id"] for row in first.json()["sources"]]
+            self.assertEqual(len(ids), 3)
+            refresh.assert_awaited_once_with(ids)
+            duplicate = client.post(url, headers=headers, json=payload).json()
+            self.assertEqual(duplicate["alreadySubscribed"], 3)
+            self.assertFalse(duplicate["syncPending"])
+            self.assertEqual(duplicate["sources"], [])
+            refresh.assert_awaited_once_with(ids)
+
+    def test_github_star_import_subscribe_and_release_refresh(self) -> None:
         requests: list[httpx.Request] = []
         release_fetches = 0
         saved_credentials: list[tuple[str, str]] = []
@@ -99,6 +119,9 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(request.headers.get("authorization"), "Bearer ghp-test-value")
                 payload = json.loads(request.content)
+                self.assertIn("starredRepositories(", payload["query"])
+                self.assertNotIn("watching(", payload["query"])
+                self.assertNotIn("mutation", payload["query"])
                 cursor = payload["variables"]["cursor"]
                 if cursor is None:
                     return httpx.Response(
@@ -107,7 +130,7 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
                             "data": {
                                 "viewer": {
                                     "login": "reader",
-                                    "watching": {
+                                    "starredRepositories": {
                                         "nodes": [
                                             {
                                                 "nameWithOwner": "openwikii/tabkeep",
@@ -117,20 +140,20 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
                                                 "isArchived": False,
                                             }
                                         ],
-                                        "pageInfo": {"hasNextPage": True, "endCursor": "watch-page-2"},
+                                        "pageInfo": {"hasNextPage": True, "endCursor": "star-page-2"},
                                     },
                                 }
                             }
                         },
                     )
-                self.assertEqual(cursor, "watch-page-2")
+                self.assertEqual(cursor, "star-page-2")
                 return httpx.Response(
                     200,
                     json={
                         "data": {
                             "viewer": {
                                 "login": "reader",
-                                "watching": {
+                                "starredRepositories": {
                                     "nodes": [
                                         {
                                             "nameWithOwner": "openwikii/second-project",
@@ -181,7 +204,7 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
             TestClient(app) as client,
         ):
             imported = client.post(
-                "/news/github/watch-list",
+                "/news/github/star-list",
                 headers=headers,
                 json={"token": "ghp-test-value"},
             )
@@ -193,7 +216,7 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
             self.assertNotIn("ghp-test-value", imported.text)
 
             subscribed = client.post(
-                "/news/github/watch-list/subscribe",
+                "/news/github/star-list/subscribe",
                 headers=headers,
                 json={"repositories": ["openwikii/tabkeep"]},
             )
@@ -203,7 +226,8 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
             refreshed = client.post(f"/news/sources/{source_id}/refresh", headers=headers)
 
         self.assertEqual(saved_credentials, [("github", "ghp-test-value")])
-        self.assertEqual(subscribed_json["newItems"], 1)
+        self.assertEqual(subscribed_json["newItems"], 0)
+        self.assertEqual(subscribed_json["historicalItems"], 1)
         self.assertEqual(subscribed_json["failedSources"], 0)
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
         self.assertTrue(refreshed.json()["notModified"])
@@ -305,7 +329,10 @@ class NewsProviderCollectionTestCase(unittest.TestCase):
 
         rows, total = db.list_items(source_id, 10, 0)
         subscription = db.get_civitai_subscription(source_id)
-        self.assertEqual(total, 1)
+        self.assertEqual(total, 2)
+        self.assertTrue(rows[1]["is_historical"])
+        self.assertEqual(rows[1]["dedupe_key"], "civitai-version:701")
+        self.assertFalse(rows[0]["is_historical"])
         self.assertEqual(rows[0]["title"], "Example Checkpoint · v702")
         self.assertIn("底模：SDXL", rows[0]["content"])
         self.assertIn("触发词：tabkeep", rows[0]["content"])

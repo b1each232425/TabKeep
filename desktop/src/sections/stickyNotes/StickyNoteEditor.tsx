@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { NoteToolbar, type NoteTool } from "./NoteToolbar"
+import { TooltipButton, TooltipScope } from "../../components/primitives"
+import { ColorPicker, SelectMenu } from "../../components"
+import { useNoteTheme } from "./NoteTheme"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   Bell,
   BellOff,
@@ -7,7 +11,6 @@ import {
   Clock3,
   Columns2,
   Code2,
-  Ellipsis,
   ExternalLink,
   Heading1,
   Heading2,
@@ -21,6 +24,7 @@ import {
   Quote,
   StickyNote as StickyNoteIcon,
   Trash2,
+  X,
 } from "lucide-react"
 
 import {
@@ -54,6 +58,7 @@ import {
 
 interface StickyNoteEditorProps {
   note: StickyNote
+  titlebar?: { content: React.ReactNode; onMouseDown: React.MouseEventHandler<HTMLDivElement> }
   compact?: boolean
   categories?: string[]
   onSaved?: (note: StickyNote) => void
@@ -78,16 +83,6 @@ type MarkdownAction =
   | "quote"
   | "task"
 
-type StickyOverflowAction = {
-  key: string
-  label: string
-  icon: ReactNode
-  pressed?: boolean
-  danger?: boolean
-  title?: string
-  run: () => void
-}
-
 const MAX_STICKY_IMAGE_BYTES = 12 * 1024 * 1024
 const STICKY_NOTE_CONFLICT_PREFIX = "STICKY_NOTE_CONFLICT:"
 const SUPPORTED_STICKY_IMAGE_TYPES = new Set([
@@ -99,6 +94,7 @@ const SUPPORTED_STICKY_IMAGE_TYPES = new Set([
 
 export function StickyNoteEditor({
   note,
+  titlebar,
   compact = false,
   categories = [],
   onSaved,
@@ -109,6 +105,7 @@ export function StickyNoteEditor({
   onCategoryChange,
 }: StickyNoteEditorProps) {
   const [draft, setDraft] = useState<StickyNoteDraft>(() => noteToDraft(note))
+  const theme = useNoteTheme(note.id)
   const [error, setError] = useState("")
   const [saveConflict, setSaveConflict] = useState(false)
   const [saveState, setSaveState] = useState<StickySaveState>("idle")
@@ -119,20 +116,19 @@ export function StickyNoteEditor({
   const [reminderOpen, setReminderOpen] = useState(false)
   const [splitView, setSplitView] = useState(false)
   const [splitRatio, setSplitRatio] = useState(50)
-  const [moreActionsOpen, setMoreActionsOpen] = useState(false)
-  const [visibleToolbarActionKeys, setVisibleToolbarActionKeys] = useState<string[] | null>(null)
-  const [imageStatusVisible, setImageStatusVisible] = useState(false)
   const [customReminderAt, setCustomReminderAt] = useState(() =>
     toDateTimeLocalValue(nextReminderDate(24 * 60)),
   )
+  useEffect(() => {
+    setReminderOpen(false)
+    setDeleteConfirmOpen(false)
+    setCustomReminderAt(toDateTimeLocalValue(nextReminderDate(24 * 60)))
+  }, [note.id])
+
   const lastSavedSignature = useRef(stickyNoteSignature(noteToDraft(note)))
   const latestDraft = useRef(draft)
   const contentInput = useRef<HTMLTextAreaElement | null>(null)
   const editorContent = useRef<HTMLDivElement | null>(null)
-  const formatToolbar = useRef<HTMLDivElement | null>(null)
-  const formatToolbarMeasure = useRef<HTMLDivElement | null>(null)
-  const moreActionsRoot = useRef<HTMLDivElement | null>(null)
-  const moreActionsTrigger = useRef<HTMLButtonElement | null>(null)
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const imageProcessing = useRef(false)
   const saveTimer = useRef<number | null>(null)
@@ -146,27 +142,6 @@ export function StickyNoteEditor({
     return () => window.cancelAnimationFrame(frame)
   }, [compact, note.id, note.systemKind])
 
-  useEffect(() => {
-    if (!moreActionsOpen) return
-
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (!moreActionsRoot.current?.contains(event.target as Node)) {
-        setMoreActionsOpen(false)
-      }
-    }
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
-      setMoreActionsOpen(false)
-      moreActionsTrigger.current?.focus()
-    }
-
-    document.addEventListener("pointerdown", closeOnOutsidePointer)
-    document.addEventListener("keydown", closeOnEscape)
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePointer)
-      document.removeEventListener("keydown", closeOnEscape)
-    }
-  }, [moreActionsOpen])
 
   useEffect(() => {
     const next = noteToDraft(note)
@@ -187,7 +162,6 @@ export function StickyNoteEditor({
     setSaveState("idle")
     setSaveConflict(false)
     setError("")
-    setMoreActionsOpen(false)
   }, [note.id, note.revision])
 
   const clearPendingSave = useCallback(() => {
@@ -471,7 +445,7 @@ export function StickyNoteEditor({
     setSplitRatio(Math.max(30, Math.min(70, nextRatio)))
   }
 
-  const markdownOverflowGroups: { label: string; actions: StickyOverflowAction[] }[] = [
+  const markdownGroups: { label: string; actions: NoteTool[] }[] = [
     {
       label: "文字格式",
       actions: [
@@ -500,7 +474,28 @@ export function StickyNoteEditor({
     },
   ]
 
-  const noteOverflowActions: StickyOverflowAction[] = [
+  const noteActions: NoteTool[] = [
+    ...(!compact && onOpenWindow
+      ? [{
+          key: "openWindow",
+          label: "打开小窗",
+          icon: <ExternalLink className="h-4 w-4" />,
+          run: () => {
+            void persistIfChanged().then((saved) => {
+              if (saved) onOpenWindow(saved)
+            })
+          },
+        }]
+      : []),
+    ...(onToggleTile
+      ? [{
+          key: "tile",
+          label: tileOpen ? "取消磁贴" : "钉为磁贴",
+          icon: <StickyNoteIcon className="h-4 w-4" />,
+          pressed: tileOpen,
+          run: () => void toggleTile(),
+        }]
+      : []),
     {
       key: "split",
       label: showSplitView ? "关闭分栏阅读" : "分栏阅读",
@@ -523,27 +518,6 @@ export function StickyNoteEditor({
       pressed: draft.pinned,
       run: () => void updateAndPersist({ pinned: !latestDraft.current.pinned }),
     },
-    ...(onToggleTile
-      ? [{
-          key: "tile",
-          label: tileOpen ? "取消磁贴" : "钉为磁贴",
-          icon: <StickyNoteIcon className="h-4 w-4" />,
-          pressed: tileOpen,
-          run: () => void toggleTile(),
-        }]
-      : []),
-    ...(!compact && onOpenWindow
-      ? [{
-          key: "openWindow",
-          label: "打开小窗",
-          icon: <ExternalLink className="h-4 w-4" />,
-          run: () => {
-            void persistIfChanged().then((saved) => {
-              if (saved) onOpenWindow(saved)
-            })
-          },
-        }]
-      : []),
     ...(onDelete
       ? [{
           key: "delete",
@@ -555,150 +529,88 @@ export function StickyNoteEditor({
       : []),
   ]
 
-  const toolbarActions = [
-    ...markdownOverflowGroups.flatMap((group) =>
-      group.actions.map((action) => ({
-        ...action,
-        section: "format" as const,
-      })),
-    ),
-    ...noteOverflowActions.map((action) => ({
-      ...action,
-      section: "note" as const,
-    })),
-  ]
-  const toolbarActionKeys = toolbarActions.map((action) => action.key)
-  const toolbarActionSignature = toolbarActionKeys.join("|")
-  const toolbarActionKeysRef = useRef(toolbarActionKeys)
-  toolbarActionKeysRef.current = toolbarActionKeys
-  const visibleActionKeySet = new Set(visibleToolbarActionKeys ?? toolbarActionKeys)
-  const visibleToolbarActions = toolbarActions.filter((action) => visibleActionKeySet.has(action.key))
-  const overflowMarkdownGroups = markdownOverflowGroups
-    .map((group) => ({
-      ...group,
-      actions: group.actions.filter((action) => !visibleActionKeySet.has(action.key)),
-    }))
-    .filter((group) => group.actions.length > 0)
-  const overflowNoteActions = noteOverflowActions.filter((action) => !visibleActionKeySet.has(action.key))
-  const hasToolbarOverflow = overflowNoteActions.length + overflowMarkdownGroups.reduce(
-    (count, group) => count + group.actions.length,
-    0,
-  ) > 0
+  const toolbar = effectiveViewMode === "edit" && (
+        <>
+          <NoteToolbar key={note.id} disabled={deleteRequested} imageBusy={imageBusy}
+            groups={[...markdownGroups, { label: "便签操作", actions: noteActions }]} />
+            <input
+              ref={imagePicker}
+              className="hidden"
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              tabIndex={-1}
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? [])
+                event.currentTarget.value = ""
+                void insertImages(files)
+              }}
+            />
+        </>
+      )
 
-  useLayoutEffect(() => {
-    const toolbar = formatToolbar.current
-    const measure = formatToolbarMeasure.current
-    if (!toolbar || !measure) return
-
-    const measureWidths = () => {
-      const actionKeys = toolbarActionKeysRef.current
-      const toolbarStyle = window.getComputedStyle(toolbar)
-      const toolbarGap = Number.parseFloat(toolbarStyle.columnGap) || 0
-      const itemGap = toolbarGap
-      const availableWidth =
-        toolbar.clientWidth -
-        (Number.parseFloat(toolbarStyle.paddingLeft) || 0) -
-        (Number.parseFloat(toolbarStyle.paddingRight) || 0)
-      const measuredItems = new Map<string, number>()
-      measure.querySelectorAll<HTMLElement>("[data-toolbar-measure-item]").forEach((element) => {
-        const key = element.dataset.toolbarMeasureItem
-        if (key) measuredItems.set(key, element.getBoundingClientRect().width)
-      })
-      const actionWidths = actionKeys.map((key) => measuredItems.get(key) ?? 0)
-      const allActionsWidth =
-        actionWidths.reduce((total, width) => total + width, 0) +
-        Math.max(0, actionWidths.length - 1) * itemGap
-      const statusWidth = imageBusy
-        ? (measure.querySelector<HTMLElement>("[data-toolbar-measure-status]")?.getBoundingClientRect().width ?? 0) +
-          (actionKeys.length > 0 ? itemGap : 0)
-        : 0
-
-      let visibleKeys = actionKeys
-      if (allActionsWidth > availableWidth) {
-        setImageStatusVisible(false)
-        const moreButton = measure.querySelector<HTMLElement>("[data-toolbar-measure-trigger]")
-        const moreWidth = moreButton?.getBoundingClientRect().width ?? 0
-        visibleKeys = []
-        let usedWidth = 0
-        for (const key of actionKeys) {
-          const width = measuredItems.get(key) ?? 0
-          const nextWidth = usedWidth + (visibleKeys.length > 0 ? itemGap : 0) + width
-          const widthWithMore = nextWidth + (visibleKeys.length > 0 ? toolbarGap : 0) + moreWidth
-          if (widthWithMore > availableWidth) break
-          visibleKeys.push(key)
-          usedWidth = nextWidth
-        }
-      } else {
-        setImageStatusVisible(imageBusy && allActionsWidth + statusWidth <= availableWidth)
-        setMoreActionsOpen(false)
-      }
-
-      setVisibleToolbarActionKeys((current) => {
-        if (
-          current?.length === visibleKeys.length &&
-          current.every((key, index) => key === visibleKeys[index])
-        ) {
-          return current
-        }
-        return visibleKeys
-      })
-    }
-
-    const observer = new ResizeObserver(measureWidths)
-    observer.observe(toolbar)
-    measureWidths()
-    return () => observer.disconnect()
-  }, [compact, imageBusy, note.id, note.systemKind, toolbarActionSignature])
-
+  const themeProps = {
+    "data-theme-mode": theme.mode,
+    "data-shape": theme.controls?.shape,
+    style: { ...theme.style, ["--sticky-note-color" as string]: draft.color ?? DEFAULT_STICKY_NOTE_COLOR },
+  }
   return (
+    <TooltipScope>
+    {titlebar && (
+      <div className="tk-sticky-window-titlebar" {...themeProps} onMouseDown={titlebar.onMouseDown}>
+        {titlebar.content}
+      </div>
+    )}
     <article
       className={`tk-sticky-editor ${editorModeClass}`}
       data-save-state={saveState}
       data-system-kind={note.systemKind ?? undefined}
       aria-busy={deleteRequested}
-      style={{ ["--sticky-note-color" as string]: DEFAULT_STICKY_NOTE_COLOR }}>
-      {(!compact || isSystemNote) && (
-        <div className="tk-sticky-editor-toolbar">
-          <div className="tk-sticky-toolbar-meta">
-            {isSystemNote ? (
-              <span className="tk-sticky-system-label">
-                <Quote className="h-3.5 w-3.5" />
-                诗笺
-              </span>
-            ) : null}
-            {!compact && !isSystemNote && (
-              <input
-                className="tk-sticky-title-input tk-sticky-title-input-inline"
-                value={draft.title}
-                disabled={deleteRequested}
-                onChange={(event) => updateDraft({ title: event.target.value })}
-                onBlur={() => void persistIfChanged()}
-                placeholder="便签标题"
-              />
-            )}
-          </div>
-        </div>
+      data-surface={theme.controls?.surface}
+      {...themeProps}>
+      {theme.panel}
+      {!isSystemNote && (
+        <input
+          className="tk-sticky-title-input"
+          aria-label="便签标题"
+          value={draft.title}
+          disabled={deleteRequested}
+          onChange={(event) => updateDraft({ title: event.target.value })}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing || !contentInput.current) return
+            event.preventDefault()
+            contentInput.current.focus()
+          }}
+          onBlur={() => void persistIfChanged()}
+          placeholder="便签标题"
+        />
       )}
 
       {reminderOpen && !isSystemNote && (
-        <div className="tk-sticky-reminder-panel">
+        <div className="tk-sticky-reminder-panel" role="group" aria-label="提醒设置"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setReminderOpen(false)
+          }}>
           <div className="tk-sticky-reminder-heading">
             <div>
               <strong>提醒</strong>
               <span>{reminderLabel(reminder)}</span>
             </div>
             {reminder && (
-              <button
+              <TooltipButton plain
                 className="tk-icon-button"
                 type="button"
-                title="取消提醒"
+                label="取消提醒"
                 aria-label="取消提醒"
                 onClick={() => {
                   void runReminderAction(async () => cancelStickyNoteReminder(note.id))
                 }}>
                 <BellOff className="h-4 w-4" />
-              </button>
+              </TooltipButton>
             )}
+            <TooltipButton plain type="button" className="tk-icon-button" label="收起提醒" aria-label="收起提醒" onClick={() => setReminderOpen(false)}>
+              <X className="h-4 w-4" />
+            </TooltipButton>
           </div>
           <div className="tk-sticky-reminder-presets">
             <button type="button" onClick={() => void setReminder(nextReminderDate(30))}>
@@ -707,7 +619,7 @@ export function StickyNoteEditor({
             <button type="button" onClick={() => void setReminder(nextReminderDate(60))}>
               1 小时后
             </button>
-            <button type="button" onClick={() => void setReminder(todayAt(20, 0))}>
+            <button type="button" disabled={todayAt(20, 0) <= new Date()} onClick={() => void setReminder(todayAt(20, 0))}>
               今天晚上
             </button>
             <button type="button" onClick={() => void setReminder(tomorrowAt(9, 0))}>
@@ -717,6 +629,7 @@ export function StickyNoteEditor({
           <div className="tk-sticky-reminder-custom">
             <input
               type="datetime-local"
+              aria-label="自定义提醒时间"
               value={customReminderAt}
               min={toDateTimeLocalValue(nextReminderDate(1))}
               onChange={(event) => setCustomReminderAt(event.target.value)}
@@ -758,382 +671,7 @@ export function StickyNoteEditor({
         </div>
       )}
 
-      {compact && !isSystemNote && (
-        <div className="tk-sticky-compact-title-row">
-          <input
-            className="tk-sticky-title-input"
-            value={draft.title}
-            disabled={deleteRequested}
-            onChange={(event) => updateDraft({ title: event.target.value })}
-            onBlur={() => void persistIfChanged()}
-            placeholder="便签标题"
-          />
-        </div>
-      )}
-      {effectiveViewMode === "edit" && (
-        <div
-          ref={formatToolbar}
-          className="tk-sticky-format-toolbar"
-          role="toolbar"
-          aria-label="便签工具">
-          <div className="tk-sticky-format-tools">
-            <div
-              className="tk-sticky-format-group"
-              role="group"
-              aria-label="文字样式"
-              style={{
-                display:
-                  visibleActionKeySet.has("bold") || visibleActionKeySet.has("italic")
-                    ? undefined
-                    : "none",
-              }}>
-              <MarkdownToolButton
-                actionKey="bold"
-                label="加粗"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("bold")}
-                onClick={() => applyMarkdownAction("bold")}>
-                <Bold className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="italic"
-                label="斜体"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("italic")}
-                onClick={() => applyMarkdownAction("italic")}>
-                <Italic className="h-4 w-4" />
-              </MarkdownToolButton>
-            </div>
-            <span
-              className="tk-sticky-format-separator"
-              role="separator"
-              aria-orientation="vertical"
-              style={{ display: visibleActionKeySet.has("link") ? undefined : "none" }}
-            />
-            <div
-              className="tk-sticky-format-group"
-              role="group"
-              aria-label="插入内容"
-              style={{
-                display:
-                  visibleActionKeySet.has("link") || visibleActionKeySet.has("code")
-                    ? undefined
-                    : "none",
-              }}>
-              <MarkdownToolButton
-                actionKey="link"
-                label="链接"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("link")}
-                onClick={() => applyMarkdownAction("link")}>
-                <Link className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="code"
-                label="行内代码"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("code")}
-                onClick={() => applyMarkdownAction("code")}>
-                <Code2 className="h-4 w-4" />
-              </MarkdownToolButton>
-            </div>
-            <span
-              className="tk-sticky-format-separator"
-              role="separator"
-              aria-orientation="vertical"
-              style={{ display: visibleActionKeySet.has("heading1") ? undefined : "none" }}
-            />
-            <div
-              className="tk-sticky-format-group"
-              role="group"
-              aria-label="段落结构"
-              style={{
-                display: [
-                  "heading1",
-                  "heading2",
-                  "bulletList",
-                  "orderedList",
-                  "quote",
-                  "task",
-                ].some((key) => visibleActionKeySet.has(key))
-                  ? undefined
-                  : "none",
-              }}>
-              <MarkdownToolButton
-                actionKey="heading1"
-                label="一级标题"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("heading1")}
-                onClick={() => applyMarkdownAction("heading1")}>
-                <Heading1 className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="heading2"
-                label="二级标题"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("heading2")}
-                onClick={() => applyMarkdownAction("heading2")}>
-                <Heading2 className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="bulletList"
-                label="项目列表"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("bulletList")}
-                onClick={() => applyMarkdownAction("bulletList")}>
-                <List className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="orderedList"
-                label="编号列表"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("orderedList")}
-                onClick={() => applyMarkdownAction("orderedList")}>
-                <ListOrdered className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="quote"
-                label="引用"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("quote")}
-                onClick={() => applyMarkdownAction("quote")}>
-                <Quote className="h-4 w-4" />
-              </MarkdownToolButton>
-              <MarkdownToolButton
-                actionKey="task"
-                label="任务列表"
-                disabled={deleteRequested}
-                hidden={!visibleActionKeySet.has("task")}
-                onClick={() => applyMarkdownAction("task")}>
-                <ListChecks className="h-4 w-4" />
-              </MarkdownToolButton>
-            </div>
-            <span
-              className="tk-sticky-format-separator"
-              role="separator"
-              aria-orientation="vertical"
-              style={{ display: visibleActionKeySet.has("addImage") ? undefined : "none" }}
-            />
-            <div
-              className="tk-sticky-format-group"
-              role="group"
-              aria-label="媒体"
-              style={{ display: visibleActionKeySet.has("addImage") ? undefined : "none" }}>
-              <MarkdownToolButton
-                actionKey="addImage"
-                label="添加图片"
-                disabled={deleteRequested || imageBusy}
-                hidden={!visibleActionKeySet.has("addImage")}
-                onClick={() => imagePicker.current?.click()}>
-                <ImagePlus className="h-4 w-4" />
-              </MarkdownToolButton>
-            </div>
-            <input
-              ref={imagePicker}
-              className="hidden"
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              multiple
-              tabIndex={-1}
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? [])
-                event.currentTarget.value = ""
-                void insertImages(files)
-              }}
-            />
-            {imageBusy && imageStatusVisible && (
-              <span className="tk-sticky-image-status">正在添加图片</span>
-            )}
-          </div>
-          {!isSystemNote && (
-            <span className="tk-sticky-format-separator" role="separator" aria-orientation="vertical" />
-          )}
-          {!isSystemNote && (
-            <div className="tk-sticky-format-actions" role="group" aria-label="便签操作">
-              <button
-                className={`tk-icon-button ${showSplitView ? "tk-icon-button-active" : ""}`}
-                type="button"
-                title={showSplitView ? "关闭分栏阅读" : "分栏阅读"}
-                aria-label={showSplitView ? "关闭分栏阅读" : "分栏阅读"}
-                style={{ display: visibleActionKeySet.has("split") ? undefined : "none" }}
-                aria-pressed={showSplitView}
-                disabled={deleteRequested}
-                onClick={() => setSplitView((current) => !current)}>
-                <Columns2 className="h-4 w-4" />
-              </button>
-              <button
-                className={`tk-icon-button ${reminderActive ? "tk-icon-button-active" : ""}`}
-                type="button"
-                title={reminderActive ? formatStickyReminderTime(reminder.dueAt) : "设置提醒"}
-                aria-label={reminderActive ? "查看便签提醒" : "设置提醒"}
-                style={{ display: visibleActionKeySet.has("reminder") ? undefined : "none" }}
-                disabled={deleteRequested}
-                onClick={() => setReminderOpen((current) => !current)}>
-                <Bell className="h-4 w-4" />
-              </button>
-              <button
-                className={`tk-icon-button tk-sticky-action-overflowable ${draft.pinned ? "tk-icon-button-active" : ""}`}
-                type="button"
-                title={draft.pinned ? "取消置顶" : "置顶"}
-                aria-label={draft.pinned ? "取消置顶" : "置顶"}
-                style={{ display: visibleActionKeySet.has("pin") ? undefined : "none" }}
-                disabled={deleteRequested}
-                onClick={() => {
-                  void updateAndPersist({ pinned: !latestDraft.current.pinned })
-                }}>
-                <Pin className="h-4 w-4" />
-              </button>
-              {onToggleTile && (
-                <button
-                  className={`tk-icon-button tk-sticky-action-overflowable ${tileOpen ? "tk-icon-button-active" : ""}`}
-                  type="button"
-                  title={tileOpen ? "取消磁贴" : "钉为磁贴"}
-                  aria-label={tileOpen ? "取消便签磁贴" : "钉为便签磁贴"}
-                  aria-pressed={tileOpen}
-                  style={{ display: visibleActionKeySet.has("tile") ? undefined : "none" }}
-                  disabled={deleteRequested}
-                  onClick={() => void toggleTile()}>
-                  <StickyNoteIcon className="h-4 w-4" />
-                </button>
-              )}
-              {!compact && onOpenWindow && (
-                <button
-                  className="tk-icon-button tk-sticky-action-overflowable"
-                  type="button"
-                  title="打开小窗"
-                  aria-label="打开便签小窗"
-                  style={{ display: visibleActionKeySet.has("openWindow") ? undefined : "none" }}
-                  disabled={deleteRequested}
-                  onClick={() => {
-                    void persistIfChanged().then((saved) => {
-                      if (saved) onOpenWindow(saved)
-                    })
-                  }}>
-                  <ExternalLink className="h-4 w-4" />
-                </button>
-              )}
-              {onDelete && (
-                <button
-                  className="tk-icon-button tk-icon-button-danger tk-sticky-action-overflowable"
-                  type="button"
-                  title="删除便签"
-                  aria-label="删除便签"
-                  style={{ display: visibleActionKeySet.has("delete") ? undefined : "none" }}
-                  disabled={deleteRequested}
-                  onClick={() => setDeleteConfirmOpen(true)}>
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              )}
-              <div
-                className="tk-sticky-action-menu-container"
-                ref={moreActionsRoot}
-                onBlur={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                    setMoreActionsOpen(false)
-                  }
-                }}>
-                <button
-                  ref={moreActionsTrigger}
-                  className="tk-icon-button tk-sticky-action-overflow-trigger"
-                  type="button"
-                  title="更多工具"
-                  aria-label="更多工具"
-                  style={{ display: hasToolbarOverflow ? "inline-flex" : "none" }}
-                  aria-expanded={moreActionsOpen}
-                  disabled={deleteRequested}
-                  onClick={() => setMoreActionsOpen((current) => !current)}>
-                  <Ellipsis className="h-4 w-4" />
-                </button>
-                {moreActionsOpen && (
-                  <div
-                    className="tk-sticky-action-overflow-menu"
-                    role="group"
-                    aria-label="更多工具">
-                    {overflowMarkdownGroups.length > 0 && (
-                      <div className="tk-sticky-action-overflow-section" role="group" aria-label="正文格式">
-                        {overflowMarkdownGroups.map((group) => (
-                          <div className="tk-sticky-action-overflow-subsection" key={group.label}>
-                            <span className="tk-sticky-action-overflow-heading">{group.label}</span>
-                            {group.actions.map((action) => (
-                              <button
-                                className="tk-sticky-action-overflow-item"
-                                type="button"
-                                key={action.key}
-                                disabled={deleteRequested || (action.key === "addImage" && imageBusy)}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => {
-                                  setMoreActionsOpen(false)
-                                  action.run()
-                                }}>
-                                {action.icon}
-                                {action.label}
-                              </button>
-                            ))}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {overflowNoteActions.length > 0 && (
-                      <div className="tk-sticky-action-overflow-section" role="group" aria-label="便签操作">
-                        {overflowNoteActions.map((action) => (
-                          <button
-                            className={
-                              action.danger
-                                ? "tk-sticky-action-overflow-item tk-sticky-action-overflow-item-danger"
-                                : "tk-sticky-action-overflow-item"
-                            }
-                            type="button"
-                            key={action.key}
-                            disabled={deleteRequested}
-                            aria-pressed={action.pressed}
-                            onClick={() => {
-                              setMoreActionsOpen(false)
-                              action.run()
-                            }}>
-                            {action.icon}
-                            {action.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-          <div ref={formatToolbarMeasure} className="tk-sticky-toolbar-measure" aria-hidden="true">
-            {toolbarActions.map((action) => (
-              <div
-                className="tk-sticky-toolbar-measure-item"
-                data-toolbar-measure-item={action.key}
-                key={action.key}>
-                {action.section === "format" ? (
-                  <button className="tk-sticky-format-button" type="button" tabIndex={-1}>
-                    {action.icon}
-                  </button>
-                ) : (
-                  <button className="tk-icon-button" type="button" tabIndex={-1}>
-                    {action.icon}
-                  </button>
-                )}
-              </div>
-            ))}
-            <span
-              className="tk-sticky-image-status tk-sticky-image-status-measure"
-              data-toolbar-measure-status>
-              正在添加图片
-            </span>
-            <button
-              className="tk-icon-button tk-sticky-action-overflow-trigger"
-              type="button"
-              tabIndex={-1}
-              data-toolbar-measure-trigger
-              style={{ display: "inline-flex" }}>
-              <Ellipsis className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      )}
+      {toolbar}
       <div
         ref={editorContent}
         className={`tk-sticky-editor-content tk-sticky-view-${effectiveViewMode}${showSplitView ? " tk-sticky-editor-content-split" : ""}`}
@@ -1162,7 +700,8 @@ export function StickyNoteEditor({
             onBlur={() => {
               if (!compact) void persistIfChanged()
             }}
-            placeholder="写点临时想法、待办、代码片段或备忘..."
+            aria-label="便签正文"
+            placeholder="写下想法或待办…"
           />
         )}
         {showSplitView && (
@@ -1221,13 +760,10 @@ export function StickyNoteEditor({
       <div className="tk-sticky-editor-footer">
         <div className="tk-sticky-footer-meta">
           {!isSystemNote && (
-            <select
-              className="tk-sticky-category-select tk-sticky-footer-category-select"
-              aria-label="便签分类"
-              value={draft.category ?? ""}
-              disabled={deleteRequested}
-              onChange={(event) => {
-                const category = event.target.value
+            <>
+            <SelectMenu label="便签分类" value={draft.category??""} disabled={deleteRequested}
+              options={[{value:"",label:"未分类"},...categoryOptions.map(value=>({value,label:value}))]}
+              onChange={category=>{
                 if (onCategoryChange) {
                   void persistIfChanged().then((saved) => {
                     if (saved) void onCategoryChange(saved, category)
@@ -1235,21 +771,19 @@ export function StickyNoteEditor({
                 } else {
                   void updateAndPersist({ category })
                 }
-              }}>
-              <option value="">未分类</option>
-              {categoryOptions.map((category) => (
-                <option key={category} value={category}>
-                  {category}
-                </option>
-              ))}
-            </select>
+              }}/>
+            <ColorPicker label="便签颜色" value={draft.color??DEFAULT_STICKY_NOTE_COLOR} disabled={deleteRequested}
+              themeAction={theme.open} libraryAction={theme.library} themeLabel={theme.label}
+              options={["#eaf4ff","#fff3cd","#def5e6","#ffe6ec","#eee7ff","#e8edf3"].map((color,i)=>({value:color,color,label:["浅蓝","淡黄","薄荷","浅粉","淡紫","雾灰"][i]}))}
+              onChange={color=>{ theme.reset(); void updateAndPersist({color}) }}/>
+            </>
           )}
           {!isSystemNote && (
             <span className="tk-sticky-save-state" data-state={saveState} aria-live="polite">
-              {saveStateLabel}
+              {imageBusy ? "正在添加图片…" : saveStateLabel}
             </span>
           )}
-          {!isSystemNote && <span>{draft.content.trim().length} 字符</span>}
+          {!isSystemNote && draft.content.trim().length > 0 && <span className="tk-sticky-character-count">{draft.content.trim().length} 字符</span>}
           {!isSystemNote && taskProgress.total > 0 && (
             <span>{taskProgress.completed}/{taskProgress.total} 项完成</span>
           )}
@@ -1262,7 +796,7 @@ export function StickyNoteEditor({
             </span>
           )}
         </div>
-        <span>更新于 {formatStickyNoteTime(note.updatedAt)}</span>
+        <span className="tk-sticky-updated">更新于 {formatStickyNoteTime(note.updatedAt)}</span>
       </div>
       {error && (
         <FeedbackLog
@@ -1295,9 +829,14 @@ export function StickyNoteEditor({
         }}
       />}
     </article>
+    </TooltipScope>
   )
 
   async function setReminder(dueAt: Date) {
+    if (dueAt <= new Date()) {
+      setError("请选择晚于当前时间的提醒")
+      return
+    }
     await runReminderAction(() => setStickyNoteReminder(note.id, dueAt.toISOString()))
     setReminderOpen(false)
   }
@@ -1329,40 +868,6 @@ export function StickyNoteEditor({
       setError(stickyNoteErrorMessage(err))
     }
   }
-}
-
-function MarkdownToolButton({
-  actionKey,
-  label,
-  disabled,
-  hidden = false,
-  onClick,
-  children,
-}: {
-  actionKey: string
-  label: string
-  disabled: boolean
-  hidden?: boolean
-  onClick: () => void
-  children: ReactNode
-}) {
-  return (
-    <button
-      className={
-        hidden
-          ? "tk-sticky-format-button tk-sticky-toolbar-button-hidden"
-          : "tk-sticky-format-button"
-      }
-      data-toolbar-action-key={actionKey}
-      type="button"
-      title={label}
-      aria-label={label}
-      disabled={disabled}
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={onClick}>
-      {children}
-    </button>
-  )
 }
 
 function getImageFiles(dataTransfer: DataTransfer): File[] {
@@ -1397,7 +902,7 @@ function noteToDraft(note: StickyNote): StickyNoteDraft {
     revision: note.revision,
     title: note.title,
     content: note.content,
-    color: DEFAULT_STICKY_NOTE_COLOR,
+    color: note.color ?? DEFAULT_STICKY_NOTE_COLOR,
     pinned: note.pinned,
     category: note.category,
     viewMode: "edit",

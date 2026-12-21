@@ -1,10 +1,11 @@
 import { RefreshCw } from "lucide-react"
 
-import { Button, Checkbox, TextField } from "../../components/primitives"
+import { Button, Switch, TextField } from "../../components"
 import type { KnowledgeConfig, KnowledgeStats } from "../../types"
 
 export function KnowledgeConfigPanel({
   config,
+  onSettings,
   pathText,
   stats,
   autoRerankReady,
@@ -16,6 +17,7 @@ export function KnowledgeConfigPanel({
   onSyncAll,
 }: {
   config: KnowledgeConfig
+  onSettings: () => void
   pathText: string
   stats: KnowledgeStats | null
   autoRerankReady: boolean
@@ -35,7 +37,7 @@ export function KnowledgeConfigPanel({
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <span className="tk-badge">{config.enabled ? "索引启用" : "索引关闭"}</span>
-          <span className="tk-badge">{config.embedding.enabled ? "语义检索" : "FTS"}</span>
+          <span className="tk-badge">{config.embedding.enabled ? "语义检索" : "关键词检索"}</span>
           <span className="tk-badge">{autoRerankReady ? "重排已启用" : "未重排"}</span>
         </div>
       </div>
@@ -46,7 +48,7 @@ export function KnowledgeConfigPanel({
               <h3 className="text-sm font-semibold text-slate-950">同步来源</h3>
               <p className="mt-1 text-xs text-muted-foreground">笔记来源</p>
             </div>
-            <Checkbox
+            <Switch
               label="启用知识库索引"
               checked={config.enabled}
               onChange={(checked) => onConfigChange({ ...config, enabled: checked })}
@@ -76,28 +78,8 @@ export function KnowledgeConfigPanel({
               <h3 className="text-sm font-semibold text-slate-950">向量检索</h3>
               <p className="mt-1 text-xs text-muted-foreground">语义召回与重排</p>
             </div>
-            <Checkbox
-              label="启用语义检索"
-              checked={config.embedding.enabled}
-              onChange={(checked) =>
-                onConfigChange({
-                  ...config,
-                  embedding: { ...config.embedding, enabled: checked },
-                })
-              }
-            />
-            <TextField
-              label="API Key"
-              type="password"
-              value={config.embedding.apiKey}
-              onChange={(value) =>
-                onConfigChange({
-                  ...config,
-                  embedding: { ...config.embedding, apiKey: value },
-                })
-              }
-              placeholder="sk-..."
-            />
+            <p className="text-sm text-muted-foreground">语义检索与重排使用硅基流动，在设置中统一管理。</p>
+            <Button variant="secondary" onClick={onSettings}>模型与服务设置</Button>
             {stats?.vectorMessage && <div className="tk-muted-box">{stats.vectorMessage}</div>}
           </section>
         </div>

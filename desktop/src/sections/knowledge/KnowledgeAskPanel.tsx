@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
-import { Copy, Sparkles } from "lucide-react"
+import { Copy } from "lucide-react"
+import { AiMark } from "../../components/AiMark"
 
 import { Button } from "../../components/primitives"
 import type { KnowledgeAskResponse } from "../../types"
@@ -44,12 +45,9 @@ export function KnowledgeAskPanel({
 
   return (
     <section className="tk-panel">
-      <div className="tk-panel-header">
-        <h2 className="tk-panel-title">知识库问答</h2>
-        <span className="tk-badge">{askResult?.sourceMode ?? "RAG"}</span>
-      </div>
+
       <div className="tk-panel-body space-y-4">
-        <textarea
+        <textarea aria-label="向知识库提问"
           className="tk-textarea"
           value={question}
           onChange={(event) => onQuestionChange(event.target.value)}
@@ -57,7 +55,7 @@ export function KnowledgeAskPanel({
         />
         <div className="flex flex-wrap gap-2">
           <Button onClick={onAsk} disabled={asking || !question.trim()}>
-            <Sparkles className="h-4 w-4" />
+            <AiMark />
             {asking ? "思考中..." : "提问"}
           </Button>
           <Button variant="secondary" onClick={onCopyAnswer} disabled={!askResult?.answer}>

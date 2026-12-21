@@ -1,12 +1,12 @@
 {
   "name": "tabkeep-desktop",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "dev:eval": "vite --host 127.0.0.1 --port 5175 --open /eval.html",
-    "dev:news-reader": "vite --config vite.news-reader.config.ts",
+    "dev": "vite --config vite.config.ts",
+    "dev:eval": "vite --host 127.0.0.1 --port 38475 --open /eval.html",
+    "dev:news-reader": "vite --config vite.config.ts --open /news-reader/",
     "build:news-reader": "vite build --config vite.news-reader.config.ts",
     "build": "tsc -b && vite build && pnpm build:news-reader",
     "preview": "vite preview",

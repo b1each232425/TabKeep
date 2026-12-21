@@ -12,7 +12,6 @@ export const DEFAULT_MODEL_CONFIG: ModelConfig = {
   model: "Qwen/Qwen3.5-4B",
   baseURL: "https://api.siliconflow.cn/v1",
   apiKey: "",
-  enableThinking: false,
 }
 
 export const DEFAULT_NOTE_ADAPTER: NoteAdapterConfig = {
@@ -20,10 +19,7 @@ export const DEFAULT_NOTE_ADAPTER: NoteAdapterConfig = {
 }
 
 export const DEFAULT_OCR_CONFIG: OcrConfig = {
-  provider: "paddleocr_json",
-  paddleExePath: "",
-  paddleModelsPath: "",
-  paddleConfigPath: "",
+  provider: "paddleocr_v6",
   paddleMinScore: 0.45,
   preprocessEnabled: true,
   preprocessScale: 2,
@@ -47,8 +43,8 @@ export const DEFAULT_REGION_BOX_CONFIG: RegionBoxConfig = {
   translationDisplayMode: "both",
   panelX: null,
   panelY: null,
-  panelWidth: 420,
-  panelHeight: 150,
+  panelWidth: 480,
+  panelHeight: 264,
 }
 
 export const DEFAULT_TRANSLATE_PROVIDER_CONFIG: TranslateProviderConfig = {

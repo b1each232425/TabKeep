@@ -7,6 +7,7 @@ class MangaOcrRegionRequest(BaseModel):
     """One image-space region to recognize with MangaOCR."""
 
     id: str
+    confidence: float | None = None
     x: float
     y: float
     width: float
@@ -14,10 +15,11 @@ class MangaOcrRegionRequest(BaseModel):
 
 
 class MangaOcrRequest(BaseModel):
-    """A source image and PaddleOCR-detected regions."""
+    """A source image and detected regions."""
 
     image_base64: str = Field(alias="imageBase64")
     regions: list[MangaOcrRegionRequest]
+    vision: bool = False
 
 
 class MangaOcrRegionResult(BaseModel):

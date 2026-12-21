@@ -228,7 +228,10 @@ class RgbBenchmarkTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        stale = rgb_benchmark.get_status()
+        # 产品固定向量模型，传入任意名称仍会被规范化。模拟下一版切换实际供应模型。
+        self.assertTrue(rgb_benchmark.get_status().vectorAvailable)
+        with patch("schemas.knowledge.DEFAULT_EMBEDDING_MODEL", "different-embedding-space"):
+            stale = rgb_benchmark.get_status()
         self.assertFalse(stale.vectorAvailable)
         self.assertIn("配置已变化", stale.warning or "")
 

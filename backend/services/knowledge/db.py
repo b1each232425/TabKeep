@@ -90,6 +90,12 @@ def init_db() -> None:
     with connection() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS knowledge_jobs(
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                revision TEXT NOT NULL, attempts INTEGER DEFAULT 0, due REAL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS knowledge_progress(
+                key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
             CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,
                 source_type TEXT NOT NULL,
@@ -347,10 +353,11 @@ def upsert_document(
     url: str | None = None,
     path: str | None = None,
     note_id: str | None = None,
+    entry_key: str | None = None,
 ) -> tuple[IndexResult, list[IndexedChunk]]:
     init_db()
     now = now_iso()
-    source_key = note_id or path or url or title
+    source_key = entry_key or note_id or path or url or title
     document_id = make_document_id(source_type, source_key)
     content_hash = sha1_text(content)
     content_bytes = len(content.encode("utf-8"))
@@ -799,6 +806,32 @@ def prune_sync_runs(conn: sqlite3.Connection, retention_limit: int = SYNC_LOG_RE
         """,
         (safe_limit,),
     )
+
+
+def find_local_notes(query: str) -> list[dict[str, str]]:
+    """标题优先，再从本机全文索引补齐匹配的笔记。"""
+    init_db()
+    with connection() as conn:
+        rows = conn.execute(
+            """SELECT id, title FROM documents WHERE paragraph_count > 0
+               AND instr(lower(title), lower(?)) > 0 ORDER BY updated_at DESC LIMIT 200""",
+            (query,),
+        ).fetchall()
+    titles = {row["id"]: row["title"] for row in rows}
+    if len(titles) < 200:
+        for hit in search_fts(query, 50):
+            titles.setdefault(hit.documentId, hit.title)
+            if len(titles) >= 200:
+                break
+    if not titles:
+        return []
+    with connection() as conn:
+        metadata = {r["id"]: r for r in conn.execute(
+            "SELECT id,url,content_hash,source_type FROM documents WHERE id IN (" +
+            ",".join("?" for _ in titles) + ")", tuple(titles))}
+    return [{"id": key, "title": title, "url": metadata[key]["url"] or "",
+             "hash": metadata[key]["content_hash"], "kind": metadata[key]["source_type"]}
+            for key, title in titles.items() if key in metadata]
 
 
 def search_fts(query: str, limit: int) -> list[KnowledgeCitation]:

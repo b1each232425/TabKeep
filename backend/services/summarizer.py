@@ -285,6 +285,7 @@ async def summarize_content(
     url: str,
     content: str,
     template: SummaryTemplateOptions | None = None,
+    guidance: str = "",
 ) -> tuple[str, str]:
     """
     端到端跑一次摘录:
@@ -294,7 +295,10 @@ async def summarize_content(
     返回 (cleaned_markdown, raw_response)。
     """
     template = template or SummaryTemplateOptions()
-    raw = await chat_completion(cfg, build_messages(title, url, content, template))
+    messages = build_messages(title, url, content, template)
+    if guidance:
+        messages[0]["content"] += "\n遵循原有模板和篇幅，仅在原文有依据时优先提炼以下内容。" + guidance
+    raw = await chat_completion(cfg, messages)
     md = parse_summary_markdown(raw, template, title=title, url=url)
     logger.info(f"摘要生成 ok title={title!r} md_chars={len(md)}")
     return md, raw

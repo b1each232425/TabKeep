@@ -1,0 +1,96 @@
+.tk-graph-space {
+  --map-height: clamp(390px, calc(100vh - 264px), 920px);
+}
+.tk-graph-space .tk-center-select {
+  max-width: min(228px, 100%);
+}
+.tk-map-grid,
+.tk-graph-stage,
+.tk-graph-info {
+  height: var(--map-height);
+  min-width: 0;
+}
+.tk-graph-info,
+.tk-topic-details {
+  border-radius: var(--ui-panel-radius);
+  border: 1px solid var(--ui-line);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.tk-map-grid:not(.tk-map-wide) {
+  grid-template-columns: minmax(0, 1fr) 8px clamp(255px, calc(100% - var(--tk-pane-size) - 8px), 58%);
+}
+.tk-map-grid.tk-map-wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+.tk-map-wide > .tk-divider {
+  display: none;
+}
+.tk-graph-stage {
+  container: canvas / inline-size;
+}
+.tk-graph-stage .react-flow__minimap {
+  width: 124px;
+  height: 84px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius);
+  overflow: hidden;
+}
+@container canvas (max-width: 680px) {
+  .tk-graph-stage .react-flow__minimap {
+    display: none;
+  }
+  .tk-graph-stage .react-flow__panel.top.left {
+    max-width: calc(100% - 32px);
+  }
+}
+.tk-topic-grid {
+  height: clamp(400px, calc(100vh - 220px), 940px);
+  grid-template-columns: clamp(232px, var(--tk-pane-size), 50%) 8px minmax(0, 1fr);
+}
+.tk-topic-list {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 2px;
+}
+.tk-topic-list .tk-detail-choice {
+  grid-template-columns: minmax(0, 1fr);
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+.tk-topic-list .tk-detail-choice > div > span {
+  max-width: 100%;
+}
+.tk-topic-details {
+  padding: 16px;
+}
+.tk-topic-details h3,
+.tk-graph-info h3 {
+  overflow-wrap: anywhere;
+}
+@container workspace (max-width:670px) {
+  .tk-map-grid,
+  .tk-topic-grid,
+  .tk-map-grid:not(.tk-map-wide) {
+    height: auto;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .tk-map-grid > .tk-divider,
+  .tk-topic-grid > .tk-divider {
+    display: none;
+  }
+  .tk-topic-list {
+    max-height: 210px;
+  }
+  .tk-graph-info,
+  .tk-topic-details {
+    height: auto;
+    max-height: 450px;
+  }
+}

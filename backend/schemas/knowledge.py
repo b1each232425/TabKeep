@@ -14,10 +14,8 @@ class EmbeddingConfig(BaseModel):
 
     @model_validator(mode="after")
     def fill_default_provider(self) -> "EmbeddingConfig":
-        if not self.baseURL.strip():
-            self.baseURL = DEFAULT_EMBEDDING_BASE_URL
-        if not self.model.strip():
-            self.model = DEFAULT_EMBEDDING_MODEL
+        self.baseURL = DEFAULT_EMBEDDING_BASE_URL
+        self.model = DEFAULT_EMBEDDING_MODEL
         return self
 
 

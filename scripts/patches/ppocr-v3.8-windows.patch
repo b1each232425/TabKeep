@@ -1,0 +1,88 @@
+diff --git a/deploy/cpp_infer/src/common/image_batch_sampler.cc b/deploy/cpp_infer/src/common/image_batch_sampler.cc
+index 6f83dd6..e352c9f 100644
+--- a/deploy/cpp_infer/src/common/image_batch_sampler.cc
++++ b/deploy/cpp_infer/src/common/image_batch_sampler.cc
+@@ -14,7 +14,6 @@
+ 
+ #include "image_batch_sampler.h"
+ 
+-#include <dirent.h>
+ #include <sys/stat.h>
+ 
+ #include <algorithm>
+diff --git a/deploy/cpp_infer/src/utils/utility.cc b/deploy/cpp_infer/src/utils/utility.cc
+index 4439c47..b7fe9ba 100644
+--- a/deploy/cpp_infer/src/utils/utility.cc
++++ b/deploy/cpp_infer/src/utils/utility.cc
+@@ -14,7 +14,13 @@
+ 
+ #include "utility.h"
+ 
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <Windows.h>
++#else
+ #include <dirent.h>
++#endif
+ #include <sys/stat.h>
+ 
+ #include <regex>
+@@ -256,11 +262,49 @@ bool Utility::IsDirectory(const std::string &path) {
+   if (stat(path.c_str(), &path_stat) != 0) {
+     return false;
+   }
++#ifdef _WIN32
++  return (path_stat.st_mode & _S_IFDIR) != 0;
++#else
+   return S_ISDIR(path_stat.st_mode);
++#endif
+ }
+ 
+ void Utility::GetFilesRecursive(const std::string &dir_path,
+                                 std::vector<std::string> &file_list) {
++#ifdef _WIN32
++  std::string search_path = dir_path;
++  if (!search_path.empty() && search_path.back() != '\\' &&
++      search_path.back() != '/') {
++    search_path += '\\';
++  }
++  search_path += '*';
++  WIN32_FIND_DATAA entry_data;
++  HANDLE handle = FindFirstFileA(search_path.c_str(), &entry_data);
++  if (handle == INVALID_HANDLE_VALUE) {
++    return;
++  }
++
++  do {
++    std::string name = entry_data.cFileName;
++    if (name == "." || name == "..") {
++      continue;
++    }
++
++    std::string full_path = dir_path;
++    if (!full_path.empty() && full_path.back() != PATH_SEPARATOR &&
++        full_path.back() != '/' && full_path.back() != '\\') {
++      full_path += PATH_SEPARATOR;
++    }
++    full_path += name;
++    if ((entry_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++      Utility::GetFilesRecursive(full_path, file_list);
++    } else if (IsImageFile(full_path)) {
++      file_list.push_back(full_path);
++    }
++  } while (FindNextFileA(handle, &entry_data));
++
++  FindClose(handle);
++#else
+   DIR *dir = opendir(dir_path.c_str());
+   if (dir == NULL) {
+     return;
+@@ -288,6 +332,7 @@ void Utility::GetFilesRecursive(const std::string &dir_path,
+   }
+ 
+   closedir(dir);
++#endif
+ }
+ 
+ bool Utility::IsImageFile(const std::string &file_path) {

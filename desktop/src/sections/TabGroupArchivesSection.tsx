@@ -6,17 +6,23 @@ import {
   getTabGroupCommandStatus,
   listTabGroupArchives,
   restoreTabGroupArchive,
+  stashTabGroupArchive,
 } from "../api"
-import { Button, ConfirmDialog, Notice } from "../components/primitives"
-import type {
-  TabGroupArchive,
-  TabGroupBrowserStatus,
-  TabGroupColor,
-  TabGroupRestoreTarget,
-} from "../types"
+import {
+  Button,
+  ConfirmDialog,
+  Notice,
+  FilterBar,
+  SearchBox,
+  SelectMenu,
+  Skeleton,
+  EmptyState,
+  Disclosure,
+} from "../components"
+import type { TabGroupArchive, TabGroupBrowserStatus, TabGroupColor, TabGroupRestoreTarget } from "../types"
 
-const RESTORE_STATUS_POLL_INTERVAL_MS = 500
-const RESTORE_STATUS_TIMEOUT_MS = 20_000
+const TAB_GROUP_COMMAND_STATUS_POLL_INTERVAL_MS = 500
+const TAB_GROUP_COMMAND_STATUS_TIMEOUT_MS = 20_000
 
 const COLOR_CLASS: Record<TabGroupColor, string> = {
   grey: "bg-slate-400",
@@ -68,12 +74,36 @@ export function TabGroupArchivesSection() {
     setError("")
     try {
       const { commandId } = await restoreTabGroupArchive(archive.id, target)
-      const result = await waitForRestoreCommand(commandId)
+      const result = await waitForTabGroupCommand(commandId)
       if (result === "completed") {
-        setStatus(`“${archive.title}”已恢复到浏览器。`)
+        setStatus(
+          target === "current"
+            ? `“${archive.title}”已恢复到当前窗口。`
+            : `“${archive.title}”已恢复到新窗口。`,
+        )
       } else {
         setStatus(`“${archive.title}”的恢复仍在等待浏览器确认；稍后刷新可查看状态。`)
       }
+      window.setTimeout(() => void refresh(), 500)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyId("")
+    }
+  }
+
+  const stash = async (archive: TabGroupArchive) => {
+    setBusyId(archive.id)
+    setStatus("")
+    setError("")
+    try {
+      const { commandId } = await stashTabGroupArchive(archive.id)
+      const result = await waitForTabGroupCommand(commandId)
+      setStatus(
+        result === "completed"
+          ? `“${archive.title}”已收纳；归档保留，可随时恢复。`
+          : `“${archive.title}”的收纳仍在等待浏览器确认；稍后刷新可查看状态。`,
+      )
       window.setTimeout(() => void refresh(), 500)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -89,7 +119,7 @@ export function TabGroupArchivesSection() {
     setError("")
     try {
       const result = await deleteTabGroupArchive(archive.id)
-      setArchives((items) => items.filter((item) => item.id !== archive.id))
+      await refresh()
       setDeleteCandidate(null)
       setStatus(
         result.status === "queued"
@@ -106,56 +136,109 @@ export function TabGroupArchivesSection() {
       setBusyId("")
     }
   }
-
+  const [query, setQuery] = useState("")
+  const [source, setSource] = useState("")
+  const term = query.trim().toLowerCase()
+  const [selected, setSelected] = useState<Record<string, string>>({})
+  const results = archives.map(group => [group, ...(group.variants ?? [])].filter(
+    (group) =>
+      (!source || group.browser === source) &&
+      (!term ||
+        (group.title || "未命名标签组").toLowerCase().includes(term) ||
+        group.tabs.some(
+          (tab) => (tab.title || "").toLowerCase().includes(term) || tab.url.toLowerCase().includes(term),
+        )),
+  )).filter(group => group.length)
   return (
-    <div className="space-y-5">
-      <header className="tk-topbar">
-        <div>
-          <h1 className="tk-page-title">标签归档</h1>
-          <p className="tk-page-subtitle">持久保存 Chrome 和 Edge 的原生标签组</p>
-        </div>
-        <Button variant="secondary" onClick={() => void refresh()} disabled={refreshing}>
-          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-          刷新
-        </Button>
-      </header>
-
-      <Notice>
-        归档保存标签组名称、颜色、折叠状态及网页标题和地址，不保存网页正文、滚动位置或表单状态。浏览器中关闭标签组后，归档仍会保留；恢复时会重新加载网页。
-      </Notice>
+    <div className="space-y-3">
+      <h1 className="sr-only">标签归档</h1>
+      <FilterBar
+        label="归档筛选"
+        filters={
+          <>
+            <SelectMenu
+              label="来源浏览器"
+              value={source}
+              onChange={setSource}
+              options={[
+                { value: "", label: "全部浏览器" },
+                { value: "edge", label: "Edge" },
+                { value: "chrome", label: "Chrome" },
+              ]}
+            />
+            <Button variant="secondary" onClick={() => void refresh()} disabled={refreshing}>
+              <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </Button>
+          </>
+        }
+      >
+        <SearchBox
+          label="搜索归档"
+          value={query}
+          onChange={setQuery}
+          placeholder="搜索标签组、网页标题或网址"
+        />
+      </FilterBar>
       {status && <Notice tone="success">{status}</Notice>}
       {error && <Notice tone="warning">{error}</Notice>}
 
-      <section className="tk-panel">
-        <div className="tk-panel-header">
-          <div>
-            <h2 className="tk-panel-title">已保存的标签组</h2>
-          </div>
-          <span className="tk-badge">{archives.length} 组</span>
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <h2 className="tk-panel-title">
+            已保存的标签组
+            {!loading && <span className="ml-2 text-xs font-normal text-slate-500">{results.length} 组</span>}
+          </h2>
+          <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer">收纳与恢复说明</summary>
+            <p className="mt-2 leading-5">
+              恢复整组时，普通网页默认切换到标签后才加载，可在「设置 → 标签页恢复」中调整。浏览器设置页和本地文件会直接打开。本地文件仅保存路径，恢复时需允许扩展访问文件网址。表单和滚动位置不会保存。删除归档也会关闭原标签组。
+            </p>
+          </details>
         </div>
-        <div className="tk-panel-body space-y-3">
+        <div className="space-y-3">
           {loading ? (
-            <p className="text-sm text-muted-foreground">正在读取本机归档…</p>
-          ) : archives.length === 0 ? (
-            <div className="flex items-start gap-3 rounded-md border border-dashed border-border p-4">
-              <Archive className="mt-0.5 h-5 w-5 text-muted-foreground" />
-              <div>
-                <p className="text-sm font-medium text-foreground">还没有标签归档</p>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {emptyArchiveMessage(browsers)}
-                </p>
-              </div>
-            </div>
+            <Skeleton label="正在读取本机归档" />
+          ) : error && !archives.length ? null : !archives.length ? (
+            <EmptyState title="还没有标签归档" description={emptyArchiveMessage(browsers)} />
+          ) : !results.length ? (
+            <EmptyState
+              title="没有匹配的标签组"
+              action={
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setSource("")
+                    setQuery("")
+                  }}
+                >
+                  清除筛选
+                </Button>
+              }
+            />
           ) : (
-            archives.map((archive) => (
+            results.map(groups => {
+              const key = groups[0].browser + ":" + groups[0].title
+              const archive = groups.find(g => g.id === selected[key]) ?? groups[0]
+              return <div key={groups[0].id} className="space-y-2">
+              {groups.length > 1 && <SelectMenu
+                label="同名归档"
+                value={archive.id}
+                onChange={id => setSelected(prev => ({ ...prev, [key]: id }))}
+                options={groups.map(g => ({
+                  value: g.id,
+                  label: `${g.isOpen ? "浏览器中" : "已收纳"} · ${formatArchiveTime(g.updatedAt)} · ${g.tabs.length} 页 · ${g.tabs[0]?.title || g.title} · ${g.id.slice(0, 5)}`
+                }))}
+              />}
               <ArchiveCard
-                key={archive.id}
                 archive={archive}
                 busy={busyId === archive.id}
                 onRestore={(target) => void restore(archive, target)}
+                onStash={() => void stash(archive)}
                 onDelete={() => setDeleteCandidate(archive)}
               />
-            ))
+              </div>
+            })
           )}
         </div>
       </section>
@@ -165,9 +248,10 @@ export function TabGroupArchivesSection() {
         title="删除标签归档？"
         description={
           <>
-            <span className="font-medium">“{deleteCandidate?.title}”</span> 将从本机归档中删除；如果来源浏览器中仍有这个组，也会关闭其中的标签页。
-            {!deleteCandidate?.browserOnline && " 来源浏览器离线时，关闭操作会等它重新连接后执行。"}
-            {" 如果浏览器在重连前重启，TabKeep 会按来源浏览器、组名、颜色和标签 URL 尝试唯一关联；存在多个相同候选组时不会自动关闭，相关组会保留为独立归档。"}
+            将删除<span className="font-medium">“{deleteCandidate?.title}”</span>的归档。
+            {deleteCandidate?.browserOnline
+              ? "如果这组标签页还开着，也会一并关闭。"
+              : "浏览器重新连接后，会尝试关闭这组标签页。"}
           </>
         }
         confirmLabel="删除并关闭标签组"
@@ -179,14 +263,14 @@ export function TabGroupArchivesSection() {
   )
 }
 
-async function waitForRestoreCommand(commandId: string): Promise<"completed" | "pending"> {
-  const deadline = Date.now() + RESTORE_STATUS_TIMEOUT_MS
+async function waitForTabGroupCommand(commandId: string): Promise<"completed" | "pending"> {
+  const deadline = Date.now() + TAB_GROUP_COMMAND_STATUS_TIMEOUT_MS
   while (Date.now() < deadline) {
     const result = await getTabGroupCommandStatus(commandId)
     if (result.status === "completed") return "completed"
-    if (result.status === "cancelled") throw new Error("恢复命令已取消。")
-    if (result.error) throw new Error(`浏览器恢复失败：${result.error}`)
-    await new Promise((resolve) => window.setTimeout(resolve, RESTORE_STATUS_POLL_INTERVAL_MS))
+    if (result.status === "cancelled") throw new Error("标签组操作已取消。")
+    if (result.error) throw new Error(`浏览器操作失败：${result.error}`)
+    await new Promise((resolve) => window.setTimeout(resolve, TAB_GROUP_COMMAND_STATUS_POLL_INTERVAL_MS))
   }
   return "pending"
 }
@@ -216,24 +300,31 @@ function ArchiveCard({
   archive,
   busy,
   onRestore,
+  onStash,
   onDelete,
 }: {
   archive: TabGroupArchive
   busy: boolean
   onRestore: (target: TabGroupRestoreTarget) => void
+  onStash: () => void
   onDelete: () => void
 }) {
   const browserLabel = archive.browser === "edge" ? "Microsoft Edge" : "Google Chrome"
   const state = !archive.browserOnline
-    ? archive.isOpen ? "浏览器离线 · 状态未知" : "浏览器离线"
+    ? archive.isOpen
+      ? "浏览器离线 · 状态未知"
+      : "浏览器离线"
     : !archive.browserReady
       ? "浏览器正在同步"
-      : archive.isOpen ? "浏览器中" : "已归档"
-  const stateTone = archive.browserOnline && archive.browserReady && archive.isOpen
-    ? "text-emerald-700 bg-emerald-50"
-    : archive.browserOnline && archive.browserReady
-      ? "text-slate-600 bg-slate-100"
-      : "text-amber-800 bg-amber-50"
+      : archive.isOpen
+        ? "浏览器中"
+        : "已归档"
+  const stateTone =
+    archive.browserOnline && archive.browserReady && archive.isOpen
+      ? "text-emerald-700 bg-emerald-50"
+      : archive.browserOnline && archive.browserReady
+        ? "text-slate-600 bg-slate-100"
+        : "text-amber-800 bg-amber-50"
   const restoreBlockedReason = !archive.browserOnline
     ? "来源浏览器连接后才能恢复"
     : !archive.browserReady
@@ -241,7 +332,7 @@ function ArchiveCard({
       : undefined
 
   return (
-    <article className="rounded-lg border border-border bg-white/75 p-4 shadow-sm">
+    <article className="rounded-[10px] border border-border bg-white p-4">
       <div className="flex flex-wrap items-start gap-3">
         <span className={`mt-1 h-3 w-3 shrink-0 rounded-full ${COLOR_CLASS[archive.color]}`} />
         <div className="min-w-0 flex-1">
@@ -252,53 +343,82 @@ function ArchiveCard({
             <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${stateTone}`}>{state}</span>
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1"><Monitor className="h-3.5 w-3.5" />{browserLabel}</span>
+            <span className="inline-flex items-center gap-1">
+              <Monitor className="h-3.5 w-3.5" />
+              {browserLabel}
+            </span>
             <span>{archive.tabs.length} 个网页</span>
             <span>更新于 {formatArchiveTime(archive.updatedAt)}</span>
           </div>
         </div>
       </div>
 
-      <div className="mt-3 space-y-1.5 border-l-2 border-border pl-4">
-        {archive.tabs.slice(0, 5).map((tab, index) => (
-          <div key={`${tab.url}-${index}`} className="flex min-w-0 items-center gap-2 text-sm">
-            <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate text-slate-700">{tab.title || displayHost(tab.url)}</span>
-            <span className="hidden max-w-[35%] truncate text-xs text-muted-foreground sm:block">
-              {displayHost(tab.url)}
-            </span>
-          </div>
-        ))}
-        {archive.tabs.length > 5 && (
-          <p className="text-xs text-muted-foreground">以及另外 {archive.tabs.length - 5} 个网页</p>
-        )}
-      </div>
-
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+      <Disclosure title="查看网页" className="ml-6 mt-2">
+        <div
+          className="mt-3 max-h-64 space-y-2 overflow-y-auto overscroll-y-contain pr-2 pl-6"
+          role="list"
+          aria-label={`${archive.title || "未命名标签组"}中的网页`}
+          tabIndex={0}
+        >
+          {archive.tabs.map((tab, index) => (
+            <div
+              key={`${tab.url}-${index}`}
+              role="listitem"
+              className="flex min-w-0 items-center gap-2 text-sm"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate text-slate-700">
+                {tab.title || displayHost(tab.url)}
+              </span>
+              <span className="hidden max-w-[35%] truncate text-xs text-muted-foreground sm:block">
+                {displayHost(tab.url)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </Disclosure>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
         <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-          <CircleHelp className="h-3.5 w-3.5" />{archive.collapsed ? "折叠状态已保存" : "展开状态已保存"}
+          <CircleHelp className="h-3.5 w-3.5" />
+          {archive.collapsed ? "折叠状态已保存" : "展开状态已保存"}
         </span>
         <div className="flex flex-wrap gap-2">
+          {archive.isOpen && (
+            <Button
+              variant="secondary"
+              onClick={onStash}
+              disabled={busy || Boolean(restoreBlockedReason)}
+              title={restoreBlockedReason}
+            >
+              <Archive className="h-4 w-4" />
+              收纳并关闭
+            </Button>
+          )}
           <Button
             variant="secondary"
             onClick={() => onRestore("current")}
             disabled={busy || Boolean(restoreBlockedReason)}
-            title={restoreBlockedReason}>
-            <RotateCcw className="h-4 w-4" />当前窗口
+            title={restoreBlockedReason ?? "优先复用已打开的同地址网页；缺失的网页会重新打开"}
+          >
+            <RotateCcw className="h-4 w-4" />
+            恢复到当前窗口
           </Button>
           <Button
             variant="secondary"
             onClick={() => onRestore("new")}
             disabled={busy || Boolean(restoreBlockedReason)}
-            title={restoreBlockedReason}>
-            新窗口
+            title={restoreBlockedReason}
+          >
+            恢复到新窗口
           </Button>
           <Button
             variant="ghost"
             className="text-red-700 hover:bg-red-50 hover:text-red-800"
             onClick={onDelete}
-            disabled={busy}>
-            <Trash2 className="h-4 w-4" />删除
+            disabled={busy}
+          >
+            <Trash2 className="h-4 w-4" />
+            删除
           </Button>
         </div>
       </div>
@@ -307,6 +427,7 @@ function ArchiveCard({
 }
 
 function displayHost(value: string): string {
+  if (value.startsWith("file:")) return "本地文件"
   try {
     return new URL(value).host
   } catch {

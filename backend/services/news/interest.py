@@ -18,11 +18,20 @@ import jieba
 from schemas.config import ModelConfig
 from services import llm, storage
 from services.knowledge.embeddings import embedding_config_ready
-from services.news import browser_history, db, semantic
-from services.news.url_utils import canonicalize_url
+from services.news import browser_history, clusters, db, outcomes, personalization, semantic
+from services.news.url_utils import article_text, canonicalize_url, readable_text
 
 
-ALGORITHM_VERSION = "local-keywords-v5"
+ALGORITHM_VERSION = "continuous-v18"
+_HISTORY_DAILY_LIMIT = 12
+_HISTORY_REPEAT_WINDOW = timedelta(minutes=30)
+_HISTORY_UTILITY_PATH = re.compile(
+    r"^/(?:login|signin|sign-in|register|auth|oauth2?|admin|dashboard|search|settings)(?:/|$)", re.I
+)
+_HISTORY_UTILITY_TITLE = re.compile(r"^(?:登录|统一身份认证|管理后台|后台管理|搜索结果|首页)(?:$|[\s|·_-])")
+_VOTES = {"like", "not_interested", "clear_feedback"}
+_READ_LEVELS = {"reader_select": 1, "reader_read": 2, "reader_deep_read": 3}
+_READ_EVENTS = {"open_original", "reader_read", "reader_deep_read"}
 PROFILE_WINDOW_DAYS = 90
 _FEEDBACK_BODY_CHAR_LIMIT = 5_000
 _RECOMMENDATION_BODY_CHAR_LIMIT = 5_000
@@ -53,22 +62,56 @@ _HISTORY_SITE_TITLE_ALIASES = {
 }
 _STOP_WORDS = {
     "一个", "一些", "什么", "怎么", "为什么", "今天", "昨天", "现在", "终于", "以及",
+    "一下", "一样", "一直", "一起", "第一", "还有", "一下子", "最近", "看看", "之前", "以后",
     "这是", "那个", "这个", "我们", "他们", "如果", "因为", "可以", "已经", "还是",
     "没有", "不是", "自己", "大家", "关于", "进行", "分享", "最新", "新闻", "资讯",
     "开始", "继续", "目前", "之后", "此前", "其中", "情况", "方面", "相关", "表示",
     "认为", "发生", "使用", "看到", "觉得", "内容", "问题", "时候", "部分",
+    "真的", "选择", "有没有", "如何", "哪些", "可能", "其实", "需要", "知道", "就是", "感觉",
     "the", "and", "for", "with", "from", "this", "that", "have", "your", "you",
     "are", "was", "were", "will", "about", "into", "after", "when", "what", "how",
 }
+# 页面操作、内容形式和仓库事件不能单独说明读者对什么感兴趣。
+# 只排除独立词，仍允许「视频编码」等具体短语和用户手动关注的词。
+_GENERIC_TOPICS = _GENERIC_HISTORY_TITLES | _STOP_WORDS | {
+    "api", "apis", "google", "agent", "http", "https", "www", "html", "com", "app",
+    "到底", "东西", "介绍", "接口", "工具", "软件", "方案", "方式", "方法",
+    "发现", "精彩", "讨论", "关注", "关注点", "推荐", "效果", "经验",
+    "交给", "放心", "速度", "合集", "百科", "最佳", "best", "patch", "生活", "plan", "大赛",
+    "记录", "视频", "资源", "文章", "作者", "评论", "转发", "回复", "点赞", "图文",
+    "发布", "更新", "版本", "项目", "仓库", "仓库动态", "项目更新", "个人", "个人空间",
+    "哔哩视频", "哔哩哔哩视频", "热门话题", "详情", "加载", "更多", "主页", "网页",
+    "release", "releases", "issue", "issues", "pr", "commit", "commits", "update",
+    "feat", "fix", "closed", "merged", "loading", "please", "wait", "moment",
+    "code", "ai", "游戏", "玩家", "服务", "代码", "文档", "平台", "每日", "cube",
+    "阅读", "知识", "世界", "云文档", "星球", "小说", "动漫", "超过", "开发", "review",
+    "成功", "好奇", "从零开始", "黑盒", "小黑盒", "封面", "投稿", "评论区", "原文",
+    "comments", "comment", "read more", "re", "差距", "时间", "官方网站", "官网", "首页",
+}
+# 保留泛词限定后的具体术语，避免 API、Google 等裸词进入兴趣画像。
+_COMPOUND = re.compile(r"(?<![a-z0-9])(?:google[ \t]+[a-z][a-z0-9.+#-]{2,}|[a-z][a-z0-9.+#-]{2,}[ \t]+api)(?![a-z0-9])", re.I)
+_BROAD = _GENERIC_TOPICS | {"人工智能", "互联网", "科技", "电子游戏", "软件开发工具"}
+
+
+def _specific(term: str) -> bool:
+    return bool(term.strip()) and term.strip().casefold() not in _BROAD
+
+
+_ENTITY_RE = re.compile(r"(英雄联盟|绝区零)")
+_REPOSITORY_RE = re.compile(r"^\s*[a-zA-Z0-9-]+/([a-zA-Z0-9_.-]+)(?=\s|$)")
 _EVENT_WEIGHTS = {
     # 来源选择和曝光不直接代表对其文章主题有兴趣。
     "subscription_added": 0.0,
     "reader_impression": 0.0,
+    "reader_select": 0.18,
+    "reader_read": 0.75,
+    "reader_deep_read": 1.5,
     # 外链点击和匹配资讯的浏览历史只作为较弱的内容兴趣信号。
     "open_original": 0.45,
     "history_visit": 0.25,
     # 明确点赞是较强正向信号；不感兴趣反馈与之强度相当、方向相反。
     "like": 3.0,
+    "saved_note": 3.5,
     "not_interested": -3.0,
     "less_like_this": -2.0,
     "suggestion_accepted": 2.5,
@@ -77,9 +120,13 @@ _EVENT_WEIGHTS = {
 _SOURCE_EVENT_WEIGHTS = {
     "subscription_added": 0.25,
     "reader_impression": 0.0,
+    "reader_select": 0.08,
+    "reader_read": 0.3,
+    "reader_deep_read": 0.6,
     "open_original": 0.45,
     "history_visit": 0.25,
     "like": 1.1,
+    "saved_note": 1.2,
     "not_interested": -1.1,
     "less_like_this": -0.85,
     "suggestion_accepted": 0.8,
@@ -111,9 +158,17 @@ def _parse_datetime(value: str) -> datetime:
 def _tokens(value: str) -> set[str]:
     """用中文词语和英文词项组成集合，避免字符 n-gram 产生大量伪主题。"""
     tokens: set[str] = set()
-    separated = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value)
+    # 保留产品名的完整拼写，避免 DeepSeek、TabKeep 被拆成通用词。
+    repository = _REPOSITORY_RE.match(value)
+    if repository:
+        tokens.add(repository[1].lower())
+        value = value[repository.end():]
+    separated = _ENTITY_RE.sub(r" \1 ", value)
     for match in _TOKEN_RE.finditer(separated):
         raw = match.group(0)
+        if _ENTITY_RE.fullmatch(raw):
+            tokens.add(raw)
+            continue
         if _CJK_RE.fullmatch(raw):
             words = [word.strip().lower() for word in jieba.cut(raw, cut_all=False)]
         else:
@@ -135,9 +190,14 @@ def _tokens(value: str) -> set[str]:
                 ):
                     continue
                 phrase = "".join(phrase_words)
-                if 2 <= len(phrase) <= 12 and phrase not in _STOP_WORDS:
+                if (2 <= len(phrase) <= 12 and phrase not in _STOP_WORDS
+                        and not all(word in _GENERIC_TOPICS for word in phrase_words)):
                     tokens.add(phrase)
-    return tokens
+    for match in _COMPOUND.finditer(value):
+        words = match[0].casefold().split()
+        if any(_specific(w) for w in words):
+            tokens.add(" ".join(words))
+    return tokens - _GENERIC_TOPICS
 
 
 def _normalized_history_title(value: str) -> str:
@@ -238,11 +298,13 @@ def _idf_weights(documents: list[set[str]]) -> dict[str, float]:
 def _tokenize_recommendation_candidates(
     rows: list[dict[str, object]],
     source_id: str | None,
+    *, prune_cache: bool = True, phrases: tuple[str, ...] = (),
 ) -> tuple[list[tuple[dict[str, object], set[str], set[str]]], list[set[str]]]:
     """缓存候选资讯分词结果，并返回完整语料供 IDF 统计。"""
     selected: list[tuple[dict[str, object], set[str], set[str]]] = []
     corpus_documents: list[set[str]] = []
     active_ids: set[str] = set()
+    phrase_patterns = [(p, personalization.term_pattern(p.casefold())) for p in phrases]
     with _TOKENIZED_ITEMS_LOCK:
         for row in rows:
             item_id = str(row.get("id") or "")
@@ -256,17 +318,39 @@ def _tokenize_recommendation_candidates(
             ).hexdigest()
             cached = _TOKENIZED_ITEMS.get(item_id)
             if cached is None or cached[0] != fingerprint:
-                title_tokens = _tokens(title)
-                content_tokens = _tokens(content)
+                title_tokens = _tokens(readable_text(title))
+                content_tokens = _tokens(article_text(content))
                 _TOKENIZED_ITEMS[item_id] = (fingerprint, title_tokens, content_tokens)
             else:
                 _fingerprint, title_tokens, content_tokens = cached
+            # 模型提取的完整术语可能由多个停用词构成。只为本轮补充匹配，避免污染通用分词缓存。
+            if phrases:
+                title_fold, content_fold = readable_text(title).casefold(), article_text(content).casefold()
+                title_tokens = title_tokens | {p for p, pattern in phrase_patterns if p in title_fold and pattern.search(title_fold)}
+                content_tokens = content_tokens | {p for p, pattern in phrase_patterns if p in content_fold and pattern.search(content_fold)}
             corpus_documents.append(title_tokens | content_tokens)
             if source_id is None or str(row.get("source_id") or "") == source_id:
                 selected.append((row, title_tokens, content_tokens))
-        for stale_id in _TOKENIZED_ITEMS.keys() - active_ids:
-            del _TOKENIZED_ITEMS[stale_id]
+        if prune_cache:
+            for stale_id in _TOKENIZED_ITEMS.keys() - active_ids:
+                del _TOKENIZED_ITEMS[stale_id]
     return selected, corpus_documents
+
+
+def _semantic_terms(rows: list[dict[str, object]]) -> dict[str, set[str]]:
+    """复用关键词排序的分词缓存，词项仅在本地用来识别同主题文章。"""
+    selected, documents = _tokenize_recommendation_candidates(rows, None, prune_cache=False)
+    return {str(row["id"]): terms for (row, _, _), terms in zip(selected, documents, strict=True)}
+
+
+def record_saved_article(url: str) -> None:
+    if not db.get_db_path().exists():
+        return
+    canonical = canonicalize_url(url)
+    item = db.find_item_by_canonical_url(canonical) if canonical else None
+    if item:
+        record_reader_events([{"item_id": item["id"], "event_type": "saved_note",
+                               "event_key": "saved:" + item["id"]}])
 
 
 def record_reader_events(events: list[dict[str, str]]) -> int:
@@ -275,9 +359,21 @@ def record_reader_events(events: list[dict[str, str]]) -> int:
     records: list[dict[str, object]] = []
     for event in events:
         item = db.get_item(event["item_id"])
-        if item is None:
+        if item is None or item.get("source_type") == "web_monitor":
             continue
         event_type = event["event_type"]
+        if event_type == "recommendation_click" and not event.get("surface"):
+            continue
+        if event.get("surface") and event_type in {"reader_impression", "recommendation_click"}:
+            surface = event["surface"]
+            day = _parse_datetime(timestamp).astimezone().date()
+            # 快速点击也算看过。同一天刷新或切换视图不重复累计。
+            for action in dict.fromkeys(("reader_impression", event_type)):
+                records.append(dict(id=uuid.uuid4().hex, origin="recommendation", event_type=action,
+                                    occurred_at=timestamp, created_at=timestamp, news_item_id=item["id"],
+                                    transition=f"{surface}:{ALGORITHM_VERSION}", topic_key=event.get("topic_key"),
+                                    dedupe_key=f"view:{surface}:{day}:{item['id']}:{action}"))
+            continue
         records.append(
             {
                 "id": uuid.uuid4().hex,
@@ -290,7 +386,7 @@ def record_reader_events(events: list[dict[str, str]]) -> int:
                     str(item["url"]) if item.get("url") else None
                 ),
                 "title": item["title"],
-                "topic_key": event.get("topic_key"),
+                "topic_key": None,
                 "dedupe_key": f"reader:{event['event_key']}",
                 "created_at": timestamp,
             }
@@ -314,6 +410,9 @@ def record_extension_history_visits(visits: list[dict[str, str]]) -> int:
             {
                 "id": uuid.uuid4().hex,
                 "origin": "browser_extension",
+                "raw_url": visit["url"],
+                "raw_time": visit["visited_at"],
+                "browser": visit.get("browser", "unknown"),
                 "event_type": "history_visit",
                 "occurred_at": _iso(_parse_datetime(visit["visited_at"])),
                 "source_id": matched_item.get("source_id") if matched_item else None,
@@ -325,7 +424,7 @@ def record_extension_history_visits(visits: list[dict[str, str]]) -> int:
                 "created_at": timestamp,
             }
         )
-    return db.insert_interest_events(records)
+    return db.insert_interest_events(records, extension=True)
 
 
 def record_subscription_added(source_id: str) -> bool:
@@ -415,6 +514,8 @@ def run_browser_history_import(
                 {
                     "id": uuid.uuid4().hex,
                     "origin": "browser_history",
+                    "raw_url": visit["url"],
+                    "browser": browser,
                     "event_type": "history_visit",
                     "occurred_at": visit["visited_at"],
                     "source_id": matched_item.get("source_id") if matched_item else None,
@@ -477,6 +578,65 @@ def cancel_browser_history_import(batch_id: str) -> dict[str, object] | None:
     return get_browser_history_import(batch_id)
 
 
+def _effective_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    """只在计分时合并信号，不改动时间轴。相同时间沿用数据库的最新写入顺序。"""
+    ordered = sorted(events, key=lambda e: (str(e["occurred_at"]), str(e.get("created_at") or "")), reverse=True)
+    votes: dict[str, dict[str, object]] = {}
+    reads: dict[tuple[str, str], dict[str, object]] = {}
+    last_visit: dict[str, datetime] = {}
+    opened = set()
+    visits: Counter[tuple[str, str]] = Counter()
+    selected: list[dict[str, object]] = []
+    for event in ordered:
+        kind = str(event["event_type"])
+        item_id = str(event.get("news_item_id") or "")
+        day = str(event["occurred_at"])[:10]  # 事件统一以 UTC 写入。
+        if kind in _VOTES and item_id:
+            votes.setdefault(item_id, event)
+            continue
+        if kind == "open_original" and item_id:
+            key = (item_id, day)
+            if key in opened:
+                continue
+            opened.add(key)
+        if kind in _READ_LEVELS:
+            key = (item_id, day)
+            previous = str(reads.get(key, {}).get("event_type") or "")
+            if item_id and _READ_LEVELS[kind] > _READ_LEVELS.get(previous, 0):
+                reads[key] = event
+            continue
+        if kind == "history_visit":
+            url = str(event.get("canonical_url") or "")
+            if not url:
+                continue
+            try:
+                parsed = urlsplit(url)
+                host = (parsed.hostname or "").removeprefix("www.")
+            except ValueError:
+                continue
+            if not host or _HISTORY_UTILITY_PATH.match(parsed.path):
+                continue
+            title = str(event.get("linked_item_title") or event.get("title") or "").strip()
+            if not title or _HISTORY_UTILITY_TITLE.match(title):
+                continue
+            occurred = _parse_datetime(str(event["occurred_at"]))
+            if url in last_visit and last_visit[url] - occurred < _HISTORY_REPEAT_WINDOW:
+                continue
+            if visits[host, day] >= _HISTORY_DAILY_LIMIT:
+                continue
+            last_visit[url] = occurred
+            visits[host, day] += 1
+        selected.append(event)
+
+    # 负反馈覆盖同篇的点击与停留，避免把阅读后点踩理解为喜欢。
+    disliked = {item_id for item_id, vote in votes.items() if vote["event_type"] == "not_interested"}
+    selected.extend(reads.values())
+    if disliked:
+        selected = [e for e in selected if e.get("news_item_id") not in disliked]
+    selected.extend(vote for vote in votes.values() if vote["event_type"] != "clear_feedback")
+    return selected
+
+
 def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]:
     """按最近活动重建本地兴趣快照。"""
     current = _now()
@@ -484,20 +644,13 @@ def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]
     start_text = _iso(start)
     end_text = _iso(current)
     events = db.list_interest_events(start_text, end_text)
-    latest_feedback_by_item: dict[str, str] = {}
-    for event in events:
-        if str(event.get("event_type") or "") not in {"like", "not_interested"}:
-            continue
-        item_id = str(event.get("news_item_id") or "")
-        if item_id:
-            latest_feedback_by_item.setdefault(item_id, str(event["id"]))
     aggregates: dict[str, dict[str, Any]] = {}
-    for event in events:
+    evidence: dict[str, list[tuple[datetime, str, float]]] = {}
+    short_titles: dict[str, set[str]] = {}
+    for event in _effective_events(events):
         event_type = str(event["event_type"])
-        if event_type in {"like", "not_interested"}:
-            item_id = str(event.get("news_item_id") or "")
-            if not item_id or latest_feedback_by_item.get(item_id) != str(event["id"]):
-                continue
+        if event_type in _VOTES and not event.get("news_item_id"):
+            continue
         weight = _EVENT_WEIGHTS.get(event_type, 0.0)
         if weight == 0:
             continue
@@ -518,14 +671,14 @@ def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]
             )
             if not title:
                 continue
-        elif event_type in {"like", "not_interested"} and linked_item_title:
+        elif event_type in {"saved_note", "like", "not_interested"} and linked_item_title:
             title = linked_item_title
         else:
             title = str(event.get("display_title") or "")
-        if event_type in {"like", "not_interested"} and linked_item_title:
+        title = readable_text(title)
+        if event_type in {"saved_note", "like", "not_interested"} and linked_item_title:
             title_tokens = _tokens(title)
-            body = re.sub(r"https?://\S+", " ", linked_item_content)
-            body = re.sub(r"\s+", " ", body).strip()[:_FEEDBACK_BODY_CHAR_LIMIT]
+            body = article_text(linked_item_content)[:_FEEDBACK_BODY_CHAR_LIMIT]
             body_tokens = _tokens(body)
             # 标题表达更直接；正文补充用户实际认可或排斥的内容主题。
             weighted_tokens = {token: 1.0 for token in title_tokens}
@@ -539,34 +692,71 @@ def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]
             tokens.difference_update(
                 _history_site_tokens(str(event.get("canonical_url") or "") or None)
             )
+            # 仓库作者、账号缩写等两字母碎片不能仅凭浏览历史成为自动兴趣。
+            tokens = {word for word in tokens if not re.fullmatch("[a-z]{2}", word)}
         explicit_key = str(event.get("topic_key") or "").strip().lower()
         if explicit_key:
-            tokens.update(_tokens(explicit_key))
+            tokens.update(_tokens(readable_text(explicit_key)))
+        _title_evidence = _tokens(title) if weight >= 0.75 else set()
+        identity = re.sub(r"[^\w]+", "", title.casefold())
         for token in tokens:
+            if not _specific(token):
+                continue
+            if len(token) <= 2 or re.fullmatch("[a-z]{3,4}", token):
+                short_titles.setdefault(token, set()).add(identity)
             aggregate = aggregates.setdefault(
                 token,
-                {"score": 0.0, "evidence_count": 0, "last_seen_at": None, "keywords": set()},
+                {"score": 0.0, "history": 0.0, "recent_score": 0.0, "recent_history": 0.0,
+                 "evidence_count": 0, "last_seen_at": None, "keywords": set()},
             )
-            aggregate["score"] += (
-                weighted_signal
-                * weighted_tokens.get(token, 1.0)
-                / max(len(tokens) ** 0.35, 1.0)
-            )
-            aggregate["evidence_count"] += 1
+            field = "history" if is_browser_history else "score"
+            factor = weighted_tokens.get(token, 1.0) / max(len(tokens) ** 0.35, 1.0)
+            aggregate[field] += weighted_signal * factor
+            if age_days < 7:
+                aggregate["recent_" + field] += weight * math.pow(0.5, age_days / 3.0) * factor
+            if weight >= 0.75 and token in _title_evidence:
+                evidence.setdefault(token, []).append((occurred, identity, weight))
+            if token in short_titles:
+                aggregate["evidence_count"] = len(short_titles[token])
+            else:
+                aggregate["evidence_count"] += 1
             aggregate["last_seen_at"] = max(
                 str(aggregate["last_seen_at"] or ""), str(event["occurred_at"])
             )
             aggregate["keywords"].add(token)
 
+    # 历史次数只作为辅助证据，单词的历史贡献渐近 1.5，不再随访问数线性增长。
+    active_terms: set[str] = set()
+    for token, aggregate in aggregates.items():
+        if aggregate["score"] > 0:
+            active_terms.add(token)
+        # 显式负向信号不被同词的被动浏览抵消。
+        for prefix in ("", "recent_"):
+            history = aggregate[prefix + "history"]
+            if aggregate[prefix + "score"] >= 0:
+                aggregate[prefix + "score"] += 1.5 * history / (1.5 + history)
     ranked = sorted(
         (
             (key, value)
             for key, value in aggregates.items()
             if abs(float(value["score"])) >= 0.08
+            and not (key in short_titles and value["evidence_count"] < 2
+                     and key not in active_terms and value["score"] > 0)
         ),
-        key=lambda pair: (abs(float(pair[1]["score"])), int(pair[1]["evidence_count"])),
+        key=lambda pair: (abs(float(pair[1]["score"])), int(pair[1]["evidence_count"]), pair[0]),
         reverse=True,
-    )[:40]
+    )
+    # 分别保留负向偏好和主动阅读产生的正向兴趣，避免被高频历史挤出画像。
+    negative = [key for key, value in ranked if value["score"] < 0][:8]
+    positive = [key for key, _ in ranked if key in active_terms][:8]
+    recent = sorted(
+        (key for key, value in ranked if value["score"] > 0 and value["recent_score"] >= 0.08),
+        key=lambda key: aggregates[key]["recent_score"], reverse=True,
+    )[:8]
+    reserved = set(negative + positive + recent)
+    remaining = [key for key, _ in ranked if key not in reserved]
+    keep = reserved.union(remaining[:40 - len(reserved)])
+    ranked = [(key, value) for key, value in ranked if key in keep]
     profile_id = uuid.uuid4().hex
     topics = [
         {
@@ -574,6 +764,8 @@ def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]
             "topic_key": key,
             "label": key,
             "score": round(float(value["score"]), 4),
+            "recent_score": round(float(value["recent_score"]), 4),
+            "established": personalization.sustained(evidence.get(key, [])),
             "evidence_count": int(value["evidence_count"]),
             "last_seen_at": value["last_seen_at"],
             "keywords_json": json.dumps(sorted(value["keywords"]), ensure_ascii=False),
@@ -601,6 +793,8 @@ def rebuild_profile(window_days: int = PROFILE_WINDOW_DAYS) -> dict[str, object]
                 "key": topic["topic_key"],
                 "label": topic["label"],
                 "score": topic["score"],
+                "recentScore": topic["recent_score"],
+                "established": bool(topic["established"]),
                 "evidenceCount": topic["evidence_count"],
                 "lastSeenAt": topic["last_seen_at"],
                 "keywords": json.loads(str(topic["keywords_json"])),
@@ -627,6 +821,8 @@ def latest_profile() -> dict[str, object] | None:
                 "key": topic["topic_key"],
                 "label": topic["label"],
                 "score": topic["score"],
+                "recentScore": topic["recent_score"],
+                "established": bool(topic["established"]),
                 "evidenceCount": topic["evidence_count"],
                 "lastSeenAt": topic["last_seen_at"],
                 "keywords": json.loads(str(topic["keywords_json"])),
@@ -634,6 +830,26 @@ def latest_profile() -> dict[str, object] | None:
             for topic in profile["topics"]
         ],
     }
+
+
+def with_clusters(profile: dict[str, object]) -> dict[str, object]:
+    # 关键词提供召回，已归纳的主题统一承担对应词的评分与解释。保留负向偏好。
+    extra = []
+    claimed: set[str] = set()
+    for topic in clusters.topics():
+        key = topic["key"].casefold()
+        if not _specific(key):
+            continue
+        words = list(dict.fromkeys(w.casefold() for w in topic["keywords"]
+                                   if _specific(w)))
+        if not words:
+            continue
+        extra.append({**topic, "keywords": words})
+        claimed.update([key, *words])
+    return {**profile, "topics": extra + [
+        t for t in profile["topics"] if t["score"] < 0 or
+        (t["key"].casefold() not in claimed and _specific(t["key"]))
+    ]}
 
 
 def current_profile() -> dict[str, object]:
@@ -652,8 +868,8 @@ def current_profile() -> dict[str, object]:
         if is_current:
             profile = latest_profile()
             if profile is not None:
-                return profile
-    return rebuild_profile()
+                return with_clusters(profile)
+    return with_clusters(rebuild_profile())
 
 
 def _topic_match_strength(
@@ -661,6 +877,7 @@ def _topic_match_strength(
     title_tokens: set[str],
     content_tokens: set[str],
     idf_weights: dict[str, float],
+    allow_title_only: bool = False,
 ) -> float:
     """用词项稀有度计算正文优先的主题匹配分。"""
     keywords = {str(value) for value in topic.get("keywords", [])}
@@ -678,14 +895,13 @@ def _topic_match_strength(
     content_weight = sum(
         weight for keyword, weight in informative_keywords if keyword in content_tokens
     )
-    # 正文必须命中至少一个有效主题词，标题只能在此基础上补充分数。
-    if content_weight <= 0:
+    # 短讯可凭标题低权重入榜，长文仍要求正文佐证。
+    if content_weight <= 0 and not allow_title_only and content_tokens:
         return 0.0
     weighted_coverage = min(1.0, (0.3 * title_weight + 0.7 * content_weight) / denominator)
     if weighted_coverage <= 0:
         return 0.0
-    topic_strength = math.tanh(abs(float(topic["score"])) / 2.5)
-    return topic_strength * weighted_coverage
+    return semantic.topic_strength(float(topic["score"])) * weighted_coverage
 
 
 def _source_affinity_scores(
@@ -693,30 +909,10 @@ def _source_affinity_scores(
     now: datetime,
 ) -> dict[str, float]:
     """根据来源行为和每篇文章最新赞踩计算有界的来源倾向分。"""
-    ordered_events = sorted(
-        events,
-        key=lambda event: (
-            str(event.get("occurred_at") or ""),
-            str(event.get("created_at") or ""),
-        ),
-        reverse=True,
-    )
-    latest_feedback_by_item: dict[str, dict[str, object]] = {}
-    for event in ordered_events:
-        if str(event.get("event_type") or "") not in {"like", "not_interested"}:
-            continue
-        item_id = str(event.get("news_item_id") or "")
-        if item_id:
-            latest_feedback_by_item.setdefault(item_id, event)
-
     totals: dict[str, float] = {}
-    for event in ordered_events:
+    for event in _effective_events(events):
         source_id = str(event.get("source_id") or "")
         event_type = str(event.get("event_type") or "")
-        if event_type in {"like", "not_interested"}:
-            item_id = str(event.get("news_item_id") or "")
-            if item_id and latest_feedback_by_item.get(item_id) is not event:
-                continue
         event_weight = _SOURCE_EVENT_WEIGHTS.get(event_type, 0.0)
         if not source_id or event_weight == 0.0:
             continue
@@ -780,6 +976,21 @@ def _diversify_recommendations(
     return selected + remaining
 
 
+def _read_item_ids(events: list[dict[str, object]]) -> set[str]:
+    return {
+        str(event["news_item_id"]) for event in events
+        if event.get("news_item_id") and event["event_type"] in _READ_EVENTS
+    }
+
+
+def _repeated_in_body(term: str, body: str) -> bool:
+    """正文里的短中文词易误配，英文按独立词计数，避免 blg 命中 blgame。"""
+    if _CJK_RE.fullmatch(term):
+        return len(term) >= 3 and body.count(term) >= 2
+    matches = re.finditer(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", body)
+    return next(matches, None) is not None and next(matches, None) is not None
+
+
 def _rank_candidate_rows(
     all_candidates: list[dict[str, object]],
     profile_topics: list[dict[str, object]],
@@ -791,12 +1002,17 @@ def _rank_candidate_rows(
     ranking_mode: str = "keyword",
     semantic_weight: float = 0.5,
     source_scores_override: dict[str, float] | None = None,
+    exploration_ids: set[str] | None = None,
+    prune_cache: bool = True,
+    daily: bool = False,
 ) -> list[dict[str, object]]:
     """共享关键词与语义排序逻辑，供正式推荐和本机评估使用。"""
     if ranking_mode not in {"keyword", "semantic", "hybrid"}:
         raise ValueError("不支持的资讯排序方式")
+    phrases = tuple({str(k) for topic in profile_topics if topic.get("examples")
+                     for k in topic.get("keywords", []) if len(str(k)) >= 4})
     tokenized_candidates, corpus_documents = _tokenize_recommendation_candidates(
-        all_candidates, source_id
+        all_candidates, source_id, prune_cache=prune_cache, phrases=phrases
     )
     idf_weights = _idf_weights(corpus_documents)
     source_scores = (
@@ -806,13 +1022,15 @@ def _rank_candidate_rows(
     )
     positive_topics = [
         topic for topic in profile_topics
-        if float(topic["score"]) > 0 and topic.get("keywords")
+        if float(topic["score"]) > 0 and topic.get("keywords") and _specific(str(topic["label"]))
     ]
+    cluster_labels = {t["label"] for t in positive_topics if t.get("examples")}
     negative_topics = [
         topic for topic in profile_topics
         if float(topic["score"]) < 0 and topic.get("keywords")
     ]
     semantic_weight = min(max(float(semantic_weight), 0.0), 1.0)
+    read_ids = _read_item_ids(profile_events)
     ranked: list[dict[str, object]] = []
     for row, title_tokens, content_tokens in tokenized_candidates:
         item_id = str(row.get("id") or "")
@@ -821,10 +1039,12 @@ def _rank_candidate_rows(
         if not title_tokens and not content_tokens:
             continue
 
+        body = article_text(str(row.get("content") or "")[:_RECOMMENDATION_BODY_CHAR_LIMIT]).casefold()
+        short_item = len(body) < 80
         positive_matches: list[tuple[float, str, bool, bool]] = []
         negative_matches: list[tuple[float, str]] = []
         for topic in positive_topics:
-            contribution = _topic_match_strength(topic, title_tokens, content_tokens, idf_weights)
+            contribution = _topic_match_strength(topic, title_tokens, content_tokens, idf_weights, short_item)
             if contribution > 0:
                 matched_title = any(
                     str(keyword) in title_tokens and idf_weights.get(str(keyword), 0.0) > 0
@@ -834,15 +1054,30 @@ def _rank_candidate_rows(
                     str(keyword) in content_tokens and idf_weights.get(str(keyword), 0.0) > 0
                     for keyword in topic.get("keywords", [])
                 )
+                # 两字词、缩写容易撞词，需有多次兴趣证据且标题与正文相互印证。
+                if daily and not topic.get("examples") and not matched_title and not topic.get("established"):
+                    # 弱关键词只负责召回，正文中的重复词不能独立证明文章主旨。
+                    continue
+                if len(str(topic["label"])) <= 2 and not (
+                    matched_title and matched_content and int(topic.get("evidenceCount", 0)) >= 2
+                ):
+                    continue
+                # 长文中的封面说明、作者签名等单次提及不代表主题。
+                if (daily or not short_item) and not matched_title and not any(
+                    word in content_tokens and idf_weights.get(word, 0.0) > 0 and _repeated_in_body(word, body)
+                    for word in topic["keywords"]
+                ):
+                    continue
                 positive_matches.append(
                     (contribution, str(topic["label"]), matched_title, matched_content)
                 )
         for topic in negative_topics:
-            contribution = _topic_match_strength(topic, title_tokens, content_tokens, idf_weights)
+            contribution = _topic_match_strength(topic, title_tokens, content_tokens, idf_weights, short_item)
             if contribution > 0:
                 negative_matches.append((contribution, str(topic["label"])))
 
-        positive_matches.sort(key=lambda match: match[0], reverse=True)
+        # 先选标题和正文共同支持的主题，证据相同时再优先采用归纳主题和兴趣强度。
+        positive_matches.sort(key=lambda m: (m[2] and m[3], m[2], m[1] in cluster_labels, m[0]), reverse=True)
         negative_matches.sort(key=lambda match: match[0], reverse=True)
         positive_raw = sum(
             score
@@ -856,6 +1091,13 @@ def _rank_candidate_rows(
         semantic = (semantic_scores or {}).get(item_id)
         semantic_positive = float(semantic.get("positive_score", 0.0)) if semantic else 0.0
         semantic_negative = float(semantic.get("negative_penalty", 0.0)) if semantic else 0.0
+        semantic_labels = [str(label) for label in (semantic or {}).get("positive_labels", []) if label][:1]
+        # 语义榜也遵守短词的双重证据要求，不能绕过标题和正文核对。
+        if semantic_labels and len(semantic_labels[0]) <= 2 and not any(
+            match[1] == semantic_labels[0] for match in positive_matches
+        ):
+            semantic_positive = 0.0
+            semantic_labels = []
         semantic_score = semantic_positive - semantic_negative
         if ranking_mode == "semantic":
             content_score = semantic_score
@@ -867,12 +1109,21 @@ def _rank_candidate_rows(
             content_score = keyword_score
             has_positive_interest = keyword_positive > 0
         if not has_positive_interest or content_score <= 0:
+            if (exploration_ids is not None and not positive_matches and not negative_matches
+                    and not short_item and title_tokens and content_tokens and item_id not in read_ids):
+                exploration_ids.add(item_id)
             continue
 
         source_key = str(row.get("source_id") or "")
         source_score = source_scores.get(source_key, 0.0)
         freshness_score = _freshness_score(row, now)
+        # 仅标题命中的短讯不应靠新鲜度和来源奖励压过正文匹配。
+        if ranking_mode == "keyword" and not any(match[3] for match in positive_matches):
+            source_score = min(source_score, 0.0)
+            freshness_score = 0.0
         final_score = content_score + source_score + freshness_score
+        if item_id in read_ids:
+            final_score *= 0.55
         if final_score <= 0:
             continue
 
@@ -896,9 +1147,6 @@ def _rank_candidate_rows(
                 negative_labels = list(dict.fromkeys(label for _score, label in negative_matches[:2]))
                 reasons.append("负向兴趣降低：" + "、".join(negative_labels))
         if ranking_mode in {"semantic", "hybrid"} and semantic is not None:
-            semantic_labels = [
-                str(label) for label in semantic.get("positive_labels", []) if str(label)
-            ][:3]
             semantic_negative_labels = [
                 str(label) for label in semantic.get("negative_labels", []) if str(label)
             ][:2]
@@ -912,6 +1160,8 @@ def _rank_candidate_rows(
             reasons.append("来源近期反馈较弱")
         if freshness_score >= _FRESHNESS_SCORE_LIMIT * 0.45:
             reasons.append("近期更新")
+        if item_id in read_ids:
+            reasons.append("已读")
 
         timestamp = str(row.get("published_at") or row.get("fetched_at") or "")
         ranked.append(
@@ -920,6 +1170,8 @@ def _rank_candidate_rows(
                 "timestamp": timestamp,
                 "row": row,
                 "reason": "；".join(reasons),
+                "matched": (semantic_labels if ranking_mode == "semantic" else
+                            [label for _, label, _, _ in positive_matches[:5]]),
                 "source_id": source_key,
                 "base_rank": 0,
             }
@@ -943,13 +1195,14 @@ def _recommendation_page(
     page = ranked[offset:offset + limit]
     return {
         "items": [
-            {**item["row"], "recommendation_reason": item["reason"]}
+            {**item["row"], "recommendation_reason": item["reason"],
+             "recommendation_topic": item.get("topic"), "related_sources": item.get("links", [])}
             for item in page
         ],
         "total": len(ranked),
         "recommendation_state": (
             recommendation_state
-            if ranked or recommendation_state == "keyword_fallback"
+            if ranked or recommendation_state in {"keyword_fallback", "warming_up"}
             else "no_matches"
         ),
     }
@@ -961,6 +1214,9 @@ def _keyword_ranked_items(
     now: datetime,
     all_candidates: list[dict[str, object]],
     profile_events: list[dict[str, object]],
+    source_scores: dict[str, float] | None = None,
+    exploration_ids: set[str] | None = None,
+    *, prune_cache: bool = True, daily: bool = False,
 ) -> list[dict[str, object]]:
     return _rank_candidate_rows(
         all_candidates,
@@ -969,7 +1225,93 @@ def _keyword_ranked_items(
         now,
         source_id=source_id,
         ranking_mode="keyword",
+        source_scores_override=source_scores,
+        exploration_ids=exploration_ids,
+        prune_cache=prune_cache,
+        daily=daily,
     )
+
+
+def _recommendable_items(
+    source_id: str | None, source_types: list[str] | None,
+) -> list[dict[str, object]]:
+    """在分词和向量请求前排除点踩条目，保留最新列表和独立评估样本。"""
+    return [
+        row for row in db.list_recommendation_candidates(source_id, source_types)
+        if row.get("user_feedback") != "not_interested"
+    ]
+
+
+class _RecommendationRun:
+    """同一轮关键词排序、语义排序和首页编排使用完全相同的候选与偏好。"""
+
+    def __init__(
+        self, source_id: str | None, source_types: list[str] | None,
+        *, candidates: list[dict[str, object]] | None = None,
+    ) -> None:
+        profile = current_profile()
+        self.preferences = db.interest_preferences()
+        overridden = {p["value"] for p in self.preferences if p["kind"] == "topic"}
+        followed = {p["value"] for p in self.preferences if p["action"] == "follow"}
+        self.topics = [t for t in profile["topics"] if t["key"].casefold() not in overridden
+                       or (t.get("examples") and t["key"] in followed)]
+        # 展示的关键词仍限于原文，排序时额外匹配主题名称。
+        self.topics = [{**t, "keywords": list(dict.fromkeys([t["key"], *t["keywords"]]))}
+                       if t.get("examples") else t for t in self.topics]
+        self.profile = {**profile, "topics": self.topics}
+        self.source_id = source_id
+        # 日报仅包含一天的候选，不能据此清理其他日期的推荐分词。
+        self.prune_cache = candidates is None
+        self.candidates = personalization.apply_preferences(
+            _recommendable_items(source_id, source_types) if candidates is None else candidates,
+            self.preferences,
+        )
+        self.now = _now()
+        self.has_topics = any(t["score"] > 0 and t.get("keywords") for t in self.topics)
+        self.warming = not self.has_topics and not any(p["action"] == "follow" for p in self.preferences)
+        self.source_scores: dict[str, float] = {}
+        self.events: list[dict[str, object]] = []
+        self.liked: dict[str, set[str]] = {}
+        self.exploration_ids: set[str] = set()
+        self.skipped = outcomes.fatigue(self.now)
+
+    def keyword_rank(self, *, daily: bool = False) -> list[dict[str, object]]:
+        if not self.has_topics:
+            return []
+        self.events = db.list_interest_events(str(self.profile["windowStart"]), str(self.profile["windowEnd"]))
+        self.source_scores = _source_affinity_scores(self.events, self.now)
+        for event in _effective_events(self.events):
+            if event["event_type"] == "like" and event.get("news_item_id"):
+                for label in _tokens(readable_text(event.get("linked_item_title"))):
+                    self.liked.setdefault(label, set()).add(str(event["news_item_id"]))
+        return _keyword_ranked_items(
+            self.profile, self.source_id, self.now, self.candidates, self.events, self.source_scores,
+            self.exploration_ids, prune_cache=self.prune_cache, daily=daily,
+        )
+
+    def compose(self, ranked: list[dict[str, object]]) -> list[dict[str, object]]:
+        for item in ranked:
+            item["skipped"] = any(label.casefold() in self.skipped for label in item.get("matched", []))
+        return personalization.compose(
+            ranked, self.candidates, self.topics, self.preferences, self.liked, self.source_scores,
+            _read_item_ids(self.events), self.now, self.source_id, self.warming,
+            self.exploration_ids,
+        )
+
+
+def rank_daily_items(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """在当日候选内复用兴趣和显式偏好，再以其他未屏蔽的新内容补足日报。"""
+    if not rows:
+        return []
+    run = _RecommendationRun(None, None, candidates=rows)
+    ranked = run.compose(run.keyword_rank(daily=True))
+    included = {item["row"]["id"] for item in ranked}
+    linked = {link["url"] for item in ranked for link in item.get("links", [])}
+    reduced = {pref["value"] for pref in run.preferences if pref["kind"] == "source"}
+    for row in sorted(run.candidates, key=lambda item: item["source_id"] in reduced):
+        if row["id"] not in included and row.get("url") not in linked:
+            ranked.append({"row": row, "source_id": row["source_id"], "reason": None})
+    return personalization.merge_reprints(ranked)
 
 
 def keyword_recommended_items(
@@ -978,28 +1320,10 @@ def keyword_recommended_items(
     offset: int,
     source_types: list[str] | None = None,
 ) -> dict[str, object]:
-    """仅用关键词排序，供评估样本抽取和语义不可用时回退。"""
-    profile = current_profile()
-    profile_topics = profile["topics"]
-    positive_topics = [
-        topic for topic in profile_topics
-        if float(topic["score"]) > 0 and topic.get("keywords")
-    ]
-    if not positive_topics:
-        rows, total = db.list_items(source_id, limit, offset, source_types=source_types)
-        return {
-            "items": rows,
-            "total": total,
-            "recommendation_state": "warming_up",
-        }
-
-    all_candidates = db.list_recommendation_candidates(source_id, source_types)
-    now = _now()
-    profile_events = db.list_interest_events(
-        str(profile["windowStart"]), str(profile["windowEnd"])
-    )
-    ranked = _keyword_ranked_items(profile, source_id, now, all_candidates, profile_events)
-    return _recommendation_page(ranked, limit, offset, "ready")
+    """离线评估使用与正式回退完全一致的编排，不触发向量服务。"""
+    run = _RecommendationRun(source_id, source_types)
+    return _recommendation_page(run.compose(run.keyword_rank()), limit, offset,
+                                "warming_up" if run.warming else "ready")
 
 
 def _reciprocal_rank_fusion(
@@ -1026,6 +1350,9 @@ def _reciprocal_rank_fusion(
                 {**result, "score": 0.0, "_rrf_ranks": {}},
             )
             entry["score"] = float(entry["score"]) + 1.0 / (rank_constant + rank)
+            # 关键词榜先进入，保留它的直接证据。语义榜只补充名次，或独立召回新文章。
+            if not entry.get("matched"):
+                entry["matched"] = result.get("matched", [])
             ranks = entry["_rrf_ranks"]
             if isinstance(ranks, dict):
                 ranks[mode] = rank
@@ -1057,60 +1384,88 @@ async def recommended_items(
     limit: int,
     offset: int,
     source_types: list[str] | None = None,
+    snapshot: str | None = None,
 ) -> dict[str, object]:
-    """正式推荐：关键词榜与正文语义榜用 RRF 融合，语义不可用时回退关键词。"""
-    profile = await asyncio.to_thread(current_profile)
-    profile_topics = list(profile["topics"])
-    positive_topics = [
-        topic for topic in profile_topics
-        if float(topic["score"]) > 0 and topic.get("keywords")
-    ]
-    if not positive_topics:
-        return await asyncio.to_thread(
-            keyword_recommended_items, source_id, limit, offset, source_types
-        )
-
-    all_candidates = await asyncio.to_thread(
-        db.list_recommendation_candidates, source_id, source_types
-    )
-    now = _now()
-    profile_events = await asyncio.to_thread(
-        db.list_interest_events, str(profile["windowStart"]), str(profile["windowEnd"])
-    )
-    keyword_ranked = await asyncio.to_thread(
-        _keyword_ranked_items, profile, source_id, now, all_candidates, profile_events
-    )
+    """正式推荐在两榜融合或关键词回退后统一编排。"""
+    run = await asyncio.to_thread(_RecommendationRun, source_id, source_types)
     config = storage.get_knowledge_config().embedding
-    if not embedding_config_ready(config):
-        return _recommendation_page(keyword_ranked, limit, offset, "keyword_fallback")
+    enabled = run.has_topics and embedding_config_ready(config)
+    cache_key = personalization.page_key(
+        str(run.profile["id"]), source_id, run.preferences, run.candidates,
+        (semantic.model_signature(config) if enabled else "") + str([
+            (t["key"], t["score"], t["keywords"]) for t in run.topics if t.get("examples")
+        ]),
+    )
+    if offset or snapshot:
+        # 阅读时仅保留本轮次序。清空画像、切换来源、明确反馈或修改偏好都会失效。
+        reuse_key = cache_key
+        if snapshot and snapshot != cache_key[0] and await asyncio.to_thread(db.has_interest_profile, snapshot):
+            reuse_key = (snapshot, *cache_key[1:])
+        cached = personalization.recall(reuse_key, run.candidates)
+        if cached is not None:
+            return {**_recommendation_page(cached[0], limit, offset, cached[1]), "snapshot": reuse_key[0]}
 
-    try:
-        semantic_scores = await semantic.scores_for_candidates(config, profile_topics, all_candidates)
-        if not semantic_scores:
-            raise ValueError("no semantic vectors available")
-        source_scores = await asyncio.to_thread(_source_affinity_scores, profile_events, now)
-        semantic_ranked = await asyncio.to_thread(
-            _rank_candidate_rows,
-            all_candidates,
-            profile_topics,
-            profile_events,
-            now,
-            source_id,
-            None,
-            semantic_scores,
-            "semantic",
-            0.5,
-            source_scores,
-        )
-        fused = _reciprocal_rank_fusion(keyword_ranked, semantic_ranked)
-        return _recommendation_page(fused, limit, offset, "ready")
-    except Exception as error:
-        # Provider errors can contain request contents; log only the exception class.
-        _LOGGER.warning(
-            "Semantic recommendation unavailable (%s); using keyword ranking",
-            type(error).__name__,
-        )
-        return _recommendation_page(keyword_ranked, limit, offset, "keyword_fallback")
+    ranked = await asyncio.to_thread(run.keyword_rank)
+    exploratory = []
+    state = "warming_up" if run.warming else ("keyword_fallback" if run.has_topics else "ready")
+    if enabled:
+        try:
+            terms = await asyncio.to_thread(_semantic_terms, run.candidates)
+            examples = await asyncio.to_thread(
+                lambda: semantic.reading_examples(run.now, _effective_events(run.events), run.preferences)
+            )
+            scores = await semantic.scores_for_candidates(config, run.topics, run.candidates, item_terms=terms,
+                                                         examples=examples)
+            if scores:
+                semantic_ranked = await asyncio.to_thread(
+                    _rank_candidate_rows, run.candidates, run.topics, run.events, run.now,
+                    source_id, None, scores, "semantic", 0.5, run.source_scores,
+                )
+                # 仅凭较弱文章相似度召回的条目，不抢占两榜中的直接匹配。
+                matched_ids = {e["row"]["id"] for e in ranked}
+                strong = []
+                read_ids = _read_item_ids(run.events)
+                for candidate in semantic_ranked:
+                    key = candidate["row"]["id"]
+                    delta = scores.get(key, {}).get("reading_delta", 0.)
+                    if not candidate["matched"] and delta > 0:
+                        if (key not in matched_ids and delta >= .01 and key not in read_ids
+                                and not scores[key].get("negative_penalty")):
+                            exploratory.append(candidate)
+                    else:
+                        strong.append(candidate)
+                if strong:
+                    ranked = _reciprocal_rank_fusion(ranked, strong)
+                for entry in ranked:
+                    entry["reading_delta"] = scores.get(entry["row"]["id"], {}).get("reading_delta", 0.)
+                run.exploration_ids.difference_update(
+                    key for key, score in scores.items() if score.get("negative_penalty", 0) > 0
+                )
+                state = "ready"
+        except Exception as error:
+            # 服务异常可能包含请求原文，仅保留异常类型。
+            _LOGGER.warning("Semantic recommendation unavailable (%s); using keyword ranking",
+                            type(error).__name__)
+    ordered = await asyncio.to_thread(run.compose, ranked)
+    if exploratory:
+        existing = {entry["row"]["id"] for entry in ordered}
+        urls = {entry["row"].get("url") for entry in ordered}
+        reduced = {p["value"] for p in run.preferences if p["kind"] == "source"}
+        # 文章相似度单独召回的内容只补充已有结果，不挤走明确主题。
+        added = 0
+        exploratory.sort(key=lambda e: scores[e["row"]["id"]]["reading_delta"], reverse=True)
+        for entry in exploratory:
+            row = entry["row"]
+            if row["id"] in existing or row["source_id"] in reduced or (row.get("url") and row["url"] in urls):
+                continue
+            entry["reason"] = "探索与你读过的文章相关的内容"
+            ordered.append(entry)
+            urls.add(row.get("url"))
+            added += 1
+            if added >= 10:
+                break
+    personalization.remember(cache_key, ordered, state)
+    return {**_recommendation_page(ordered, limit, offset, state), "snapshot": cache_key[0]}
 
 
 def _local_topic_rank(

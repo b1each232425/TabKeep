@@ -1,15 +1,13 @@
 import { invoke } from "@tauri-apps/api/core"
 
 import type { DesktopStatus } from "../types"
-import { generateToken } from "../utils"
-
-export const DESKTOP_URL = "http://127.0.0.1:38472"
 
 const BROWSER_API_BASE_URL_KEY = "tabkeep.eval.apiBaseUrl"
 const BROWSER_API_TOKEN_KEY = "tabkeep.eval.apiToken"
 const importMetaEnv = (import.meta as ImportMeta & {
   env?: Record<string, string | boolean | undefined>
 }).env
+export const DESKTOP_URL = `http://127.0.0.1:${Number(importMetaEnv?.DEV ? importMetaEnv.VITE_TABKEEP_DESKTOP_PORT ?? 38472 : 38472)}`
 const DEFAULT_BROWSER_API_BASE_URL =
   typeof importMetaEnv?.VITE_TABKEEP_API_BASE_URL === "string"
     ? importMetaEnv.VITE_TABKEEP_API_BASE_URL
@@ -47,28 +45,12 @@ export async function getCachedApiToken(): Promise<string | null> {
   return invoke<string | null>("get_cached_api_token")
 }
 
-export async function setCachedApiToken(token: string): Promise<void> {
-  await invoke("set_cached_api_token", { token })
-}
-
-export async function clearCachedApiToken(): Promise<void> {
-  await invoke("clear_cached_api_token")
-}
-
 export async function writeBase64File(path: string, content: string): Promise<void> {
   await invoke("write_base64_file", { path, content })
 }
 
-export async function ensureDesktopApiToken(): Promise<string> {
-  const cached = await getCachedApiToken()
-  if (cached) return cached
-  const token = generateToken()
-  await setCachedApiToken(token)
-  return token
-}
-
 export async function backendRequest<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "DELETE" | "PUT",
   path: string,
   body?: unknown,
 ): Promise<T> {
@@ -159,7 +141,7 @@ function isTauriRuntime(): boolean {
 }
 
 async function browserBackendRequest<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "DELETE" | "PUT",
   path: string,
   body?: unknown,
 ): Promise<T> {

@@ -36,7 +36,6 @@ async def rewrite_query_for_retrieval(
     conversation_history: str | None = None,
 ) -> str | None:
     """把自然语言问题整理成单条检索查询；无有效改写时交由原查询兜底。"""
-    rewrite_config = model_config.model_copy(update={"enableThinking": False})
     system_content = (
         "你负责改写本地知识库的检索查询。将口语或模糊的问题整理成更明确的单条查询。"
         "保留专有名词、数字、版本号、否定和用户限定条件；不得回答问题或添加原问题中没有的事实。"
@@ -56,7 +55,7 @@ async def rewrite_query_for_retrieval(
         {"role": "system", "content": system_content},
         {"role": "user", "content": user_content},
     ]
-    raw = await chat_completion(rewrite_config, messages)
+    raw = await chat_completion(model_config, messages)
     rewritten = _THINK_RE.sub("", raw or "").strip()
     if not rewritten:
         return None

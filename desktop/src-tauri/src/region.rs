@@ -9,10 +9,10 @@ use tauri::{
 
 const REGION_CONFIG_FILE: &str = "region-box-config.json";
 const REGION_SCREENSHOT_FILE: &str = "tabkeep_region.png";
-const DEFAULT_REGION_PANEL_WIDTH: u32 = 420;
-const DEFAULT_REGION_PANEL_HEIGHT: u32 = 150;
+const DEFAULT_REGION_PANEL_WIDTH: u32 = 480;
+const DEFAULT_REGION_PANEL_HEIGHT: u32 = 264;
 const MIN_REGION_PANEL_WIDTH: u32 = 280;
-const MIN_REGION_PANEL_HEIGHT: u32 = 140;
+const MIN_REGION_PANEL_HEIGHT: u32 = 220;
 const REGION_PANEL_GAP: i32 = 10;
 const MIN_REGION_WIDTH: u32 = 120;
 const MIN_REGION_HEIGHT: u32 = 60;
@@ -111,6 +111,7 @@ pub fn open_windows(app: &AppHandle) -> Result<RegionBoxConfig, String> {
         WebviewUrl::App("index.html?view=region-box".into()),
     )
     .title("TabKeep Region Box")
+    .content_protected(cfg!(windows))
     .inner_size(config.width as f64, config.height as f64)
     .min_inner_size(MIN_REGION_WIDTH as f64, MIN_REGION_HEIGHT as f64)
     .position(config.x as f64, config.y as f64)
@@ -130,6 +131,7 @@ pub fn open_windows(app: &AppHandle) -> Result<RegionBoxConfig, String> {
         WebviewUrl::App("index.html?view=region-panel".into()),
     )
     .title("TabKeep Region Translator")
+    .content_protected(cfg!(windows))
     .inner_size(config.panel_width as f64, config.panel_height as f64)
     .min_inner_size(
         MIN_REGION_PANEL_WIDTH as f64,
@@ -217,7 +219,7 @@ pub fn sync_from_box_window(app: &AppHandle) -> Result<RegionBoxConfig, String> 
             .outer_position()
             .map_err(|err| format!("读取区域框位置失败: {err}"))?;
         let size = window
-            .outer_size()
+            .inner_size()
             .map_err(|err| format!("读取区域框尺寸失败: {err}"))?;
         config.x = position.x;
         config.y = position.y;
@@ -238,7 +240,7 @@ pub fn set_passthrough(app: &AppHandle, pass_through: bool) -> Result<RegionBoxC
             config.x = position.x;
             config.y = position.y;
         }
-        if let Ok(size) = window.outer_size() {
+        if let Ok(size) = window.inner_size() {
             config.width = size.width;
             config.height = size.height;
         }
@@ -292,8 +294,18 @@ pub fn save_live_box_config(
     Ok(config)
 }
 
-pub fn capture_region(app: &AppHandle, config: &RegionBoxConfig) -> Result<PathBuf, String> {
-    let config = sanitize_config(config.clone());
+fn grab(app: &AppHandle, config: &RegionBoxConfig) -> Result<screenshots::Image, String> {
+    let mut config = sanitize_config(config.clone());
+    // Stored coordinates position the outer window. The transparent resize
+    // border on Windows is outside the webview and must not enter OCR.
+    if let Some(window) = app.get_webview_window("region-box") {
+        let origin = window.inner_position().map_err(|e| format!("读取选区位置失败: {e}"))?;
+        let size = window.inner_size().map_err(|e| format!("读取选区大小失败: {e}"))?;
+        config.x = origin.x;
+        config.y = origin.y;
+        config.width = size.width;
+        config.height = size.height;
+    }
     if config.width < MIN_REGION_WIDTH || config.height < MIN_REGION_HEIGHT {
         return Err("区域框太小,请放大后再识别".to_string());
     }
@@ -308,6 +320,34 @@ pub fn capture_region(app: &AppHandle, config: &RegionBoxConfig) -> Result<PathB
     let image = screen
         .capture_area(relative_x, relative_y, config.width, config.height)
         .map_err(|err| format!("捕获区域失败: {err}"))?;
+    Ok(image)
+}
+
+// Hash quantized samples before encoding. No temporary files on unchanged frames.
+pub fn frame_key(app: &AppHandle, config: &RegionBoxConfig) -> Result<String, String> {
+    use std::hash::{Hash, Hasher};
+    let image = grab(app, config)?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (config.x, config.y, image.width(), image.height()).hash(&mut hash);
+    let stride = (image.rgba().len() / 4 / 90000).max(1);
+    // Rounded window corners may expose a few pixels of the moving desktop.
+    // Keep the edge strips (including subtitles), skipping just the corners.
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let corner = 12.min(height / 8).min(width / 8);
+    for (i, pixel) in image.rgba().chunks_exact(4).enumerate().step_by(stride) {
+        let (x, y) = (i % width, i / width);
+        if (x < corner || x >= width - corner) && (y < corner || y >= height - corner) {
+            continue;
+        }
+        let light = (pixel[0] as u16 + 2 * pixel[1] as u16 + pixel[2] as u16) / 4;
+        hash.write_u8((light >> 4) as u8);
+    }
+    Ok(format!("{:016x}", hash.finish()))
+}
+
+pub fn capture_region(app: &AppHandle, config: &RegionBoxConfig) -> Result<PathBuf, String> {
+    let image = grab(app, config)?;
     let bytes = image
         .to_png(Compression::Fast)
         .map_err(|err| format!("编码区域截图失败: {err}"))?;

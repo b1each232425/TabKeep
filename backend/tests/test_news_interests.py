@@ -32,6 +32,81 @@ class NewsInterestTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.workspace.teardown()
 
+    def test_outcome_attribution_and_privacy(self):
+        from services.news import outcomes
+        _, item = self.create_item("Rust 代码优化", "https://example.test/post")
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        path = "/news/interests/outcomes"
+        self.assertIn(client.get(path).status_code, (401, 403))
+        def post(action, surface=None):
+            event = dict(eventType=action, eventKey="event-key-"+action, itemId=item,
+                         surface=surface, topic="rust" if surface else None)
+            result = client.post("/news/interests/events", headers=self.headers, json={"events":[event]})
+            self.assertEqual(result.status_code, 200, result.text)
+        post("reader_impression", "daily")
+        post("reader_impression", "daily")
+        post("recommendation_click", "daily")
+        post("reader_deep_read")
+        post("not_interested")
+        self.assertEqual(outcomes.report(7, "daily")["current"]["negative"], 1)
+        post("clear_feedback")
+        post("reader_impression", "feed")
+        current = client.get(path+"?surface=daily", headers=self.headers).json()["current"]
+        for key in ["views", "matches", "clicks", "deep"]:
+            self.assertEqual(current[key], 1)
+        self.assertEqual(current["negative"], 0)
+        self.assertEqual(outcomes.report(7, "feed")["current"]["repeats"], 1)
+        self.assertNotIn(item, str(current))
+        db.clear_interest_data()
+        self.assertEqual(outcomes.report(30, "all")["current"]["views"], 0)
+
+    def test_fatigue_waits_for_distinct_unanswered_articles(self):
+        from services.news import outcomes
+        now = interest._now()
+        views = [dict(time=now-timedelta(days=2), topic="Rust", article=i, actions=set()) for i in [1, 1, 2, 3]]
+        with patch.object(outcomes, "observations", return_value=views):
+            self.assertEqual(outcomes.fatigue(now), {"rust"})
+            views[-1]["time"] = now
+            self.assertEqual(outcomes.fatigue(now), set())
+            views[-1]["time"] = now-timedelta(days=2)
+            views[-1]["actions"].add("click")
+            self.assertEqual(outcomes.fatigue(now), set())
+
+    def test_saved_note_only_learns_existing_news_once(self):
+        url = "https://example.test/backend"
+        _, key = self.create_item("Rust runtime", url)
+        interest.record_saved_article(url)
+        interest.record_saved_article(url)
+        interest.record_saved_article("https://example.test/unrelated")
+        events = db.list_interest_events("2000", "2099", reader_only=True)
+        self.assertEqual([(e["news_item_id"], e["event_type"]) for e in events], [(key, "saved_note")])
+        self.assertIn("rust", [t["key"] for t in interest.rebuild_profile()["topics"]])
+
+    def test_semantic_examples_respect_consent_and_feedback(self):
+        from services.news import semantic
+        now = interest._now()
+        event = dict(occurred_at=interest._iso(now), event_type="like", origin="reader",
+                     news_item_id="first", linked_item_content="article about memory management")
+        with patch.object(db, "background_policy", return_value="off"):
+            self.assertFalse(semantic.reading_examples(now, [event], []))
+        with patch.object(db, "background_policy", return_value="all"):
+            examples = semantic.reading_examples(now, [event, dict(event, news_item_id="second",
+                event_type="not_interested"), dict(event, news_item_id="third", source_type="web_monitor")], [])
+        self.assertEqual(len(examples), 2)
+        scores = {}
+        semantic.blend_readings(scores, {"first":[1,0], "related":[1,0], "avoid":[0,1]}, examples, [[1,0],[0,1]])
+        self.assertNotIn("first", scores)
+        self.assertGreater(scores["related"]["reading_delta"], 0)
+        self.assertLess(scores["avoid"]["reading_delta"], 0)
+
+    def test_specific_topics_instead_of_ui_and_repository_noise(self) -> None:
+        tokens = interest._tokens("James-FS/CompeManage 个人动态记录 视频 资源 仓库动态 Release PR issue")
+        self.assertEqual(tokens, {"compemanage"})
+        self.assertEqual(interest._tokens("DeepSeek TabKeep 英雄联盟 绝区零玩家"),
+                         {"deepseek", "tabkeep", "英雄联盟", "绝区零"})
+        self.assertIn("视频编码", interest._tokens("视频编码"))
+
     def test_chinese_tokenizer_keeps_words_instead_of_overlapping_ngrams(self) -> None:
         tokens = interest._tokens("人工智能领域的深度学习模型")
 
@@ -174,6 +249,87 @@ class NewsInterestTestCase(unittest.TestCase):
         self.assertEqual(weights["开始"], 0.0)
         self.assertGreater(weights["rust"], 0.0)
 
+    def test_history_noise_limits_apply_to_scoring_only(self) -> None:
+        now = datetime(2026, 12, 15, 10, tzinfo=timezone.utc)
+        def visit(path: str, minutes: int = 0) -> dict[str, object]:
+            return {
+                "event_type": "history_visit", "title": "Rust", "source_id": "a",
+                "occurred_at": interest._iso(now - timedelta(minutes=minutes)),
+                "canonical_url": "https://example.test/" + path,
+            }
+
+        events = [visit("post"), visit("post", 2), visit("post", 31), visit("login"), visit("search?q=rust")]
+        self.assertEqual(len(interest._effective_events(events)), 2)
+        self.assertEqual(len(events), 5)
+        self.assertEqual(
+            interest._source_affinity_scores(events, now),
+            interest._source_affinity_scores([events[0], events[2]], now),
+        )
+        visits = [visit(str(i)) for i in range(30)] + [visit("older", 1440)]
+        self.assertEqual(len(interest._effective_events(visits)), 13)
+        self.assertGreater(interest.semantic.topic_strength(100) - interest.semantic.topic_strength(17), 0.09)
+
+    def test_reader_levels_count_only_strongest_per_day_and_demote_read_article(self) -> None:
+        _, item_id = self.create_item("Rust", "https://example.test/levels", "Rust")
+        with TestClient(app) as client:
+            for index, kind in enumerate(("reader_read", "reader_deep_read", "reader_select")):
+                response = client.post("/news/interests/events", headers=self.headers, json={
+                    "events": [{"eventKey": f"read-level-{index}", "eventType": kind, "itemId": item_id}]
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+        profile = interest.current_profile()
+        self.assertAlmostEqual(profile["topics"][0]["score"], 1.5, places=3)
+        self.assertEqual(profile["topics"][0]["evidenceCount"], 1)
+        rows = [{"id": key, "title": "Rust", "content": "Rust"} for key in [item_id, "unread"]]
+        rows.append({"id": "other", "title": "Gardening"})
+        events = db.list_interest_events(profile["windowStart"], profile["windowEnd"])
+        ranked = interest._rank_candidate_rows(rows, profile["topics"], events, interest._now())
+        self.assertEqual([entry["row"]["id"] for entry in ranked], ["unread", item_id])
+
+    def test_active_and_negative_terms_survive_a_full_history_profile(self) -> None:
+        now = interest._now()
+        events = [
+            {"event_type": "history_visit", "origin": "browser_extension",
+             "title": f"subject{i}", "canonical_url": f"https://site{i}.test/item",
+             "occurred_at": interest._iso(now - timedelta(days=day))}
+            for day in range(12) for i in range(45)
+        ]
+        events.extend([
+            {"event_type": "reader_select", "news_item_id": "chosen", "display_title": "Chosen",
+             "occurred_at": interest._iso(now)},
+            {"event_type": "not_interested", "news_item_id": "skipped", "display_title": "Subject1",
+             "occurred_at": interest._iso(now)},
+        ])
+        with patch.object(db, "list_interest_events", return_value=events), patch.object(db, "save_interest_profile"):
+            profile = interest.rebuild_profile()
+        terms = {topic["key"]: topic["score"] for topic in profile["topics"]}
+        self.assertEqual(len(terms), 40)
+        self.assertGreater(terms["chosen"], 0)
+        self.assertLess(terms["subject1"], 0)
+        self.assertLess(max(terms.values()), 1.5)
+
+    def test_dislike_excludes_before_pagination_and_clear_restores_neutral(self) -> None:
+        _, item_id = self.create_item("Rust", "https://example.test/skip", "Rust")
+        with TestClient(app) as client:
+            def send(kind: str) -> None:
+                result = client.post("/news/interests/events", headers=self.headers, json={
+                    "events": [{"eventKey": "feedback-" + kind, "eventType": kind, "itemId": item_id}]
+                })
+                self.assertEqual(result.json()["accepted"], 1)
+
+            send("reader_read")
+            send("not_interested")
+            self.assertEqual(interest._recommendable_items(None, None), [])
+            result = client.get("/news/items?view=recommended&limit=1", headers=self.headers).json()
+            self.assertEqual(result["total"], 0)
+            self.assertEqual(result["items"], [])
+            self.assertEqual(client.get("/news/items", headers=self.headers).json()["items"][0]["userFeedback"], "not_interested")
+            send("clear_feedback")
+            restored = client.get("/news/items?view=recommended", headers=self.headers).json()
+            self.assertEqual(restored["items"][0]["id"], item_id)
+            self.assertIsNone(restored["items"][0]["userFeedback"])
+            self.assertGreater(interest.current_profile()["topics"][0]["score"], 0)
+
     def test_generic_profile_term_cannot_match_when_candidate_idf_is_zero(self) -> None:
         contribution = interest._topic_match_strength(
             {"score": 1.0, "keywords": ["开始"]},
@@ -184,7 +340,7 @@ class NewsInterestTestCase(unittest.TestCase):
 
         self.assertEqual(contribution, 0.0)
 
-    def test_body_match_dominates_and_title_alone_cannot_trigger_recommendation(self) -> None:
+    def test_title_fallback_for_empty_and_short_body_keeps_body_match_stronger(self) -> None:
         topic = {"score": 1.0, "keywords": ["rust"]}
         idf_weights = {"rust": 1.0}
 
@@ -194,8 +350,9 @@ class NewsInterestTestCase(unittest.TestCase):
             topic, {"rust"}, {"rust"}, idf_weights
         )
 
-        self.assertEqual(title_only_score, 0.0)
-        self.assertGreater(body_score, 0.0)
+        self.assertGreater(title_only_score, 0.0)
+        self.assertGreater(body_score, title_only_score)
+        self.assertEqual(interest._topic_match_strength(topic, {"rust"}, {"cooking"}, idf_weights), 0)
         self.assertGreater(title_and_body_score, body_score)
 
     def test_recommendation_tokenizes_body_beyond_previous_preview_limit(self) -> None:
@@ -208,7 +365,7 @@ class NewsInterestTestCase(unittest.TestCase):
 
         tokenized, _documents = interest._tokenize_recommendation_candidates(rows, None)
 
-        self.assertIn("distinctive", tokenized[0][2])
+        self.assertIn("distinctivebodyterm", tokenized[0][2])
 
     def create_item(self, title: str, url: str, content: str = "测试摘要") -> tuple[str, str]:
         source_id = f"source-{self._testMethodName}"
@@ -338,7 +495,7 @@ class NewsInterestTestCase(unittest.TestCase):
         self.assertEqual(profile.status_code, 200, profile.text)
         self.assertGreater(profile.json()["profile"]["eventCount"], 0)
         alliance_topic = next(
-            topic for topic in profile.json()["profile"]["topics"] if topic["label"] == "联盟"
+            topic for topic in profile.json()["profile"]["topics"] if topic["label"] == "英雄联盟"
         )
         self.assertLess(alliance_topic["score"], 0)
         self.assertEqual(cleared.status_code, 200, cleared.text)
@@ -508,9 +665,9 @@ class NewsInterestTestCase(unittest.TestCase):
         self.assertEqual(recommended.json()["view"], "recommended")
         self.assertEqual(recommended.json()["recommendationState"], "keyword_fallback")
         self.assertEqual(recommended.json()["items"][0]["id"], "item-rust-topic")
-        self.assertIn("匹配兴趣", recommended.json()["items"][0]["recommendationReason"])
+        self.assertIn("匹配近期兴趣", recommended.json()["items"][0]["recommendationReason"])
         self.assertNotIn("item-cooking-topic", [item["id"] for item in recommended.json()["items"]])
-        self.assertNotIn("item-rust-title-only", [item["id"] for item in recommended.json()["items"]])
+        self.assertIn("item-rust-title-only", [item["id"] for item in recommended.json()["items"]])
 
     def test_recommended_items_use_rrf_when_embedding_is_configured(self) -> None:
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -578,8 +735,8 @@ class NewsInterestTestCase(unittest.TestCase):
         result_by_id = {str(item["id"]): item for item in result["items"]}
         self.assertEqual(result["recommendation_state"], "ready")
         self.assertIn("item-rrf-semantic", result_by_id)
-        self.assertTrue(str(result_by_id["item-rrf-semantic"]["recommendation_reason"]).startswith("RRF 融合："))
-        self.assertIn("未进入关键词榜单", result_by_id["item-rrf-semantic"]["recommendation_reason"])
+        self.assertIn("rust", result_by_id["item-rrf-semantic"]["recommendation_reason"])
+        self.assertNotIn("RRF", result_by_id["item-rrf-semantic"]["recommendation_reason"])
         score_candidates.assert_awaited_once()
 
     def test_like_feedback_learns_topics_from_article_body(self) -> None:
@@ -611,7 +768,7 @@ class NewsInterestTestCase(unittest.TestCase):
         profile = interest.rebuild_profile()
 
         self.assertEqual(profile["topics"], [])
-        self.assertEqual(profile["algorithmVersion"], "local-keywords-v5")
+        self.assertEqual(profile["algorithmVersion"], interest.ALGORITHM_VERSION)
 
         interest.record_reader_events([
             {"event_key": "open-is-weak", "event_type": "open_original", "item_id": item_id}
@@ -775,6 +932,11 @@ class NewsInterestTestCase(unittest.TestCase):
         }
         with TestClient(app) as client:
             denied = client.post("/news/interests/history-visits", json={"visits": [visit]})
+            paused = client.post("/news/interests/history-visits", headers=self.headers, json={"visits": [visit]})
+            self.assertEqual(paused.json()["accepted"], 0)
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM history_visits").fetchone()[0], 0)
+                conn.execute("UPDATE history_consent SET mode='now',since=1")
             invalid_url = client.post(
                 "/news/interests/history-visits",
                 headers=self.headers,

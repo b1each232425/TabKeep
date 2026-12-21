@@ -1,0 +1,70 @@
+.tk-session-grid {
+  grid-template-columns: clamp(230px, var(--tk-pane-size), 48%) 8px minmax(0, 1fr);
+  height: clamp(430px, calc(100dvh - 268px), 1040px);
+}
+.tk-session-list,
+.tk-session-detail {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.tk-session-list .tk-detail-choice {
+  grid-template-columns: minmax(0, 1fr);
+}
+.tk-session-detail {
+  padding: 14px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-panel-radius);
+  background: white;
+  overflow: auto;
+}
+.tk-session-detail > * {
+  flex-shrink: 0;
+}
+.tk-session-detail > .tk-inline-name {
+  flex: none;
+}
+.tk-session-detail .tk-session-visits {
+  flex: 1 1 auto;
+  min-height: 135px;
+  overflow: auto;
+  border-block: 1px solid var(--ui-line);
+}
+.tk-session-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 10px 6px;
+  cursor: pointer;
+}
+.tk-session-row + .tk-session-row {
+  border-top: 1px solid #edf2f7;
+}
+.tk-session-row:hover,
+.tk-session-row:focus-within {
+  background: var(--ui-hover);
+}
+.tk-session-dialog .tk-session-detail {
+  height: min(580px, 65dvh);
+  border: 0;
+  padding: 0;
+}
+@container workspace (max-width: 700px) {
+  .tk-session-grid {
+    height: auto;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .tk-session-grid > .tk-divider {
+    display: none;
+  }
+  .tk-session-list {
+    max-height: 240px;
+  }
+  .tk-session-grid .tk-session-detail {
+    height: 540px;
+  }
+}

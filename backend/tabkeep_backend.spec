@@ -12,13 +12,18 @@ if not NEWS_WEB_DIR.is_dir():
     )
 
 datas = [
+    (str(BACKEND_DIR.parent / "scripts/ocr-licenses"), "licenses/ocr"),
+    (str(BACKEND_DIR.parent / "LICENSE"), "."),
+    (str(BACKEND_DIR.parent / ".release" / "ocr-components" / "manifest.json"), "ocr-components"),
+    (str(BACKEND_DIR.parent / ".release" / "ocr-components" / "migration"), "ocr-components/migration"),
+    (str(BACKEND_DIR.parent / "desktop" / "package.json"), "."),
     (str(NEWS_WEB_DIR), "web_static"),
     (str(BACKEND_DIR / "services" / "news" / "THIRD_PARTY_NOTICES.md"), "services/news"),
 ]
 binaries = []
 hiddenimports = []
 
-for package in ("jieba", "lancedb", "manga_ocr", "playwright", "qrcode"):
+for package in ("jieba", "lancedb", "playwright", "qrcode", "tldextract", "tzdata"):
     package_datas, package_binaries, package_hiddenimports = collect_all(package)
     datas += package_datas
     binaries += package_binaries
@@ -26,26 +31,19 @@ for package in ("jieba", "lancedb", "manga_ocr", "playwright", "qrcode"):
 
 for package in (
     "lancedb",
-    "manga-ocr",
-    "transformers",
-    "tokenizers",
-    "safetensors",
-    "huggingface-hub",
 ):
     datas += copy_metadata(package)
 
 hiddenimports += [
     "onnxruntime",
     "pyarrow",
-    "torch",
-    "transformers",
     "qrcode",
 ]
 hiddenimports += collect_submodules("uvicorn.protocols.websockets")
 hiddenimports += collect_submodules("websockets")
 
 a = Analysis(
-    [str(BACKEND_DIR / "main.py")],
+    [str(BACKEND_DIR / "release" / "entry.py")],
     pathex=[str(BACKEND_DIR)],
     binaries=binaries,
     datas=datas,
@@ -54,6 +52,10 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        "torch",
+        "torchvision",
+        "transformers",
+        "manga_ocr",
         "IPython",
         "jupyter",
         "matplotlib",

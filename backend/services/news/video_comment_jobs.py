@@ -1,4 +1,4 @@
-"""话题搜索视频评论的短期内存任务管理。"""
+"""话题搜索评论的短期内存任务管理。"""
 
 import asyncio
 import time
@@ -11,7 +11,6 @@ from urllib.parse import urlsplit, urlunsplit
 from schemas.news import (
     TopicSearchCommentTaskResponse,
     TopicSearchVideoComments,
-    VideoTopicSearchProvider,
 )
 from services.news.topic_search_diagnostics import log_topic_search_diagnostic
 
@@ -23,8 +22,9 @@ ACTIVE_TASK_TTL_SECONDS = 15 * 60
 COMPLETED_TASK_TTL_SECONDS = 30 * 60
 EXPIRED_TOMBSTONE_SECONDS = 5 * 60
 JANITOR_INTERVAL_SECONDS = 30
-VIDEO_PROVIDERS = {"douyin", "bilibili", "kuaishou"}
-VIDEO_PROVIDER_DOMAINS = {
+COMMENT_PROVIDER_DOMAINS = {
+    "weibo": ("weibo.com",),
+    "xiaoheihe": ("www.xiaoheihe.cn",),
     "douyin": ("douyin.com",),
     "bilibili": ("bilibili.com", "b23.tv"),
     "kuaishou": ("kuaishou.com", "gifshow.com"),
@@ -77,12 +77,12 @@ class VideoCommentJobManager:
         collector: CommentCollector,
         request_id: str | None = None,
     ) -> str | None:
-        """筛选并复制视频白名单字段，然后立即启动短期评论任务。"""
+        """筛选并复制评论任务所需字段，然后立即启动短期评论任务。"""
         videos: list[dict[str, Any]] = []
         for item in items:
             provider = str(item.get("provider") or "")
             key = str(item.get("key") or "").strip()
-            if provider not in VIDEO_PROVIDERS or not key:
+            if provider not in COMMENT_PROVIDER_DOMAINS or not key:
                 continue
             videos.append(
                 {
@@ -225,7 +225,7 @@ class VideoCommentJobManager:
                 mark_provider_paused(video, provider, video_hash)
                 return
 
-            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(MAX_PROVIDER_CONCURRENCY))
+            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe"} else MAX_PROVIDER_CONCURRENCY))
             pacing_lock = self._provider_pacing_locks.setdefault(provider, asyncio.Lock())
             async with semaphore:
                 # 等待并发名额期间，平台上的其他视频可能已经触发了限流或登录墙。
@@ -481,7 +481,7 @@ def _safe_platform_url(provider: str, value: Any) -> str | None:
             return None
         if parsed.username is not None or parsed.password is not None:
             return None
-        if not any(hostname == domain or hostname.endswith(f".{domain}") for domain in VIDEO_PROVIDER_DOMAINS[provider]):
+        if not any(hostname == domain or hostname.endswith(f".{domain}") for domain in COMMENT_PROVIDER_DOMAINS[provider]):
             return None
         return urlunsplit((parsed.scheme.casefold(), parsed.netloc.casefold(), parsed.path[:1800], "", ""))
     except (KeyError, ValueError):

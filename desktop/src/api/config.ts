@@ -1,33 +1,37 @@
 import type {
   BackendConfigResponse,
+  KnowledgeConfig,
   ModelConfig,
   NoteAdapterConfig,
   TabCategory,
 } from "../types"
-import { BackendRequestError, backendRequest, ensureDesktopApiToken } from "./client"
+import { BackendRequestError, backendRequest } from "./client"
 import { DEFAULT_MODEL_CONFIG, DEFAULT_NOTE_ADAPTER } from "./defaults"
 
 export async function loadBackendConfig(): Promise<{
   modelConfig: ModelConfig
   tabCategories: TabCategory[]
   noteAdapter: NoteAdapterConfig
+  noteConfigured: boolean
 }> {
   const config = await backendRequest<BackendConfigResponse>("GET", "/config")
   const noteAdapter = await backendRequest<NoteAdapterConfig | null>("GET", "/notes/config")
   return {
     modelConfig: { ...DEFAULT_MODEL_CONFIG, ...(config.modelConfig ?? {}) },
     tabCategories: Array.isArray(config.tabCategories) ? config.tabCategories : [],
+    noteConfigured: Boolean(noteAdapter),
     noteAdapter: { ...DEFAULT_NOTE_ADAPTER, ...(noteAdapter ?? {}) },
   }
 }
 
 export async function syncConfigToBackend(partial: {
+  embedding?: KnowledgeConfig["embedding"]
   modelConfig?: ModelConfig
   tabCategories?: TabCategory[]
   noteAdapter?: NoteAdapterConfig
 }): Promise<void> {
-  const apiToken = await ensureDesktopApiToken()
-  const body: Record<string, unknown> = { apiToken }
+  const body: Record<string, unknown> = {}
+  if (partial.embedding) body.embedding = partial.embedding
   if (partial.modelConfig !== undefined) body.modelConfig = partial.modelConfig
   if (partial.tabCategories !== undefined) body.tabCategories = partial.tabCategories
   if (partial.noteAdapter !== undefined) body.noteAdapter = partial.noteAdapter

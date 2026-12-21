@@ -87,6 +87,20 @@ def search(vector: list[float], limit: int) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def chunk_ids() -> set[str]:
+    """Read IDs only, without loading vectors or truncating large libraries."""
+    import lancedb
+
+    database = lancedb.connect(str(LANCE_DIR))
+    if TABLE_NAME not in set(_table_names(database)):
+        return set()
+    table = database.open_table(TABLE_NAME)
+    count = table.count_rows()
+    if not count:
+        return set()
+    return {r["chunk_id"] for r in table.search().select(["chunk_id"]).limit(count).to_list()}
+
+
 def list_records(limit: int = 2000) -> list[dict[str, Any]]:
     import lancedb
 

@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TabKeep",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "com.tabkeep.desktop",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:5174",
+    "devUrl": "http://localhost:38474",
     "beforeDevCommand": "pnpm dev",
     "beforeBuildCommand": "pnpm build"
   },
@@ -22,6 +22,17 @@
         "resizable": true,
         "decorations": false,
         "visible": true,
+        "center": true
+      },
+      {
+        "label": "ocr-result",
+        "title": "TabKeep OCR",
+        "url": "index.html?view=ocr-result",
+        "width": 560,
+        "height": 680,
+        "visible": false,
+        "focus": false,
+        "alwaysOnTop": true,
         "center": true
       }
     ],

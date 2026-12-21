@@ -4,7 +4,11 @@ Obsidian / Markdown 文件夹适配器。
 不依赖 Obsidian 插件,直接把收藏写成 Markdown 文件。这样同一套输出也能给
 Logseq、VS Code、Typora、Git 仓库等普通 Markdown 工作流使用。
 """
+import asyncio
 import threading
+from tempfile import TemporaryFile
+from services import storage
+from services.note.collection import save_organized
 from pathlib import Path
 
 from logger import logger
@@ -38,9 +42,8 @@ class ObsidianAdapter:
                 return False, f"路径不是文件夹:{self.vault}"
             folder = self._default_dir()
             folder.mkdir(parents=True, exist_ok=True)
-            test_file = folder / ".tabkeep-test"
-            test_file.write_text("ok", encoding="utf-8")
-            test_file.unlink()
+            with TemporaryFile(dir=folder) as probe:
+                probe.write(b"ok")
             return True, None
         except OSError as e:
             logger.exception(f"obsidian test fail: {e}")
@@ -50,7 +53,12 @@ class ObsidianAdapter:
         """Obsidian 模式把整个 vault 当成一个 notebook。"""
         if not self.vault:
             return []
-        return [NotebookInfo(id="obsidian", name=f"Obsidian Vault: {self.vault}")]
+        options = storage.get_collection()
+        return [NotebookInfo(
+            id="obsidian", name=f"Obsidian Vault: {self.vault}",
+            auto_organize=not self.config.defaultTargetDoc and options.enabled,
+            confirm_folder=options.confirm,
+        )]
 
     async def list_docs(self, _notebook_id: str) -> list[DocNode]:
         """列出默认目录下已有 Markdown 文件,供弹窗选择追加目标。"""
@@ -76,14 +84,22 @@ class ObsidianAdapter:
                         f.write(body)
                 return SaveResult(ok=True, note_id=self._relative(path))
 
-            path = self._new_note_path(req.title)
+            options = storage.get_collection()
+            if options.enabled:
+                def organize():
+                    with _lock:
+                        return save_organized(self.vault, self._new_note_path(req.title).parent, req, options)
+
+                return await asyncio.to_thread(organize)
+
             body = markdown_note(req.title, req.url, req.content, req.mode, include_frontmatter=True)
             with _lock:
+                path = self._new_note_path(req.title)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(body, encoding="utf-8")
             logger.info(f"obsidian save ok: {path}")
             return SaveResult(ok=True, note_id=self._relative(path))
-        except OSError as e:
+        except (OSError, ValueError) as e:
             logger.exception(f"obsidian save fail: {e}")
             return SaveResult(ok=False, error=f"Obsidian/Markdown 写入失败:{e}")
 

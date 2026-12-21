@@ -4,18 +4,22 @@
   "scripts": {
     "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -NoEval",
     "dev:app": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -NoEval",
+    "dev:backend:eval": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only backend -EvaluationBackend",
     "dev:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only backend",
     "dev:extension": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only extension",
     "dev:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only desktop",
     "dev:news-reader": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only news-reader",
     "dev:eval": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Only eval",
     "mcp": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tabkeep-mcp.ps1",
-    "skill:export": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export-standalone-skill.ps1",
     "release:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-backend.ps1",
     "release:desktop": "pnpm --dir desktop tauri:build:release",
     "release:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1",
+    "version:sync": "node scripts/version.mjs",
+    "accept:upgrade": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/accept-windows-upgrade.ps1",
     "accept:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/accept-windows-install.ps1",
-    "test:backend": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$env:PYTHONDONTWRITEBYTECODE='1'; & 'C:\\Users\\yeweixuan\\.conda\\envs\\tabkeep\\python.exe' -m unittest discover -s backend/tests\"",
-    "mock:obsidian": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\Users\\yeweixuan\\.conda\\envs\\tabkeep\\python.exe' scripts/mock_obsidian_vault.py --force\""
+    "test:backend": "pwsh -NoProfile -File scripts/check-beta.ps1 -BackendOnly",
+    "check:beta": "pwsh -NoProfile -File scripts/check-beta.ps1",
+    "test:extension": "pnpm --dir extension test",
+    "mock:obsidian": "python scripts/mock_obsidian_vault.py --force"
   }
 }

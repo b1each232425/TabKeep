@@ -95,6 +95,7 @@ class NewsRecommendationEvaluationTests(unittest.TestCase):
         self.assertEqual(len({record["contentFingerprint"] for record in records}), 30)
         self.assertEqual(manifest["labels"], {})
         self.assertTrue(all("title" not in record and "content" not in record for record in records))
+        self.assertTrue(all(isinstance(record["wasRead"], bool) for record in records))
         self.assertGreaterEqual(len({record["sourceId"] for record in records}), 4)
         self.assertGreaterEqual(len({record["publishedMonth"] for record in records if record["publishedMonth"] != "undated"}), 2)
         self.assertTrue({"top", "middle", "tail", "unranked"}.issuperset(
@@ -129,7 +130,9 @@ class NewsRecommendationEvaluationTests(unittest.TestCase):
     def test_batch_skips_duplicate_content_from_another_source(self) -> None:
         original = db.get_item(self.created_items[0])
         self.assertIsNotNone(original)
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        # 候选按时间倒序去重，固定副本早于原文，避免跨秒时保留对象反转。
+        published = datetime.fromisoformat(str(original["published_at"]).replace("Z", "+00:00"))
+        timestamp = (published - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
         source_id = "eval-duplicate-source"
         db.create_source(source_id, "https://duplicate.example.test/rss", "重复来源", timestamp)
         db.complete_fetch(
@@ -295,9 +298,10 @@ class NewsRecommendationEvaluationTests(unittest.TestCase):
         self.assertEqual(changed_text, first)
         self.assertEqual(changed_model, first)
         self.assertEqual(mock_embed.await_count, 3)
-        cache_text = evaluation._embedding_cache_path().read_text(encoding="utf-8")
-        self.assertNotIn("body one", cache_text)
-        self.assertNotIn("private-test-key", cache_text)
+        cache_bytes = evaluation._embedding_cache_path().read_bytes()
+        self.assertEqual(len(evaluation._load_embedding_cache()), 3)
+        self.assertNotIn(b"body one", cache_bytes)
+        self.assertNotIn(b"private-test-key", cache_bytes)
 
     def test_embedding_input_uses_body_only_and_strips_url_and_html(self) -> None:
         text = evaluation._body_embedding_text(

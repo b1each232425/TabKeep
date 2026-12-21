@@ -1,6 +1,128 @@
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react"
 import { createPortal } from "react-dom"
+import {
+  createContext,
+  forwardRef,
+  useLayoutEffect,
+  useRef,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+  type ButtonHTMLAttributes,
+  type FocusEvent,
+  type PointerEvent,
+  type ReactNode,
+} from "react"
+import { Dialog } from "./overlays"
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, MessageCircle } from "lucide-react"
+
+type TooltipState = {
+  hoveredId: string | null
+  focusedId: string | null
+  setHoveredId: (id: string | null) => void
+  setFocusedId: (id: string | null) => void
+}
+
+const TooltipContext = createContext<TooltipState | null>(null)
+
+export function TooltipScope({ children }: { children: ReactNode }) {
+  const [hoveredId, setHoveredId] = useState<string | null>(null)
+  const [focusedId, setFocusedId] = useState<string | null>(null)
+  const value = useMemo(() => ({ hoveredId, focusedId, setHoveredId, setFocusedId }), [hoveredId, focusedId])
+  return <TooltipContext.Provider value={value}>{children}</TooltipContext.Provider>
+}
+
+function ButtonHint({ anchor, label, dismiss }: {
+  anchor: HTMLButtonElement
+  label: string
+  dismiss: () => void
+}) {
+  const ref = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    const hint = ref.current!
+    const place = () => {
+      const rect = anchor.getBoundingClientRect()
+      if (!rect.width || !rect.height) return dismiss()
+      const left = rect.left + (rect.width - hint.offsetWidth) / 2
+      const top = rect.bottom + 6 + hint.offsetHeight <= window.innerHeight
+        ? rect.bottom + 6 : rect.top - hint.offsetHeight - 6
+      hint.style.left = Math.max(6, Math.min(left, window.innerWidth - hint.offsetWidth - 6)) + "px"
+      hint.style.top = Math.max(6, top) + "px"
+    }
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") dismiss()
+    }
+    place()
+    window.addEventListener("resize", place)
+    window.addEventListener("scroll", place, true)
+    window.addEventListener("blur", dismiss)
+    window.addEventListener("keydown", key)
+    return () => {
+      window.removeEventListener("resize", place)
+      window.removeEventListener("scroll", place, true)
+      window.removeEventListener("blur", dismiss)
+      window.removeEventListener("keydown", key)
+    }
+  }, [anchor, label, dismiss])
+
+  return createPortal(
+    <span ref={ref} role="tooltip"
+      className="pointer-events-none fixed z-[10000] max-w-[calc(100vw-12px)] break-words rounded-md bg-[var(--ui-accent)] px-2.5 py-1.5 text-xs font-medium text-white shadow-md">
+      {label}
+    </span>,
+    document.body,
+  )
+}
+
+type TooltipButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string; plain?: boolean }
+
+export const TooltipButton = forwardRef<HTMLButtonElement, TooltipButtonProps>(function TooltipButton({
+  label, children, plain, className = "", onPointerEnter, onPointerLeave, onFocus, onBlur, onClick, ...props
+}, ref) {
+  const tooltip = useContext(TooltipContext)
+  const id = useId()
+  const anchor = useRef<HTMLButtonElement | null>(null)
+  const visible = (tooltip?.hoveredId ?? tooltip?.focusedId) === id
+  const dismiss = () => {
+    if (tooltip?.hoveredId === id) tooltip.setHoveredId(null)
+    if (tooltip?.focusedId === id) tooltip.setFocusedId(null)
+  }
+  return (
+    <button
+      {...props}
+      ref={ref}
+      aria-label={props["aria-label"] ?? label}
+      className={plain ? className : `tk-icon-button group relative ${className}`}
+      onPointerEnter={(event: PointerEvent<HTMLButtonElement>) => {
+        onPointerEnter?.(event)
+        if (event.pointerType === "touch") return
+        anchor.current = event.currentTarget
+        tooltip?.setHoveredId(id)
+      }}
+      onPointerLeave={(event: PointerEvent<HTMLButtonElement>) => {
+        onPointerLeave?.(event)
+        tooltip?.setHoveredId(null)
+      }}
+      onFocus={(event: FocusEvent<HTMLButtonElement>) => {
+        onFocus?.(event)
+        if (!event.currentTarget.matches(":focus-visible")) return
+        anchor.current = event.currentTarget
+        tooltip?.setFocusedId(id)
+      }}
+      onBlur={(event: FocusEvent<HTMLButtonElement>) => {
+        onBlur?.(event)
+        tooltip?.setFocusedId(null)
+      }}
+      onClick={event => {
+        dismiss()
+        onClick?.(event)
+      }}
+    >
+      {children}
+      {visible && anchor.current && <ButtonHint anchor={anchor.current} label={label} dismiss={dismiss} />}
+    </button>
+  )
+})
 
 export function StatusCard({
   title,
@@ -75,7 +197,8 @@ export function FeedbackLog({
       className={`tk-feedback-log tk-feedback-log-${tone} ${className}`}
       role={isError && !action ? "alert" : "status"}
       aria-live={isError ? "assertive" : "polite"}
-      aria-atomic="true">
+      aria-atomic="true"
+    >
       <Icon className="tk-feedback-log-icon" aria-hidden="true" />
       <div className="tk-feedback-log-content">
         {title && <p className="tk-feedback-log-title">{title}</p>}
@@ -90,10 +213,14 @@ export const Notice = FeedbackLog
 
 export function Button({
   variant = "primary",
+  size = "md",
+  loading = false,
   className = "",
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "primary" | "secondary" | "ghost"
+  size?: "sm" | "md" | "lg"
+  loading?: boolean
 }) {
   const base =
     variant === "secondary"
@@ -101,7 +228,18 @@ export function Button({
       : variant === "ghost"
         ? "tk-ghost-button"
         : "tk-primary-button"
-  return <button className={`${base} ${className}`} {...props} />
+  return (
+    <button
+      className={base + " " + className}
+      {...props}
+      data-size={size}
+      aria-busy={loading || undefined}
+      disabled={props.disabled || loading}
+    >
+      {loading && <span aria-hidden="true" className="tk-progress-ring" />}
+      {props.children}
+    </button>
+  )
 }
 
 export function ConfirmDialog({
@@ -123,74 +261,29 @@ export function ConfirmDialog({
   onConfirm: () => void
   onCancel: () => void
 }) {
-  const titleId = useId()
-  const descriptionId = useId()
-  const cancelButton = useRef<HTMLButtonElement | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const frame = window.requestAnimationFrame(() => cancelButton.current?.focus())
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return
-      event.preventDefault()
-      onCancel()
-    }
-    window.addEventListener("keydown", handleKeyDown)
-    return () => {
-      window.cancelAnimationFrame(frame)
-      window.removeEventListener("keydown", handleKeyDown)
-      previousFocus?.focus()
-    }
-  }, [busy, onCancel, open])
-
-  if (!open) return null
-
-  return createPortal(
-    <div
-      className="tk-confirm-dialog-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel()
-      }}>
-      <section
-        className="tk-confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descriptionId}>
-        <div className="tk-confirm-dialog-body">
-          <span className="tk-confirm-dialog-icon" aria-hidden="true">
-            <AlertTriangle className="h-5 w-5" />
-          </span>
-          <div className="min-w-0">
-            <h2 id={titleId} className="tk-confirm-dialog-title">
-              {title}
-            </h2>
-            <div id={descriptionId} className="tk-confirm-dialog-description">
-              {description}
-            </div>
-          </div>
-        </div>
-        <div className="tk-confirm-dialog-actions">
-          <button
-            ref={cancelButton}
-            className="tk-confirm-dialog-cancel"
-            type="button"
-            disabled={busy}
-            onClick={onCancel}>
+  return (
+    <Dialog
+      open={open}
+      title={title}
+      kind="alertdialog"
+      onClose={onCancel}
+      busy={busy}
+      footer={
+        <>
+          <Button variant="secondary" data-initial-focus type="button" disabled={busy} onClick={onCancel}>
             {cancelLabel}
-          </button>
-          <button
-            className="tk-confirm-dialog-confirm"
-            type="button"
-            disabled={busy}
-            onClick={onConfirm}>
-            {busy ? "正在处理..." : confirmLabel}
-          </button>
-        </div>
-      </section>
-    </div>,
-    document.body,
+          </Button>
+          <Button className="tk-danger" type="button" loading={busy} onClick={onConfirm}>
+            {busy ? "正在处理…" : confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex items-start gap-3">
+        <AlertTriangle className="mt-0.5 shrink-0 text-amber-600" aria-hidden size={18} />
+        <div className="min-w-0">{description}</div>
+      </div>
+    </Dialog>
   )
 }
 
@@ -235,8 +328,12 @@ export function TextField({
       <input
         className="tk-input"
         type={type}
+        autoComplete={type === "password" ? "new-password" : undefined}
+        onFocus={type === "password" ? (event) => event.target.select() : undefined}
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        onChange={(event) =>
+          onChange(type === "password" ? event.target.value.replace(/•/g, "") : event.target.value)
+        }
         placeholder={placeholder}
       />
     </label>

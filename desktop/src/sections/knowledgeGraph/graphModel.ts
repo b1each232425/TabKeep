@@ -52,10 +52,9 @@ export type GraphDepth = 1 | 2
 
 const GRAPH_CENTER_X = 520
 const GRAPH_CENTER_Y = 330
-const GRAPH_RING_RADIUS: Record<GraphDepth, number> = {
-  1: 280,
-  2: 500,
-}
+// Keep a full document card and its connection handles inside each slot.
+const GRAPH_SLOT_WIDTH = 284
+const GRAPH_SLOT_HEIGHT = 164
 const GRAPH_LOCAL_NODE_LIMIT: Record<GraphDepth, number> = {
   1: 48,
   2: 90,
@@ -162,9 +161,9 @@ export function buildVisibleGraphData({
       .filter((node): node is KnowledgeGraphNode => Boolean(node))
       .sort(compareLocalGraphNodes)
 
-    ringNodes.forEach((node, index) => {
+    ringNodes.forEach((node) => {
       const relationCount = relation.neighborMap.get(node.id)?.length ?? 0
-      const position = localGraphPosition(distance, index, ringNodes.length)
+      const position = localGraphPosition(nodes.length, distances.size)
       nodes.push({
         id: node.id,
         type: "knowledgeMap",
@@ -409,15 +408,25 @@ function localGraphDistances(
   return distances
 }
 
-function localGraphPosition(distance: number, index: number, count: number): { x: number; y: number } {
-  if (distance === 0) return { x: GRAPH_CENTER_X, y: GRAPH_CENTER_Y }
-  const radius = GRAPH_RING_RADIUS[distance as GraphDepth] + Math.max(0, count - 18) * 5
-  const angleOffset = distance === 1 ? -Math.PI / 2 : -Math.PI / 2 + Math.PI / Math.max(count, 1)
-  const angle = angleOffset + (index / Math.max(count, 1)) * Math.PI * 2
-  return {
-    x: GRAPH_CENTER_X + Math.cos(angle) * radius,
-    y: GRAPH_CENTER_Y + Math.sin(angle) * radius,
-  }
+// Fill concentric rectangular rings. Each ring has 8r slots and the last
+// partial ring spreads its remaining nodes evenly around the focus.
+function localGraphPosition(order: number, count: number): { x: number; y: number } {
+  if (!order) return { x: GRAPH_CENTER_X, y: GRAPH_CENTER_Y }
+  const ring = Math.ceil((Math.sqrt(order + 1) - 1) / 2)
+  const side = 2 * ring
+  const capacity = 4 * side
+  const first = (side - 1) ** 2
+  const occupied = Math.min(count - first, capacity)
+  const slot = Math.floor(((order - first) * capacity) / occupied)
+  const step = (slot + ring) % capacity
+  const along = (step % side) - ring
+  const [x, y] = [
+    [along, -ring],
+    [ring, along],
+    [-along, ring],
+    [-ring, -along],
+  ][Math.floor(step / side)]
+  return { x: GRAPH_CENTER_X + x * GRAPH_SLOT_WIDTH, y: GRAPH_CENTER_Y + y * GRAPH_SLOT_HEIGHT }
 }
 
 function compareLocalGraphNodes(left: KnowledgeGraphNode, right: KnowledgeGraphNode): number {

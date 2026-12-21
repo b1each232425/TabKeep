@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core"
+import { themeRecord } from "./noteTheme"
 
 import type {
   StickyNote,
@@ -26,6 +27,7 @@ export async function saveStickyNote(draft: StickyNoteDraft): Promise<StickyNote
 
 export async function deleteStickyNote(id: string): Promise<void> {
   await invoke("sticky_notes_delete", { id })
+  await themeRecord(id, null).catch(() => undefined)
 }
 
 export async function saveStickyNoteImage(id: string, dataUrl: string): Promise<StickyNoteAsset> {

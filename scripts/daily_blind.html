@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'none'">
+<title>TabKeep · 日报盲测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f8fc;color:#19334c;font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+header{background:white;border-bottom:1px solid #d8e5ef}main,.bar{max-width:960px;padding:20px 24px;margin:auto}
+.bar,.row,nav,.choices{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+h1,h2,h3,p{margin:0}h1{font-size:20px}h2{font-size:17px}h3{font-size:16px;line-height:1.6}b{color:#196ea9}
+.bar h1,.row h2{margin-right:auto}button,select{border:1px solid #cbdcea;background:white;border-radius:7px;font:inherit;font-size:13px;padding:6px 13px;color:#285171;cursor:pointer}
+button:hover,select:hover{border-color:#358cca;background:#eef7fd}button:focus-visible,select:focus-visible{outline:3px solid #acd8fa}
+button[aria-pressed=true],.main{color:white;background:#1a71b2;border-color:#1a71b2}
+button:disabled{opacity:.5;cursor:default}small,#hint,.muted{color:#577189;font-size:13px}
+section,article,details{border:1px solid #dbe6ee;border-radius:12px;background:#fff;padding:18px 22px;margin-bottom:12px;overflow-wrap:anywhere}
+article p{margin:6px 0 14px;white-space:pre-wrap;color:#405a70}article small{font-variant-numeric:tabular-nums}
+nav{margin:16px 0 10px}.choices button{min-width:92px}.choices button:last-child{margin-left:auto}
+progress{width:100%;height:8px;accent-color:#1a71b2}#hint{min-height:22px;margin-top:5px}
+#result{scroll-margin:12px}#result p{margin-top:10px}table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px}th,td{text-align:left;border-bottom:1px solid #e1ebf2;padding:8px 3px}
+summary{cursor:pointer;color:#1d659e}details p{margin-top:6px}footer{margin:20px 0 50px}
+@media(max-width:620px){.bar,main{padding:14px 10px}.bar h1{width:100%}section,article,details{padding:14px}.choices button{flex:auto;min-width:0}table{font-size:12px}}
+</style>
+<header><div class="bar">
+<h1><b>TabKeep</b>　日报盲测</h1>
+<button id="restore">导入进度</button><input id="file" type="file" accept=".json" hidden>
+<button id="save">导出评分</button>
+</div></header>
+<main>
+<section>
+<div class="row"><h2 id="title"></h2><select id="pick" aria-label="切换批次"></select></div>
+<p id="guide"></p>
+<nav><button id="next">下一条未评</button><button id="score" class="main">查看对比</button><span class="muted" id="count"></span></nav>
+<progress id="progress" aria-label="本页进度"></progress>
+<div id="hint" role="status"></div>
+</section>
+<section id="result" hidden></section>
+<details><summary>怎么看这份测试？</summary>
+<p>主测按天混排最新、关键词推荐和智能日报各自的前 6 条，另加最多 3 条随机漏选检查。同日相同题面只评一次，同一榜单中第二次出现时计为重复。项目更新和网页监控另列，选做不影响主测。</p>
+<p>请按当天是否值得花时间阅读来判断。重复指信息没有新增价值，无法判断用于材料不足。没有标准答案。评分仅用于本次对照，不改变你的推荐偏好。</p>
+<p>这是按当前兴趣回看的结果。最新按发布时间倒序，推荐取本机关键词榜中属于当天的文章，日报取当天实际精选。对比只统计整页完成的日期。建议完成全部主测后再查看结果。</p>
+<p>进度保存在当前浏览器中。换设备、换浏览器或关闭隐私窗口前请导出评分。请保留同目录的 groups.js 用于计算结果。</p>
+</details>
+<div id="list"></div>
+<footer class="row"><button id="forward" class="main">下一页</button><button id="bottomSave">导出评分</button></footer>
+</main>
+<script>
+const exam=/*EXAM*/null
+const $=id=>document.getElementById(id)
+const labels=['非常感兴趣','有些价值','不感兴趣','重复内容','无法判断']
+const ids=new Set(exam.pages.flatMap(p=>p.items.map(q=>q.id)))
+const storeKey='tabkeep-daily-'+exam.id
+let answers={}, page=0
+function valid(a){
+  return a && typeof a==='object' && !Array.isArray(a) &&
+    Object.entries(a).every(([id,l])=>ids.has(id)&&labels.includes(l))
+}
+try{const old=JSON.parse(localStorage.getItem(storeKey));if(valid(old))answers=old}catch{}
+const finished=p=>p.items.every(q=>answers[q.id])
+const completed=()=>exam.pages.filter(p=>p.type==='focus'&&finished(p))
+function persist(){
+  try{localStorage.setItem(storeKey,JSON.stringify(answers));$('hint').textContent='进度已保存到当前浏览器。'}
+  catch{$('hint').textContent='当前浏览器无法保存进度，离开前请导出评分。'}
+}
+function node(tag,text,parent){
+  const el=document.createElement(tag);el.textContent=text;parent.append(el);return el
+}
+function progress(){
+  const p=exam.pages[page],n=p.items.filter(q=>answers[q.id]).length
+  $('progress').max=p.items.length;$('progress').value=n
+  $('count').textContent='本页 '+n+' / '+p.items.length+'　主测已完成 '+completed().length+' / '+exam.pages.filter(p=>p.type==='focus').length+' 天'
+  $('pick').replaceChildren()
+  exam.pages.forEach((v,i)=>$('pick').add(new Option((v.type==='focus'?'':'选做 · ')+v.name+(finished(v)?'　已完成':''),i)))
+  $('pick').value=page
+  $('score').disabled=!exam.pages.some(finished)
+  $('next').disabled=finished(p)
+  $('forward').textContent=page===exam.pages.length-1?'返回第一页':'下一页'
+}
+function render(){
+  const p=exam.pages[page]
+  $('title').textContent=p.name+(p.type==='focus'?' · 资讯选文':' · 漏选检查')
+  $('guide').textContent=p.type==='focus'?'假设只有几分钟看资讯，这些内容值得读吗？每条选一项，点已选项可撤销。':'按你希望在当日收到提醒的程度评分。评完本页可以核对哪些值得看的变化没有入选。'
+  $('list').replaceChildren();$('result').hidden=true
+  p.items.forEach((q,i)=>{
+    const a=node('article','',$('list'));a.id=q.id
+    node('small',(i+1)+' / '+p.items.length+(p.type==='focus'?'':'　'+q.day),a)
+    node('h3',q.title,a)
+    node('p',q.text||'仅有标题，信息不足时可选「无法判断」。',a)
+    const box=node('div','',a);box.className='choices';box.setAttribute('role','group');box.setAttribute('aria-label','第 '+(i+1)+' 条')
+    for(const label of labels){
+      const b=node('button',label,box)
+      b.setAttribute('aria-pressed',answers[q.id]===label)
+      b.onclick=()=>{
+        if(answers[q.id]===label)delete answers[q.id];else answers[q.id]=label
+        for(const btn of box.children)btn.setAttribute('aria-pressed',answers[q.id]===btn.textContent)
+        $('result').hidden=true;persist();progress()
+      }
+    }
+  })
+  progress();window.scrollTo(0,0)
+}
+function stats(group){
+  const marked=group.map((id,i)=>group.indexOf(id)===i?labels.indexOf(answers[id]):3)
+  const total=marked.filter(v=>v>=0&&v<4).length
+  const hits=marked.filter(v=>v===0||v===1).length
+  return [total?hits+' / '+total+' ('+Math.round(hits/total*100)+'%)':'—',...([0,3,4].map(v=>marked.filter(x=>x===v).length))]
+}
+function report(){
+  const root=$('result');root.replaceChildren();root.hidden=false
+  if(!window.groups||groups.id!==exam.id){root.textContent='未能读取本批分组，请将配套的 groups.js 放回同一目录。';return}
+  const days=groups.days.filter(d=>completed().some(p=>p.name===d.day))
+  if(days.length){
+    node('h2','选文对比 · 已评完 '+days.length+' 天',root)
+    const table=node('table','',root),header=node('tr','',table)
+    for(const t of ['方式','有价值','非常感兴趣','重复','无法判断'])node('th',t,header)
+    for(const [name,k] of [['最新','latest'],['关键词推荐','recommended'],['智能日报','daily']]){
+      const row=node('tr','',table)
+      for(const text of [name,...stats(days.flatMap(d=>d[k]))])node('td',text,row)
+    }
+    node('p','有价值包括「非常感兴趣」和「有些价值」。重复计为无新增价值，无法判断不参与分母。',root)
+    const sample=days.flatMap(d=>d.miss)
+    node('p','三组都未选中的随机样本里，你认为有价值的有 '+stats(sample)[0]+'。这只是抽查，不能代表全部漏选比例。',root)
+    const missed=days.flatMap(d=>[...new Set([...d.latest,...d.recommended,...d.miss])].filter(id=>!d.daily.includes(id)&&answers[id]===labels[0]))
+    if(missed.length){
+      node('h3','日报漏选的高兴趣内容 · '+missed.length+' 条',root)
+      for(const p of completed())for(const q of p.items)if(missed.includes(q.id))node('p',q.day+'　'+q.title,root)
+    }
+  }
+  for(const p of exam.pages.filter(v=>v.type!=='focus'&&finished(v))){
+    const picked=new Set(groups.days.flatMap(d=>d[p.type]))
+    const hits=p.items.filter(q=>labels.slice(0,2).includes(answers[q.id]))
+    const missed=hits.filter(q=>!picked.has(q.id))
+    node('h3',p.name+' · 有价值 '+hits.length+' 条，入选 '+(hits.length-missed.length)+' 条，漏选 '+missed.length+' 条',root)
+    for(const q of missed)node('p',q.day+'　'+q.title,root)
+  }
+  root.scrollIntoView({block:'start'})
+}
+$('score').onclick=()=>{
+  if(window.groups)return report()
+  const s=document.createElement('script');s.src='groups.js';s.onload=report;s.onerror=report;document.head.append(s)
+}
+$('next').onclick=()=>{
+  const q=exam.pages[page].items.find(q=>!answers[q.id])
+  if(q)$(q.id).querySelector('button').focus()
+}
+$('pick').onchange=e=>{page=Number(e.target.value);render()}
+$('forward').onclick=()=>{page=(page+1)%exam.pages.length;render()}
+$('save').onclick=$('bottomSave').onclick=()=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({id:exam.id,answers},null,2)],{type:'application/json'}))
+  a.download='日报评分-'+exam.id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+$('restore').onclick=()=>$('file').click()
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return
+  try{
+    const data=JSON.parse(await f.text())
+    if(data.id!==exam.id||!valid(data.answers))throw Error()
+    if(Object.keys(data.answers).some(k=>answers[k]&&answers[k]!==data.answers[k])&&!confirm('导入文件含有不同的评分，覆盖冲突项吗？'))return
+    Object.assign(answers,data.answers);render();persist()
+  }catch{$('hint').textContent='请选择本批次导出的评分文件。'}
+  finally{e.target.value=''}
+}
+page=Math.max(0,exam.pages.findIndex(p=>!finished(p)))
+render()
+</script>
+</html>

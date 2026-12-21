@@ -11,7 +11,7 @@ export interface TKtranslatorVideoTrack {
   label: string
   language: string
   kind: string
-  source: "html5" | "youtube"
+  source: "html5" | "youtube" | "vimeo" | "dom"
 }
 
 export interface TKtranslatorVideoResponse {
@@ -1169,10 +1169,10 @@ export function injectTKtranslatorVideo(
   youtubeNonce: string | undefined
 ): TKtranslatorVideoResponse {
   // 修改字幕管理器逻辑时递增版本号，让已注入页面重建管理器。
-  const LIVE_CAPTION_MANAGER_REVISION = "timed-sentence-context-v2"
+  const LIVE_CAPTION_MANAGER_REVISION = "streaming-dom-captions-v2"
   const LIVE_CAPTION_FIRST_SEND_MS = 280
   const LIVE_CAPTION_UPDATE_MAX_WAIT_MS = 450
-  const MAX_CONCURRENT_TRANSLATIONS = 2
+  const MAX_CONCURRENT_TRANSLATIONS = 3
   const TIMED_CUE_GROUP_GAP_SECONDS = 1.1
   const TIMED_CUE_GROUP_HARD_GAP_SECONDS = 2.5
   const TIMED_CUE_GROUP_TARGET_DURATION_SECONDS = 10
@@ -1186,6 +1186,40 @@ export function injectTKtranslatorVideo(
   type ManagerRegistry = typeof globalThis & {
     __tabKeepTKtranslatorVideo?: VideoManager
     __tabKeepTKtranslatorVideoRevision?: string
+    __tabKeepVimeoPlayerConstructor?: new (
+      iframe: HTMLIFrameElement
+    ) => VimeoPlayer
+  }
+  type VimeoTextTrack = {
+    language: string
+    label: string
+    kind: string
+    mode?: string
+  }
+  type VimeoCueChangePayload = {
+    language?: string | null
+    kind?: string | null
+    cues?: Array<{ html?: string; text?: string }>
+  }
+  type VimeoTimePayload = { seconds?: number }
+  type VimeoPlayer = {
+    ready: () => Promise<void>
+    getTextTracks: () => Promise<VimeoTextTrack[]>
+    enableTextTrack: (
+      language: string,
+      kind?: string | null,
+      showing?: boolean
+    ) => Promise<VimeoTextTrack>
+    disableTextTrack: () => Promise<void>
+    getCurrentTime: () => Promise<number>
+    on: (event: string, callback: (payload: any) => void) => void
+    off: (event: string, callback: (payload: any) => void) => void
+  }
+  type DomCaptionAdapter = {
+    id: string
+    label: string
+    selectors: string[]
+    nativeCaptionSelectors?: string[]
   }
   type StoredTrackMode = {
     track: TextTrack
@@ -1216,6 +1250,15 @@ export function injectTKtranslatorVideo(
     private status: TKtranslatorVideoStatus = "detecting"
     private running = false
     private video: HTMLVideoElement | null = null
+    private vimeoIframe: HTMLIFrameElement | null = null
+    private vimeoFrameSrc?: string
+    private vimeoPlayer?: VimeoPlayer
+    private vimeoOriginalTrack?: VimeoTextTrack
+    private vimeoCurrentTime = 0
+    private vimeoFirstDomCaptionLogged = false
+    private vimeoFirstTranslationRequestLogged = false
+    private vimeoFirstTranslationResultLogged = false
+    private videoSource = ""
     private tracks: BridgeTrack[] = []
     private selectedTrackId?: string
     private cues: VideoCue[] = []
@@ -1252,6 +1295,12 @@ export function injectTKtranslatorVideo(
     private nativeCaptionStyle?: HTMLStyleElement
     private activeTextTrack?: TextTrack
     private domObserver?: MutationObserver
+    private readonly domNativeCaptionStyles = new Map<
+      Document | ShadowRoot,
+      HTMLStyleElement
+    >()
+    private domCaptionCaptureFrame?: number
+    private readonly observedCaptionShadowRoots = new Set<ShadowRoot>()
     private videoResizeObserver?: ResizeObserver
     private youtubeNavigationTimer?: number
     private trackDiscoveryTimer?: number
@@ -1286,6 +1335,16 @@ export function injectTKtranslatorVideo(
     }
     private readonly textTrackCueChanged = () => this.refreshHtmlCues()
     private readonly playerEvents = ["timeupdate", "seeking", "seeked"] as const
+    private readonly vimeoTimeUpdated = (payload: VimeoTimePayload) => {
+      if (typeof payload.seconds === "number") {
+        this.vimeoCurrentTime = payload.seconds
+      }
+      this.syncToTime()
+      this.positionUi()
+    }
+    private readonly vimeoCueChanged = (payload: VimeoCueChangePayload) => {
+      void this.captureVimeoCaption(payload)
+    }
 
     private readonly onMessage = (
       message: RuntimeMessage,
@@ -1327,6 +1386,8 @@ export function injectTKtranslatorVideo(
       if (!this.running) return
       if (this.isYoutubePage()) {
         await this.initializeYoutube()
+      } else if (this.isVimeoPage()) {
+        await this.initializeVimeo()
       } else {
         await this.initializeHtml5()
       }
@@ -1337,6 +1398,467 @@ export function injectTKtranslatorVideo(
         location.hostname === "www.youtube.com" ||
         location.hostname === "m.youtube.com"
       )
+    }
+
+    private isVimeoPage(): boolean {
+      return (
+        location.hostname === "vimeo.com" ||
+        location.hostname.endsWith(".vimeo.com")
+      )
+    }
+
+    private getDomCaptionAdapter(): DomCaptionAdapter | undefined {
+      const host = location.hostname.toLowerCase()
+      if (host === "vimeo.com" || host.endsWith(".vimeo.com")) {
+        return {
+          id: "vimeo",
+          label: "Vimeo",
+          selectors: [
+            ".vp-captions",
+            '[class*="CaptionsRenderer_module_captionsWindow"]',
+            '[class*="CaptionsRenderer_module_captionsLine"]',
+            '[class*="caption" i]',
+            '[class*="subtitle" i]',
+            '[class*="cue" i]',
+            '[data-testid*="caption" i]'
+          ],
+          nativeCaptionSelectors: [
+            ".vp-captions",
+            '[class*="CaptionsRenderer_module_captionsWindow"]',
+            '[class*="CaptionsRenderer_module_captionsLine"]'
+          ]
+        }
+      }
+      if (host === "netflix.com" || host.endsWith(".netflix.com")) {
+        return {
+          id: "netflix",
+          label: "Netflix",
+          selectors: [".player-timedtext-text-container"],
+          nativeCaptionSelectors: [".player-timedtext-text-container"]
+        }
+      }
+      if (
+        host === "primevideo.com" ||
+        host.endsWith(".primevideo.com") ||
+        (/^(.+\.)?amazon\.[a-z.]+$/u.test(host) &&
+          location.pathname.startsWith("/gp/video/"))
+      ) {
+        return {
+          id: "prime-video",
+          label: "Prime Video",
+          selectors: [".atvwebplayersdk-captions-text"],
+          nativeCaptionSelectors: [".atvwebplayersdk-captions-text"]
+        }
+      }
+      if (
+        host === "disneyplus.com" ||
+        host.endsWith(".disneyplus.com")
+      ) {
+        return {
+          id: "disney-plus",
+          label: "Disney+",
+          selectors: [
+            ".hive-subtitle-renderer-cue-window",
+            ".hive-subtitle-renderer-cue"
+          ],
+          nativeCaptionSelectors: [
+            ".hive-subtitle-renderer-cue-window",
+            ".hive-subtitle-renderer-cue"
+          ]
+        }
+      }
+      if (
+        host === "max.com" ||
+        host.endsWith(".max.com") ||
+        host === "hbomax.com" ||
+        host.endsWith(".hbomax.com")
+      ) {
+        return {
+          id: "max",
+          label: "Max",
+          selectors: [
+            '[class*="CaptionWindow"] [class*="TextCue"]',
+            '[class*="CaptionWindow"] [class*="CueBoxContainer"]'
+          ],
+          nativeCaptionSelectors: [
+            '[class*="CaptionWindow"] [class*="TextCue"]',
+            '[class*="CaptionWindow"] [class*="CueBoxContainer"]'
+          ]
+        }
+      }
+      if (host === "hulu.com" || host.endsWith(".hulu.com")) {
+        return {
+          id: "hulu",
+          label: "Hulu",
+          selectors: [".caption-text-box"],
+          nativeCaptionSelectors: [".caption-text-box"]
+        }
+      }
+      if (
+        host === "crunchyroll.com" ||
+        host.endsWith(".crunchyroll.com")
+      ) {
+        return {
+          id: "crunchyroll",
+          label: "Crunchyroll",
+          selectors: [
+            ".bmpui-ui-subtitle-label",
+            ".bmpui-ui-subtitle-overlay"
+          ],
+          nativeCaptionSelectors: [
+            ".bmpui-ui-subtitle-label",
+            ".bmpui-ui-subtitle-overlay"
+          ]
+        }
+      }
+      return undefined
+    }
+
+    private getDomCaptionRoots(): Array<Document | ShadowRoot> {
+      const roots: Array<Document | ShadowRoot> = [document]
+      const adapterId = this.getDomCaptionAdapter()?.id
+      if (adapterId === "disney-plus") {
+        for (const host of document.querySelectorAll("disney-web-player")) {
+          if (host.shadowRoot) roots.push(host.shadowRoot)
+        }
+      } else if (adapterId === "vimeo") {
+        const playerRoot = this.getVimeoPlayerRoot()
+        if (playerRoot?.shadowRoot) roots.push(playerRoot.shadowRoot)
+        if (playerRoot) {
+          for (const host of playerRoot.querySelectorAll<HTMLElement>(
+            'video, [data-vh-view], [class*="player" i], [id*="player" i]'
+          )) {
+            if (host.shadowRoot) roots.push(host.shadowRoot)
+          }
+        }
+      }
+      return Array.from(new Set(roots))
+    }
+
+    private getVimeoPlayerRoot(): HTMLElement | null {
+      const pagePlayerRoot = document.querySelector<HTMLElement>(
+        '[data-vh-view="vh-player-view"]'
+      )
+      if (pagePlayerRoot) return pagePlayerRoot
+
+      const video = this.video
+      return (
+        video?.closest<HTMLElement>(
+          ".vh-player-area, .player.js-player, .vp-video-wrapper"
+        ) ??
+        document.querySelector<HTMLElement>(
+          ".vh-player-area, .player.js-player, .vp-video-wrapper"
+        ) ??
+        null
+      )
+    }
+
+    private getDomCaptionElements(): HTMLElement[] {
+      const adapter = this.getDomCaptionAdapter()
+      if (!adapter) return []
+      const roots = this.getDomCaptionRoots()
+      const playerRoot =
+        adapter.id === "vimeo" ? this.getVimeoPlayerRoot() : undefined
+      const searchRoots = playerRoot
+        ? [playerRoot, ...roots.filter((root) => root !== document)]
+        : roots
+      for (const selector of adapter.selectors) {
+        const matches = Array.from(
+          new Set(
+            searchRoots.flatMap((root) => {
+              const descendants = Array.from(
+                root.querySelectorAll<HTMLElement>(selector)
+              )
+              if (
+                root instanceof HTMLElement &&
+                root.matches(selector)
+              ) {
+                descendants.unshift(root)
+              }
+              return descendants
+            })
+          )
+        ).filter((element) => {
+          const text = element.innerText || element.textContent || ""
+          const hiddenByTranslator = this.isDomCaptionHiddenByTranslator(
+            element,
+            adapter
+          )
+          if (
+            !text.trim() ||
+            (adapter.id === "vimeo" && text.length > 800) ||
+            !element.getClientRects().length
+          )
+            return false
+          const style = getComputedStyle(element)
+          return (
+            style.display !== "none" &&
+            (style.visibility !== "hidden" || hiddenByTranslator) &&
+            (Number(style.opacity) !== 0 || hiddenByTranslator)
+          )
+        })
+        const outermost = matches.filter(
+          (element) => !matches.some((other) => other !== element && other.contains(element))
+        )
+        if (outermost.length) return outermost
+      }
+      return []
+    }
+
+    private isDomCaptionHiddenByTranslator(
+      element: HTMLElement,
+      adapter: DomCaptionAdapter
+    ): boolean {
+      const root = element.getRootNode()
+      if (!this.domNativeCaptionStyles.has(root as Document | ShadowRoot))
+        return false
+      return (adapter.nativeCaptionSelectors ?? []).some((selector) => {
+        try {
+          return element.matches(selector) || Boolean(element.closest(selector))
+        } catch {
+          return false
+        }
+      })
+    }
+
+    private hideDomNativeCaptions(adapter: DomCaptionAdapter): void {
+      const selectors = adapter.nativeCaptionSelectors ?? []
+      if (!selectors.length) return
+      for (const root of this.getDomCaptionRoots()) {
+        if (this.domNativeCaptionStyles.has(root)) continue
+        const style = document.createElement("style")
+        style.dataset.tktranslatorNativeCaptions = adapter.id
+        style.textContent = selectors
+          .flatMap((selector) => [
+            `${selector}{visibility:hidden!important}`,
+            `${selector} *{visibility:hidden!important}`
+          ])
+          .join("\n")
+        if (root instanceof Document) {
+          root.documentElement.append(style)
+        } else {
+          root.append(style)
+        }
+        this.domNativeCaptionStyles.set(root, style)
+      }
+    }
+
+    private restoreDomNativeCaptions(): void {
+      for (const style of this.domNativeCaptionStyles.values()) style.remove()
+      this.domNativeCaptionStyles.clear()
+    }
+
+    private getVimeoCaptionDiagnostics(): string {
+      const adapter = this.getDomCaptionAdapter()
+      const playerRoot = this.getVimeoPlayerRoot()
+      const roots = this.getDomCaptionRoots()
+      const searchRoots = playerRoot
+        ? [playerRoot, ...roots.filter((root) => root !== document)]
+        : roots
+      const selectorCounts = (adapter?.selectors ?? []).map((selector) => {
+        const count = searchRoots.reduce((total, root) => {
+          const descendants = root.querySelectorAll(selector).length
+          const rootMatch =
+            root instanceof HTMLElement && root.matches(selector) ? 1 : 0
+          return total + descendants + rootMatch
+        }, 0)
+        return `${selector}=${count}`
+      })
+      const candidateNodes = Array.from(
+        new Set(
+          searchRoots.flatMap((root) =>
+            (adapter?.selectors ?? []).flatMap((selector) =>
+              Array.from(root.querySelectorAll<HTMLElement>(selector))
+            )
+          )
+        )
+      ).slice(0, 6)
+      const candidateDetails = candidateNodes.map((element) => {
+        const style = getComputedStyle(element)
+        const rect = element.getBoundingClientRect()
+        const className =
+          typeof element.className === "string" ? element.className : ""
+        const classSummary = className.trim().split(/\s+/u).slice(0, 2).join(".")
+        const textLength = (element.innerText || element.textContent || "")
+          .trim().length
+        return `${element.tagName.toLowerCase()}${classSummary ? `.${classSummary}` : ""}{text=${textLength},display=${style.display},visibility=${style.visibility},opacity=${style.opacity},box=${Math.round(rect.width)}x${Math.round(rect.height)}}`
+      })
+      const video = this.video ?? this.findVisibleVideo()
+      const textTracks = video
+        ? Array.from(video.textTracks, (track) =>
+            `${track.kind}:${track.language || "und"}:${track.mode}:${track.cues?.length ?? 0}`
+          ).join(",") || "none"
+        : "no-video"
+      const trackElementCount = playerRoot?.querySelectorAll("track").length ?? 0
+      const captionResources = Array.from(performance.getEntriesByType("resource"))
+        .map((entry) => {
+          try {
+            const url = new URL(entry.name)
+            if (
+              !/(?:vimeo|vimeocdn)/iu.test(url.hostname) ||
+              !/(?:caption|subtitle|texttrack|\.vtt$)/iu.test(url.pathname)
+            ) {
+              return undefined
+            }
+            return `${url.hostname}${url.pathname}`
+          } catch {
+            return undefined
+          }
+        })
+        .filter((resource): resource is string => Boolean(resource))
+      const recentCaptionResources = Array.from(new Set(captionResources)).slice(-5)
+      const rootName = playerRoot
+        ? `${playerRoot.tagName.toLowerCase()}${
+            typeof playerRoot.className === "string" && playerRoot.className
+              ? `.${playerRoot.className.trim().replace(/\s+/gu, ".")}`
+              : ""
+          }`
+        : "not-found"
+      return [
+        `playerRoot=${rootName}`,
+        `video=${video ? "found" : "not-found"}`,
+        `textTracks=${textTracks}`,
+        `trackElements=${trackElementCount}`,
+        `shadowRoots=${roots.length - 1}`,
+        `visibleCaptionElements=${this.getDomCaptionElements().length}`,
+        `selectorMatches=[${selectorCounts.join("; ")}]`,
+        `captionNodes=[${candidateDetails.join("; ")}]`,
+        `captionResources=[${recentCaptionResources.join("; ") || "none"}]`
+      ].join(" | ")
+    }
+
+    private observeDomCaptionShadowRoots(): void {
+      const adapter = this.getDomCaptionAdapter()
+      if (!adapter) return
+      if (
+        this.domObserver &&
+        (adapter.id === "disney-plus" || adapter.id === "vimeo")
+      ) {
+        for (const root of this.getDomCaptionRoots().filter(
+          (candidate): candidate is ShadowRoot => candidate !== document
+        )) {
+          if (this.observedCaptionShadowRoots.has(root)) continue
+          this.domObserver.observe(root, {
+            childList: true,
+            characterData: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["src"]
+          })
+          this.observedCaptionShadowRoots.add(root)
+        }
+      }
+      if (
+        this.liveCaptionMode &&
+        this.selectedTrackId === `dom-${adapter.id}`
+      ) {
+        this.hideDomNativeCaptions(adapter)
+      }
+    }
+
+    private findVimeoIframe(): HTMLIFrameElement | null {
+      return (
+        Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe"))
+          .filter((iframe) => {
+            try {
+              const url = new URL(iframe.src, location.href)
+              return (
+                url.hostname === "player.vimeo.com" &&
+                url.pathname.startsWith("/video/") &&
+                iframe.getClientRects().length > 0
+              )
+            } catch {
+              return false
+            }
+          })
+          .sort(
+            (a, b) =>
+              b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight
+          )[0] ?? null
+      )
+    }
+
+    private async initializeVimeo(): Promise<void> {
+      const iframe = this.findVimeoIframe()
+      if (!iframe) {
+        console.info("[TabKeep字幕诊断] Vimeo 页面没有找到播放器 iframe，尝试通用 HTML5 字幕轨")
+        await this.initializeHtml5()
+        return
+      }
+
+      const VimeoPlayerConstructor = (globalThis as ManagerRegistry)
+        .__tabKeepVimeoPlayerConstructor
+      if (!VimeoPlayerConstructor) {
+        this.fail("Vimeo 字幕组件尚未加载，请重新开启字幕翻译", "unsupported")
+        return
+      }
+
+      try {
+        const player = new VimeoPlayerConstructor(iframe)
+        this.vimeoIframe = iframe
+        this.vimeoFrameSrc = iframe.src
+        this.vimeoPlayer = player
+        await player.ready()
+        if (!this.running || this.vimeoIframe !== iframe) return
+
+        const playerTracks = await player.getTextTracks()
+        const isCaptionTrack = (track: VimeoTextTrack) =>
+          !!track.language &&
+          (track.kind === "subtitles" || track.kind === "captions")
+        const tracks = playerTracks.flatMap((track, index) =>
+          isCaptionTrack(track)
+            ? [
+                {
+                  id: `vimeo-${index}-${track.language}-${track.kind}`,
+                  label: track.label || track.language,
+                  language: track.language,
+                  kind: track.kind,
+                  source: "vimeo" as const
+                }
+              ]
+            : []
+        )
+        console.info("[TabKeep字幕诊断] Vimeo 字幕轨列表", {
+          iframeSrc: iframe.src,
+          trackCount: tracks.length,
+          tracks: tracks.map(({ label, language, kind }) => ({
+            label,
+            language,
+            kind
+          }))
+        })
+        if (!tracks.length) {
+          this.fail("Vimeo 当前视频没有提供可读取的字幕轨", "unsupported")
+          return
+        }
+
+        this.tracks = tracks
+        this.vimeoOriginalTrack = playerTracks.find(
+          (track) => track.mode === "showing" && isCaptionTrack(track)
+        )
+        player.on("timeupdate", this.vimeoTimeUpdated)
+        player.on("cuechange", this.vimeoCueChanged)
+        this.vimeoCurrentTime = await player.getCurrentTime()
+        const showingIndex = playerTracks.findIndex(
+          (track) => track.mode === "showing" && isCaptionTrack(track)
+        )
+        const selected =
+          tracks.find((track) => track.id.startsWith(`vimeo-${showingIndex}-`)) ??
+          tracks.find((track) => track.language.toLowerCase().startsWith("en")) ??
+          tracks[0]
+        if (selected) await this.selectTrack(selected.id)
+      } catch (error) {
+        console.warn("[TabKeep字幕诊断] Vimeo 字幕轨初始化失败", {
+          errorName: error instanceof Error ? error.name : "unknown",
+          error: error instanceof Error ? error.message : String(error)
+        })
+        this.fail(
+          error instanceof Error
+            ? `Vimeo 字幕轨读取失败：${error.message}`
+            : "Vimeo 字幕轨读取失败",
+          "unsupported"
+        )
+      }
     }
 
     private isTimedCueSentenceEnd(text: string): boolean {
@@ -1639,25 +2161,24 @@ export function injectTKtranslatorVideo(
     }
 
     private async initializeHtml5Internal(generation: number): Promise<void> {
-      const videos = Array.from(document.querySelectorAll("video"))
-      this.video =
-        videos
-          .filter((video) => video.getClientRects().length > 0)
-          .sort((a, b) => {
-            if (!a.paused && b.paused) return -1
-            if (a.paused && !b.paused) return 1
-            return (
-              b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight
-            )
-          })[0] ?? null
-      if (!this.video) {
+      const video = this.findVisibleVideo()
+      if (!video) {
+        if (this.getDomCaptionAdapter()) {
+          this.activateDomCaptionMode()
+          return
+        }
         this.fail("当前页面没有可用的视频播放器", "unsupported")
         return
       }
-      this.setActiveVideo(this.video)
+      this.setActiveVideo(video)
 
       let nativeTracks = this.readHtml5Tracks()
+      if (nativeTracks.length) this.restoreDomNativeCaptions()
       if (!nativeTracks.length) {
+        if (this.getDomCaptionAdapter()) {
+          this.activateDomCaptionMode()
+          return
+        }
         this.status = "detecting"
         this.error = undefined
         this.observePage()
@@ -1711,6 +2232,66 @@ export function injectTKtranslatorVideo(
       this.status = "active"
       this.error = undefined
       this.refreshHtmlCues()
+    }
+
+    private activateDomCaptionMode(): void {
+      const adapter = this.getDomCaptionAdapter()
+      if (!adapter) return
+      window.clearTimeout(this.trackDiscoveryTimer)
+      this.trackDiscoveryTimer = undefined
+      this.cancelTranslationRequests()
+      this.activeTextTrack?.removeEventListener(
+        "cuechange",
+        this.textTrackCueChanged
+      )
+      this.activeTextTrack = undefined
+      for (const item of this.previousModes) item.track.mode = item.mode
+      this.previousModes.length = 0
+      this.tracks = [
+        {
+          id: `dom-${adapter.id}`,
+          label: `${adapter.label}当前字幕`,
+          language: "",
+          kind: "captions",
+          source: "dom"
+        }
+      ]
+      this.selectedTrackId = `dom-${adapter.id}`
+      this.cues = []
+      this.translations.clear()
+      this.translatedSourceTexts.clear()
+      this.failures.clear()
+      this.pending.clear()
+      this.pendingSourceTexts.clear()
+      this.translatedCount = 0
+      this.failedCount = 0
+      this.liveCaptionMode = true
+      this.liveCaptionSequence = 0
+      this.notice =
+        adapter.id === "vimeo"
+          ? "正在监听 Vimeo 播放器字幕，检测到后会自动翻译"
+          : `${adapter.label}字幕会随播放逐条读取和翻译`
+      this.error = undefined
+      this.status = "active"
+      if (adapter.id === "vimeo") {
+        this.vimeoFirstDomCaptionLogged = false
+        this.vimeoFirstTranslationRequestLogged = false
+        this.vimeoFirstTranslationResultLogged = false
+        console.info(
+          `[TabKeep字幕诊断] Vimeo 已切换到页面字幕监听模式：${this.getVimeoCaptionDiagnostics()}`
+        )
+      }
+      this.resetLiveCaptionDraft()
+      this.mountUi()
+      this.observePage()
+      this.observeDomCaptionShadowRoots()
+      this.hideDomNativeCaptions(adapter)
+      this.captureDomCaption()
+      this.emitProgress()
+    }
+
+    private getVideoSource(video: HTMLVideoElement): string {
+      return video.currentSrc || video.src || video.querySelector("source")?.src || ""
     }
 
     private defaultTrackId(tracks: BridgeTrack[]): string | undefined {
@@ -1775,7 +2356,71 @@ export function injectTKtranslatorVideo(
       this.translatedCount = 0
       this.failedCount = 0
       this.error = undefined
-      if (selected.source === "youtube") {
+      if (selected.source === "dom") {
+        const adapter = this.getDomCaptionAdapter()
+        if (!adapter) {
+          this.fail("当前页面字幕区域已不可用", "unsupported")
+          return this.getStatus()
+        }
+        this.liveCaptionMode = true
+        this.liveCaptionSequence = 0
+        this.notice =
+          adapter.id === "vimeo"
+            ? "正在监听 Vimeo 播放器字幕，检测到后会自动翻译"
+            : `${adapter.label}字幕会随播放逐条读取和翻译`
+        this.status = "active"
+        this.error = undefined
+        this.mountUi()
+        this.observePage()
+        this.observeDomCaptionShadowRoots()
+        this.hideDomNativeCaptions(adapter)
+        this.captureDomCaption()
+      } else if (selected.source === "vimeo") {
+        const player = this.vimeoPlayer
+        if (!player) {
+          this.fail("Vimeo 播放器已经关闭，请重新开启字幕翻译", "unsupported")
+          return this.getStatus()
+        }
+        this.status = "translating"
+        this.liveCaptionMode = true
+        this.notice = "Vimeo 字幕会随播放逐条翻译，不能提前翻译整段视频"
+        this.liveCaptionSequence = 0
+        this.liveCaptionText = ""
+        this.emitProgress()
+        try {
+          await player.enableTextTrack(
+            selected.language,
+            selected.kind,
+            false
+          )
+          if (
+            !this.running ||
+            this.generation !== selectionGeneration ||
+            this.selectedTrackId !== trackId
+          )
+            return this.getStatus()
+          this.vimeoCurrentTime = await player.getCurrentTime()
+          this.mountUi()
+          this.observePage()
+          this.status = "active"
+          this.error = undefined
+          this.syncToTime()
+        } catch (error) {
+          if (this.running && this.selectedTrackId === trackId) {
+            console.warn("[TabKeep字幕诊断] Vimeo 字幕轨选择失败", {
+              language: selected.language,
+              kind: selected.kind,
+              errorName: error instanceof Error ? error.name : "unknown"
+            })
+            this.fail(
+              error instanceof Error
+                ? `无法启用 Vimeo 字幕轨：${error.message}`
+                : "无法启用 Vimeo 字幕轨",
+              "unsupported"
+            )
+          }
+        }
+      } else if (selected.source === "youtube") {
         this.status = "translating"
         this.emitProgress()
         try {
@@ -1907,6 +2552,10 @@ export function injectTKtranslatorVideo(
           .sort((a, b) => a.start - b.start || a.end - b.end)
         this.cues = this.groupTimedCues(htmlCues)
         if (!this.cues.length) {
+          if (this.getDomCaptionAdapter()) {
+            this.activateDomCaptionMode()
+            return this.getStatus()
+          }
           this.fail("字幕轨已找到，但浏览器尚未载入字幕文字", "unsupported")
           return this.getStatus()
         }
@@ -1990,8 +2639,8 @@ export function injectTKtranslatorVideo(
     }
 
     private syncToTime(): void {
-      if (!this.running || !this.video) return
-      const time = this.video.currentTime
+      if (!this.running || (!this.video && !this.vimeoIframe)) return
+      const time = this.currentMediaTime()
       if (this.liveCaptionMode) {
         this.renderLiveCaptionHistory()
         void this.pumpTranslations(time)
@@ -2004,6 +2653,10 @@ export function injectTKtranslatorVideo(
       const cue = this.findCue(time)
       this.renderCue(cue)
       void this.pumpTranslations(time)
+    }
+
+    private currentMediaTime(): number {
+      return this.video?.currentTime ?? this.vimeoCurrentTime
     }
 
     private findCue(time: number): VideoCue | undefined {
@@ -2037,6 +2690,13 @@ export function injectTKtranslatorVideo(
       const observedAt = performance.now()
       const text = this.normalizeLiveCaptionSnapshot(snapshot)
       this.liveCaptionText = snapshot
+
+      if (text && !this.vimeoFirstDomCaptionLogged && this.getDomCaptionAdapter()?.id === "vimeo") {
+        this.vimeoFirstDomCaptionLogged = true
+        console.info(
+          `[TabKeep字幕诊断] Vimeo 首次读到字幕：chars=${Array.from(text).length} | videoTime=${time.toFixed(2)}`
+        )
+      }
 
       if (!snapshot) {
         this.finalizeLiveCaptionDraft()
@@ -2095,8 +2755,158 @@ export function injectTKtranslatorVideo(
       this.emitProgress()
     }
 
+    private captureVimeoCaption(payload: VimeoCueChangePayload): void {
+      if (
+        !this.running ||
+        !this.liveCaptionMode ||
+        !this.selectedTrackId?.startsWith("vimeo-")
+      ) {
+        return
+      }
+      const selected = this.tracks.find(
+        (track) => track.id === this.selectedTrackId
+      )
+      if (!selected) return
+      if (payload.language && payload.language !== selected.language) return
+      if (payload.kind && payload.kind !== selected.kind) return
+
+      const snapshot = this.normalizeLiveCaptionSnapshot(
+        (payload.cues ?? [])
+          .map((cue) => this.toPlainText(cue.text ?? cue.html ?? ""))
+          .filter(Boolean)
+          .join(" ")
+      )
+      const time = this.vimeoCurrentTime
+      if (!Number.isFinite(time)) return
+      if (
+        snapshot === this.liveCaptionText &&
+        Math.abs(time - (this.liveCaptionDraftStart ?? time)) < 0.75
+      ) {
+        return
+      }
+      this.liveCaptionText = snapshot
+
+      if (!snapshot) {
+        if (this.liveCaptionDraftText) this.finalizeLiveCaptionDraft()
+      } else {
+        if (this.liveCaptionDraftText) this.finalizeLiveCaptionDraft()
+        const observedAt = performance.now()
+        const cue: VideoCue = {
+          key: `vimeo-live-${++this.liveCaptionSequence}-${time.toFixed(3)}`,
+          start: time,
+          end: Math.max(time + 1, time + 8),
+          text: snapshot,
+          firstObservedAt: observedAt,
+          lastObservedAt: observedAt
+        }
+        this.liveCaptionDraftStart = time
+        this.liveCaptionDraftText = snapshot
+        this.liveCaptionDraftCueKey = cue.key
+        this.cues.push(cue)
+        console.debug("[TabKeep字幕性能] 检测到 Vimeo 字幕", {
+          cueId: cue.key,
+          videoTime: Number(time.toFixed(2)),
+          chars: Array.from(snapshot).length
+        })
+        this.scheduleLiveCaptionSend()
+      }
+
+      this.syncToTime()
+      this.emitProgress()
+    }
+
+    private captureDomCaption(): void {
+      const adapter = this.getDomCaptionAdapter()
+      if (
+        !this.running ||
+        !this.liveCaptionMode ||
+        !this.selectedTrackId?.startsWith("dom-") ||
+        !adapter
+      ) {
+        return
+      }
+      const snapshot = this.normalizeLiveCaptionSnapshot(
+        this.getDomCaptionElements()
+          .map((element) => element.innerText || element.textContent || "")
+          .filter(Boolean)
+          .join(" ")
+      )
+      if (snapshot === this.liveCaptionText) return
+
+      const time = this.currentMediaTime()
+      if (!Number.isFinite(time)) return
+      const observedAt = performance.now()
+      const text = this.normalizeLiveCaptionSnapshot(snapshot)
+      this.liveCaptionText = snapshot
+
+      if (!snapshot) {
+        this.finalizeLiveCaptionDraft()
+      } else {
+        let nextText = this.removeRecentFinalizedOverlap(text)
+        if (!nextText) {
+          this.syncToTime()
+          return
+        }
+
+        if (this.liveCaptionDraftText) {
+          const mergedText = this.mergeLiveCaptionContinuation(
+            this.liveCaptionDraftText,
+            nextText
+          )
+          if (mergedText === undefined) {
+            this.finalizeLiveCaptionDraft()
+          } else {
+            nextText = mergedText
+          }
+        }
+
+        if (!this.liveCaptionDraftText) {
+          this.liveCaptionDraftStart = time
+          this.liveCaptionDraftText = nextText
+          const cue: VideoCue = {
+            key: `site-live-${adapter.id}-${++this.liveCaptionSequence}-${time.toFixed(3)}`,
+            start: time,
+            end: Math.max(time + 1, time + 8),
+            text: nextText,
+            firstObservedAt: observedAt,
+            lastObservedAt: observedAt
+          }
+          this.liveCaptionDraftCueKey = cue.key
+          this.cues.push(cue)
+          console.debug("[TabKeep字幕性能] 检测到播放器字幕", {
+            site: adapter.id,
+            chars: Array.from(nextText).length,
+            videoTime: Number(time.toFixed(2))
+          })
+        } else {
+          this.liveCaptionDraftText = nextText
+        }
+        const draftCue = this.cues.find(
+          (cue) => cue.key === this.liveCaptionDraftCueKey
+        )
+        if (draftCue) {
+          draftCue.text = nextText
+          draftCue.end = Math.max(draftCue.start + 1, time + 8)
+          draftCue.lastObservedAt = observedAt
+          this.failures.delete(draftCue.key)
+        }
+        this.scheduleLiveCaptionSend()
+      }
+
+      this.syncToTime()
+      this.emitProgress()
+    }
+
     private normalizeLiveCaptionSnapshot(value: string): string {
       return value.replace(/\s+/g, " ").trim()
+    }
+
+    private isLiveCaptionCue(cue: VideoCue): boolean {
+      return (
+        cue.key.startsWith("yt-live-") ||
+        cue.key.startsWith("vimeo-live-") ||
+        cue.key.startsWith("site-live-")
+      )
     }
 
     private liveCaptionTokens(value: string): Array<{
@@ -2263,7 +3073,7 @@ export function injectTKtranslatorVideo(
       if (this.shouldSubmitLiveDraft(cue)) {
         window.clearTimeout(this.liveCaptionSendTimer)
         this.liveCaptionSendTimer = undefined
-        void this.pumpTranslations(this.video?.currentTime ?? cue.start)
+        void this.pumpTranslations(this.currentMediaTime() || cue.start)
         return
       }
       if (this.liveCaptionSendTimer !== undefined) return
@@ -2277,7 +3087,7 @@ export function injectTKtranslatorVideo(
       const delay = Math.max(0, baseline + waitMs - now)
       this.liveCaptionSendTimer = window.setTimeout(() => {
         this.liveCaptionSendTimer = undefined
-        void this.pumpTranslations(this.video?.currentTime ?? cue.start)
+        void this.pumpTranslations(this.currentMediaTime() || cue.start)
       }, delay)
     }
 
@@ -2285,7 +3095,7 @@ export function injectTKtranslatorVideo(
       window.clearTimeout(this.liveCaptionSendTimer)
       this.liveCaptionSendTimer = undefined
       const text = this.liveCaptionDraftText.trim()
-      const start = this.liveCaptionDraftStart ?? this.video?.currentTime ?? 0
+      const start = this.liveCaptionDraftStart ?? this.currentMediaTime()
       const cue = this.cues.find(
         (item) => item.key === this.liveCaptionDraftCueKey
       )
@@ -2296,7 +3106,7 @@ export function injectTKtranslatorVideo(
       this.liveCaptionLastSubmittedAt = undefined
       if (!text) return
 
-      const now = this.video?.currentTime ?? start
+      const now = this.currentMediaTime() || start
       if (cue) {
         cue.text = text
         cue.end = Math.max(start + 1, now + 8)
@@ -2334,7 +3144,7 @@ export function injectTKtranslatorVideo(
       const horizonEnd = currentTime + 45
       const upcoming = this.liveCaptionMode
         ? this.cues
-            .filter((cue) => cue.key.startsWith("yt-live-"))
+            .filter((cue) => this.isLiveCaptionCue(cue))
             .slice(-2)
             .reverse()
         : this.cues.filter(
@@ -2397,6 +3207,15 @@ export function injectTKtranslatorVideo(
               : Math.round(startedAt - cue.lastObservedAt),
           activeRequests: this.activeTranslationRequests.size
         })
+        if (
+          this.selectedTrackId === "dom-vimeo" &&
+          !this.vimeoFirstTranslationRequestLogged
+        ) {
+          this.vimeoFirstTranslationRequestLogged = true
+          console.info(
+            `[TabKeep字幕诊断] Vimeo 首次提交翻译：chars=${Array.from(text).length} | firstSeenToRequestMs=${cue.firstObservedAt === undefined ? "unknown" : Math.round(startedAt - cue.firstObservedAt)}`
+          )
+        }
         void this.translateCue(cue, text, requestId, request, context)
         started += 1
       }
@@ -2406,7 +3225,7 @@ export function injectTKtranslatorVideo(
       const recentKeys = this.liveCaptionMode
         ? new Set(
             this.cues
-              .filter((cue) => cue.key.startsWith("yt-live-"))
+              .filter((cue) => this.isLiveCaptionCue(cue))
               .slice(-2)
               .map((cue) => cue.key)
           )
@@ -2479,7 +3298,7 @@ export function injectTKtranslatorVideo(
         const latestLiveKeys = this.liveCaptionMode
           ? new Set(
               this.cues
-                .filter((item) => item.key.startsWith("yt-live-"))
+                .filter((item) => this.isLiveCaptionCue(item))
                 .slice(-2)
                 .map((item) => item.key)
             )
@@ -2489,15 +3308,18 @@ export function injectTKtranslatorVideo(
           (!latestLiveKeys || latestLiveKeys.has(cue.key))
         const durationMs = Math.round(performance.now() - request.startedAt)
         const result = response?.results?.find((item) => item.id === cue.key)
-        if (response?.ok && result?.translatedText?.trim() && isCurrent) {
-          const translation = result.translatedText.trim()
+        const translation = this.stripOriginalEcho(
+          text,
+          result?.translatedText?.trim() ?? ""
+        )
+        if (response?.ok && translation && isCurrent) {
           const isFirstTranslation = !this.translations.has(cue.key)
           this.translations.set(cue.key, translation)
           this.translatedSourceTexts.set(cue.key, text)
           this.failures.delete(cue.key)
           if (isFirstTranslation) this.translatedCount += 1
           if (this.liveCaptionMode) this.renderLiveCaptionHistory()
-          else this.renderCue(this.findCue(this.video?.currentTime ?? cue.start))
+          else this.renderCue(this.findCue(this.currentMediaTime() ?? cue.start))
           const firstSeenToDisplayMs =
             cue.firstObservedAt === undefined
               ? undefined
@@ -2512,6 +3334,15 @@ export function injectTKtranslatorVideo(
               !this.caption.hidden &&
               this.caption.textContent?.includes(translation)
           })
+          if (
+            this.selectedTrackId === "dom-vimeo" &&
+            !this.vimeoFirstTranslationResultLogged
+          ) {
+            this.vimeoFirstTranslationResultLogged = true
+            console.info(
+              `[TabKeep字幕诊断] Vimeo 首次译文已返回并显示：requestMs=${durationMs} | chars=${Array.from(translation).length}`
+            )
+          }
         } else if (!isCurrent) {
           console.debug("[TabKeep字幕性能] 丢弃过期译文", {
             cueId: cue.key,
@@ -2521,6 +3352,14 @@ export function injectTKtranslatorVideo(
           this.failures.set(cue.key, Date.now() + 15_000)
           this.failedCount += 1
           this.error = result?.error ?? response?.error ?? "字幕翻译暂时失败"
+          if (!translation && result?.translatedText?.trim()) {
+            this.error = "翻译结果只有原文，没有译文"
+          }
+          if (this.selectedTrackId === "dom-vimeo") {
+            console.warn(
+              `[TabKeep字幕诊断] Vimeo 翻译未显示：${this.error} | requestMs=${durationMs}`
+            )
+          }
           console.debug("[TabKeep字幕性能] 翻译响应失败", {
             cueId: cue.key,
             requestMs: durationMs,
@@ -2540,6 +3379,11 @@ export function injectTKtranslatorVideo(
           this.failures.set(cue.key, Date.now() + 15_000)
           this.failedCount += 1
           this.error = error instanceof Error ? error.message : String(error)
+          if (this.selectedTrackId === "dom-vimeo") {
+            console.warn(
+              `[TabKeep字幕诊断] Vimeo 翻译请求异常：${this.error}`
+            )
+          }
           console.debug("[TabKeep字幕性能] 翻译请求失败", {
             cueId: cue.key,
             requestMs: Math.round(performance.now() - request.startedAt)
@@ -2561,6 +3405,47 @@ export function injectTKtranslatorVideo(
           }
         }
       }
+    }
+
+    private stripOriginalEcho(source: string, translation: string): string {
+      const output = translation.trim()
+      const sourceText = source.trim()
+      if (!output || !sourceText) return output
+
+      const normalize = (value: string) =>
+        value.normalize("NFKC").replace(/\s+/gu, " ").trim().toLocaleLowerCase()
+      const sourceKey = normalize(sourceText)
+      let lines = output.split(/\r?\n/u)
+
+      const sourceLineIndex = lines.findIndex((line) => {
+        const match = line.match(/^\s*(?:原文|source|original)\s*[:：]\s*(.*)$/iu)
+        return normalize(match?.[1] ?? line) === sourceKey
+      })
+      if (sourceLineIndex >= 0 && lines.length > 1) {
+        lines.splice(sourceLineIndex, 1)
+      }
+      lines = lines
+        .map((line) => line.replace(/^\s*(?:译文|translation)\s*[:：]\s*/iu, ""))
+        .filter(Boolean)
+      let cleaned = lines.join("\n").trim()
+      if (!cleaned || normalize(cleaned) === sourceKey) return ""
+
+      const escapedSource = sourceText
+        .split(/\s+/u)
+        .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+        .join("\\s+")
+      const prefixPattern = new RegExp(
+        `^\\s*${escapedSource}(?=$|\\s|[:：|]|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}])`,
+        "iu"
+      )
+      const prefix = prefixPattern.exec(cleaned)
+      if (prefix && prefix[0].length < cleaned.length) {
+        cleaned = cleaned
+          .slice(prefix[0].length)
+          .replace(/^[\s:：|—–-]+/u, "")
+          .trim()
+      }
+      return cleaned
     }
 
     private generation = 0
@@ -2615,7 +3500,7 @@ export function injectTKtranslatorVideo(
       const recent = this.cues
         .filter(
           (cue) =>
-            cue.key.startsWith("yt-live-") && this.translations.has(cue.key)
+            this.isLiveCaptionCue(cue) && this.translations.has(cue.key)
         )
         .slice(-2)
       const keys = recent
@@ -2649,7 +3534,7 @@ export function injectTKtranslatorVideo(
     }
 
     private mountUi(): void {
-      if (!this.video || this.overlay) return
+      if (!this.getPlayerElement() || this.overlay) return
       const root = document.createElement("div")
       root.dataset.tktranslatorVideo = "true"
       root.style.cssText =
@@ -2695,13 +3580,15 @@ export function injectTKtranslatorVideo(
       this.captionsVisible = !this.captionsVisible
       if (this.caption)
         this.caption.hidden = !this.captionsVisible || !this.caption.textContent
+      if (this.captionsVisible) this.positionUi()
       const button = this.youtubeButton ?? this.genericButton
       if (button)
         button.setAttribute("aria-pressed", String(this.captionsVisible))
     }
 
     private positionUi(): void {
-      if (!this.video || !this.overlay) return
+      const playerElement = this.getPlayerElement()
+      if (!playerElement || !this.overlay) return
       const fullscreen = document.fullscreenElement
       if (fullscreen && !fullscreen.contains(this.overlay))
         fullscreen.append(this.overlay)
@@ -2710,14 +3597,90 @@ export function injectTKtranslatorVideo(
         this.overlay.parentElement !== document.documentElement
       )
         document.documentElement.append(this.overlay)
-      const rect = this.video.getBoundingClientRect()
+      const rect = playerElement.getBoundingClientRect()
       this.overlay.style.left = `${Math.max(0, rect.left)}px`
       this.overlay.style.top = `${Math.max(0, rect.top)}px`
       this.overlay.style.width = `${Math.max(0, rect.width)}px`
       this.overlay.style.height = `${Math.max(0, rect.height)}px`
+      this.positionTranslatedCaption(rect)
       if (this.genericButton)
         this.genericButton.style.display =
           rect.width > 0 && rect.height > 0 ? "block" : "none"
+    }
+
+    private positionTranslatedCaption(videoRect: DOMRect): void {
+      if (!this.caption || this.caption.hidden) return
+
+      const caption = this.caption
+      caption.style.top = ""
+      caption.style.bottom = "8%"
+      let visibleSegments: HTMLElement[]
+      if (this.isYoutubePage()) {
+        const container = document.querySelector<HTMLElement>(
+          "#movie_player .ytp-caption-window-container"
+        )
+        if (!container) return
+        const containerStyle = getComputedStyle(container)
+        if (
+          containerStyle.display === "none" ||
+          containerStyle.visibility === "hidden" ||
+          Number(containerStyle.opacity) === 0
+        ) {
+          return
+        }
+        visibleSegments = Array.from(
+          container.querySelectorAll<HTMLElement>(".ytp-caption-segment")
+        ).filter((segment) => {
+          if (!segment.textContent?.trim()) return false
+          const style = getComputedStyle(segment)
+          const segmentRect = segment.getBoundingClientRect()
+          return (
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            Number(style.opacity) !== 0 &&
+            segmentRect.width > 0 &&
+            segmentRect.height > 0
+          )
+        })
+      } else if (this.getDomCaptionAdapter()) {
+        visibleSegments = this.getDomCaptionElements()
+      } else {
+        return
+      }
+      if (!visibleSegments.length) return
+
+      const segmentRects = visibleSegments.map((segment) =>
+        segment.getBoundingClientRect()
+      )
+      const captionTop = Math.max(
+        videoRect.top,
+        Math.min(...segmentRects.map((segmentRect) => segmentRect.top))
+      )
+      const captionBottom = Math.min(
+        videoRect.bottom,
+        Math.max(...segmentRects.map((segmentRect) => segmentRect.bottom))
+      )
+      if (captionBottom <= captionTop) return
+
+      // YouTube 的字幕通常靠近画面底部，把译文放在原文上方；字幕移到上方时则反向避让。
+      const rootTop = Math.max(0, videoRect.top)
+      const rootBottom = rootTop + Math.max(0, videoRect.height)
+      const gap = Math.max(8, videoRect.height * 0.012)
+      const translatedHeight = caption.getBoundingClientRect().height
+      const spaceAbove = captionTop - videoRect.top
+      const spaceBelow = videoRect.bottom - captionBottom
+      const fitsAbove = spaceAbove >= translatedHeight + gap
+      const fitsBelow = spaceBelow >= translatedHeight + gap
+      const placeAbove =
+        fitsAbove
+          ? !fitsBelow || spaceAbove >= spaceBelow
+          : !fitsBelow && spaceAbove >= spaceBelow
+      if (placeAbove) {
+        caption.style.bottom = `${Math.max(0, rootBottom - captionTop + gap)}px`
+      } else {
+        caption.style.bottom = ""
+        caption.style.top = `${Math.max(0, captionBottom - rootTop + gap)}px`
+      }
     }
 
     private mountYoutubeButton(): void {
@@ -2744,7 +3707,32 @@ export function injectTKtranslatorVideo(
     private observePage(): void {
       if (this.domObserver) return
       this.domObserver = new MutationObserver(() => {
-        if (this.isYoutubePage()) {
+        if (this.isVimeoPage()) {
+          const iframe = this.findVimeoIframe()
+          if (
+            iframe &&
+            (iframe !== this.vimeoIframe || iframe.src !== this.vimeoFrameSrc)
+          ) {
+            this.resetForVimeoChange(iframe)
+            return
+          }
+          if (!iframe) {
+            const video = this.findVisibleVideo()
+            const sourceChanged =
+              video &&
+              this.getDomCaptionAdapter() &&
+              this.videoSource !== this.getVideoSource(video)
+            if (video && (video !== this.video || sourceChanged)) {
+              this.resetForVideoChange(video)
+              void this.initializeHtml5()
+              return
+            }
+            if (this.getDomCaptionAdapter()) {
+              this.observeDomCaptionShadowRoots()
+              this.scheduleDomCaptionCapture()
+            }
+          }
+        } else if (this.isYoutubePage()) {
           this.mountYoutubeButton()
           this.captureYoutubeCaption()
           const video = document.querySelector<HTMLVideoElement>(
@@ -2753,28 +3741,44 @@ export function injectTKtranslatorVideo(
           if (video && video !== this.video) this.setActiveVideo(video)
         } else {
           const video = this.findVisibleVideo()
-          if (video && video !== this.video) {
+          const sourceChanged =
+            video &&
+            this.getDomCaptionAdapter() &&
+            this.videoSource !== this.getVideoSource(video)
+          if (video && (video !== this.video || sourceChanged)) {
             this.resetForVideoChange(video)
             void this.initializeHtml5()
             return
+          }
+          if (this.getDomCaptionAdapter()) {
+            this.observeDomCaptionShadowRoots()
+            this.scheduleDomCaptionCapture()
           }
         }
         this.positionUi()
       })
       const observationRoot = this.isYoutubePage()
         ? document.querySelector("#movie_player") ?? document.body
-        : this.video?.parentElement ?? document.body
+        : this.isVimeoPage()
+          ? document.body
+          : this.getDomCaptionAdapter()
+            ? document.body
+            : this.video?.parentElement ?? document.body
       this.domObserver.observe(observationRoot, {
         childList: true,
         characterData: true,
-        subtree: true
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src"]
       })
       window.addEventListener("resize", this.cueModesChanged)
       window.addEventListener("scroll", this.cueModesChanged, true)
       document.addEventListener("fullscreenchange", this.cueModesChanged)
       if (this.video) this.attachVideoEvents(this.video)
       this.videoResizeObserver = new ResizeObserver(this.cueModesChanged)
-      if (this.video) this.videoResizeObserver.observe(this.video)
+      const playerElement = this.getPlayerElement()
+      if (playerElement) this.videoResizeObserver.observe(playerElement)
+      this.observeDomCaptionShadowRoots()
       if (this.isYoutubePage()) {
         window.addEventListener("yt-navigate-finish", this.onYoutubeNavigate)
       }
@@ -2782,7 +3786,13 @@ export function injectTKtranslatorVideo(
 
     private findVisibleVideo(): HTMLVideoElement | null {
       return (
-        Array.from(document.querySelectorAll("video"))
+        Array.from(
+          new Set(
+            this.getDomCaptionRoots().flatMap((root) =>
+              Array.from(root.querySelectorAll<HTMLVideoElement>("video"))
+            )
+          )
+        )
           .filter((video) => video.getClientRects().length > 0)
           .sort((a, b) => {
             if (!a.paused && b.paused) return -1
@@ -2792,6 +3802,10 @@ export function injectTKtranslatorVideo(
             )
           })[0] ?? null
       )
+    }
+
+    private getPlayerElement(): HTMLElement | null {
+      return this.video ?? this.vimeoIframe
     }
 
     private attachVideoEvents(video: HTMLVideoElement): void {
@@ -2812,22 +3826,61 @@ export function injectTKtranslatorVideo(
     }
 
     private setActiveVideo(video: HTMLVideoElement): void {
-      if (this.video === video) return
+      if (this.video === video) {
+        this.videoSource = this.getVideoSource(video)
+        return
+      }
       if (this.video) this.detachVideoEvents(this.video)
       this.video = video
+      this.videoSource = this.getVideoSource(video)
       if (this.domObserver) {
         this.attachVideoEvents(video)
         this.videoResizeObserver?.disconnect()
         this.videoResizeObserver?.observe(video)
         if (!this.isYoutubePage()) {
           this.domObserver.disconnect()
-          this.domObserver.observe(video.parentElement ?? document.body, {
+          this.observedCaptionShadowRoots.clear()
+          const observationRoot =
+            this.isVimeoPage() || this.getDomCaptionAdapter()
+              ? document.body
+              : video.parentElement ?? document.body
+          this.domObserver.observe(observationRoot, {
             childList: true,
+            characterData: true,
             subtree: true
           })
+          this.observeDomCaptionShadowRoots()
         }
       }
       this.positionUi()
+    }
+
+    private scheduleDomCaptionCapture(): void {
+      if (this.domCaptionCaptureFrame !== undefined) return
+      this.domCaptionCaptureFrame = window.requestAnimationFrame(() => {
+        this.domCaptionCaptureFrame = undefined
+        this.captureDomCaption()
+      })
+    }
+
+    private detachVimeoEvents(): void {
+      if (!this.vimeoPlayer) return
+      this.vimeoPlayer.off("timeupdate", this.vimeoTimeUpdated)
+      this.vimeoPlayer.off("cuechange", this.vimeoCueChanged)
+    }
+
+    private restoreVimeoTrackState(): void {
+      const player = this.vimeoPlayer
+      if (!player) return
+      const originalTrack = this.vimeoOriginalTrack
+      const restore = originalTrack
+        ? player.enableTextTrack(
+            originalTrack.language,
+            originalTrack.kind,
+            true
+          )
+        : player.disableTextTrack()
+      void restore.catch(() => undefined)
     }
 
     private cancelTranslationRequests(): void {
@@ -2858,6 +3911,8 @@ export function injectTKtranslatorVideo(
       window.clearTimeout(this.trackDiscoveryTimer)
       this.trackDiscoveryTimer = undefined
       this.setActiveVideo(video)
+      this.videoSource = this.getVideoSource(video)
+      this.restoreDomNativeCaptions()
       this.tracks = []
       this.selectedTrackId = undefined
       this.cues = []
@@ -2866,10 +3921,13 @@ export function injectTKtranslatorVideo(
       this.failures.clear()
       this.translatedCount = 0
       this.failedCount = 0
+      this.liveCaptionMode = false
+      this.resetLiveCaptionDraft()
       this.error = undefined
       this.overlay?.remove()
       this.youtubeButton?.remove()
       this.nativeCaptionStyle?.remove()
+      this.restoreDomNativeCaptions()
       this.overlay = undefined
       this.caption = undefined
       this.genericButton = undefined
@@ -2877,6 +3935,39 @@ export function injectTKtranslatorVideo(
       this.nativeCaptionStyle = undefined
       this.status = "detecting"
       this.emitProgress()
+    }
+
+    private resetForVimeoChange(iframe: HTMLIFrameElement): void {
+      this.cancelTranslationRequests()
+      this.detachVimeoEvents()
+      this.restoreDomNativeCaptions()
+      this.vimeoPlayer = undefined
+      this.vimeoOriginalTrack = undefined
+      this.vimeoIframe = iframe
+      this.vimeoFrameSrc = iframe.src
+      this.vimeoCurrentTime = 0
+      this.videoResizeObserver?.disconnect()
+      if (this.videoResizeObserver) this.videoResizeObserver.observe(iframe)
+      this.tracks = []
+      this.selectedTrackId = undefined
+      this.cues = []
+      this.translations.clear()
+      this.translatedSourceTexts.clear()
+      this.failures.clear()
+      this.translatedCount = 0
+      this.failedCount = 0
+      this.liveCaptionMode = false
+      this.liveCaptionText = ""
+      this.resetLiveCaptionDraft()
+      this.error = undefined
+      this.overlay?.remove()
+      this.overlay = undefined
+      this.caption = undefined
+      this.genericButton?.remove()
+      this.genericButton = undefined
+      this.status = "detecting"
+      this.emitProgress()
+      void this.initializeVimeo()
     }
 
     private readonly onYoutubeNavigate = () => {
@@ -2915,6 +4006,8 @@ export function injectTKtranslatorVideo(
       this.status = "stopped"
       this.error = undefined
       chrome.runtime.onMessage.removeListener(this.onMessage)
+      this.restoreVimeoTrackState()
+      this.detachVimeoEvents()
       if (this.isYoutubePage() && youtubeNonce) {
         window.postMessage(
           {
@@ -2938,6 +4031,11 @@ export function injectTKtranslatorVideo(
       this.previousModes.length = 0
       this.domObserver?.disconnect()
       this.domObserver = undefined
+      if (this.domCaptionCaptureFrame !== undefined) {
+        window.cancelAnimationFrame(this.domCaptionCaptureFrame)
+        this.domCaptionCaptureFrame = undefined
+      }
+      this.observedCaptionShadowRoots.clear()
       this.videoResizeObserver?.disconnect()
       this.videoResizeObserver = undefined
       window.clearTimeout(this.youtubeNavigationTimer)
@@ -2951,6 +4049,7 @@ export function injectTKtranslatorVideo(
       this.overlay?.remove()
       this.youtubeButton?.remove()
       this.nativeCaptionStyle?.remove()
+      this.restoreDomNativeCaptions()
       this.overlay = undefined
       this.caption = undefined
       this.genericButton = undefined
@@ -2970,6 +4069,12 @@ export function injectTKtranslatorVideo(
       this.failedCount = 0
       this.youtubeTitle = undefined
       this.video = null
+      this.videoSource = ""
+      this.vimeoIframe = null
+      this.vimeoFrameSrc = undefined
+      this.vimeoPlayer = undefined
+      this.vimeoOriginalTrack = undefined
+      this.vimeoCurrentTime = 0
       const current = globalThis as ManagerRegistry
       if (current.__tabKeepTKtranslatorVideo === this) {
         delete current.__tabKeepTKtranslatorVideo

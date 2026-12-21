@@ -115,18 +115,52 @@ def init_db() -> None:
                 )
 
 
+def _prune_old_archives(conn: sqlite3.Connection) -> None:
+    # Live groups and pending commands still need their own browser bindings.
+    conn.execute("""
+        DELETE FROM tab_group_archives WHERE is_open = 0 AND id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY browser_instance_id, browser, title, fingerprint
+                    ORDER BY is_open DESC, updated_at DESC, rowid DESC
+                ) AS position
+                FROM tab_group_archives
+                WHERE title <> '未命名标签组'
+            ) WHERE position > 1
+        ) AND NOT EXISTS (
+            SELECT 1 FROM tab_group_commands c
+            WHERE c.archive_id = tab_group_archives.id AND c.status IN ('queued', 'sent')
+        )
+    """)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _is_restorable_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    if parsed.scheme in {"http", "https"}:
+        return bool(hostname)
+    if parsed.scheme == "file":
+        return value.startswith("file:///") and not parsed.netloc and not parsed.path.startswith("//")
+    return (
+        parsed.scheme in {"chrome", "edge"}
+        and parsed.netloc.casefold() == "settings"
+        and hostname == "settings"
+    )
+
+
 def _restorable_tabs(tabs: list[TabGroupTab]) -> list[dict[str, object]]:
-    result: list[dict[str, object]] = []
-    for tab in sorted(tabs, key=lambda item: item.index):
-        parsed = urlparse(tab.url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            continue
-        result.append(tab.model_dump(mode="json"))
-    return result
+    return [
+        tab.model_dump(mode="json")
+        for tab in sorted(tabs, key=lambda item: item.index)
+        if _is_restorable_url(tab.url)
+    ]
 
 
 def _fingerprint(
@@ -441,6 +475,19 @@ def sync_snapshot(req: TabGroupSnapshotRequest) -> list[dict[str, object]]:
                     if len(unused) == 1:
                         row = unused[0]
 
+            if row is None and group.title:
+                row = conn.execute(
+                    """
+                    SELECT * FROM tab_group_archives a
+                    WHERE browser_instance_id = ? AND browser = ? AND title = ? AND fingerprint = ?
+                      AND is_open = 0 AND NOT EXISTS (
+                        SELECT 1 FROM tab_group_commands c
+                        WHERE c.archive_id = a.id AND c.status IN ('queued', 'sent')
+                      )
+                    ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                    """,
+                    (req.browserInstanceId, req.browser, title, fingerprint),
+                ).fetchone()
             if row is None:
                 archive_id = str(uuid.uuid4())
                 conn.execute(
@@ -514,6 +561,7 @@ def sync_snapshot(req: TabGroupSnapshotRequest) -> list[dict[str, object]]:
                         (row["id"],),
                     )
 
+        _prune_old_archives(conn)
         current_native_ids = {group.nativeGroupId for group in req.groups}
         current_archive_ids = {
             group.archiveId for group in req.groups if group.archiveId
@@ -539,7 +587,32 @@ def sync_snapshot(req: TabGroupSnapshotRequest) -> list[dict[str, object]]:
     return assignments
 
 
-def list_archives() -> list[TabGroupArchive]:
+def save_history_group(client: str, title: str, tabs: list[TabGroupTab]) -> str:
+    """保存为已收起的标签归档，不模拟扩展快照，也不改动打开的标签组。"""
+    init_db()
+    items = _restorable_tabs(tabs)
+    if not title.strip() or not items or len(items) != len(tabs):
+        raise ValueError("请输入组名并选择有效的网页。")
+    with _connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        instance = conn.execute("SELECT browser FROM tab_group_instances WHERE browser_instance_id=?",
+                                (client,)).fetchone()
+        if not instance:
+            raise ValueError("请先连接浏览器扩展后刷新。")
+        browser = instance["browser"]
+        if conn.execute("SELECT 1 FROM tab_group_archives WHERE browser=? AND title=?", (browser, title)).fetchone():
+            raise ValueError("此浏览器已有同名标签组，请换一个名称。")
+        archive = str(uuid.uuid4())
+        conn.execute("""INSERT INTO tab_group_archives
+            (id,browser_instance_id,browser,title,color,collapsed,tabs_json,fingerprint,
+             source_session_id,native_group_id,native_window_id,is_open,updated_at)
+            VALUES(?,?,?,?,'blue',0,?,?,?,-1,NULL,0,?)""",
+            (archive, client, browser, title, json.dumps(items, ensure_ascii=False),
+             _fingerprint(title, "blue", items), "history-"+archive, _now()))
+        return archive
+
+
+def list_archives(*, include_variants: bool = False) -> list[TabGroupArchive]:
     init_db()
     with _connection() as conn:
         rows = conn.execute(
@@ -549,12 +622,17 @@ def list_archives() -> list[TabGroupArchive]:
                    COALESCE(i.inventory_complete, 0) AS browser_inventory_complete
             FROM tab_group_archives a
             LEFT JOIN tab_group_instances i USING (browser_instance_id)
-            ORDER BY a.updated_at DESC, a.title COLLATE NOCASE
+            ORDER BY a.is_open DESC, a.updated_at DESC, a.rowid DESC
             """
         ).fetchall()
     result: list[TabGroupArchive] = []
     now = datetime.now(timezone.utc)
+    displayed: set[tuple[str, str]] = set()
     for row in rows:
+        key = (row["browser"], row["title"])
+        if not include_variants and key in displayed and row["title"] != "未命名标签组":
+            continue
+        displayed.add(key)
         last_seen = row["browser_last_seen_at"]
         online = False
         if row["browser_online"] and last_seen:
@@ -877,6 +955,11 @@ def complete_command(
             if row["kind"] == "restore":
                 conn.execute(
                     "UPDATE tab_group_archives SET is_open = 1 WHERE id = ?",
+                    (row["archive_id"],),
+                )
+            elif row["kind"] == "stash":
+                conn.execute(
+                    "UPDATE tab_group_archives SET is_open = 0 WHERE id = ?",
                     (row["archive_id"],),
                 )
             return True

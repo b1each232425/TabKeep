@@ -1,0 +1,65 @@
+.tk-preferences {
+  --settings-gutter: clamp(14px, 2vw, 20px);
+}
+.tk-preferences .tk-panel-header {
+  min-height: 58px;
+  padding: 12px var(--settings-gutter);
+  background: white;
+  border-color: #e7edf4;
+}
+.tk-preferences .tk-panel-body {
+  padding: 18px var(--settings-gutter);
+}
+.tk-preferences .tk-command-bar {
+  padding: 12px var(--settings-gutter);
+  background: #f8fafc;
+}
+.tk-preferences .tk-panel-body .tk-toggle {
+  display: flex;
+  width: 100%;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+.tk-preferences .tk-toggle-track {
+  flex-shrink: 0;
+  margin-top: 0;
+}
+.tk-preferences .tk-panel-body .tk-form-row {
+  min-width: 0;
+  gap: 6px;
+}
+.tk-preferences .tk-category-add,
+.tk-preferences .tk-note-choices,
+.tk-preferences .tk-summary-choices,
+.tk-preferences .tk-restore-choices {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.tk-preferences .tk-category-add {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto;
+  align-items: end;
+}
+.tk-preferences .tk-summary-choices {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+}
+.tk-preferences .tk-note-choices .tk-detail-choice {
+  align-content: center;
+  padding: 14px;
+  border: 1px solid #dde6f0;
+}
+.tk-preferences .tk-note-choices .tk-detail-choice[aria-pressed="true"] {
+  border-color: #3b82f6;
+  box-shadow: none;
+  background: #f0f7ff;
+}
+@container workspace (max-width: 620px) {
+  .tk-preferences .tk-category-add {
+    grid-template-columns: 1fr;
+  }
+  .tk-preferences .tk-category-add button {
+    justify-self: start;
+  }
+}

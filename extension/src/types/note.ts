@@ -18,6 +18,7 @@ export interface NoteAdapterConfig {
 // 2. 笔记本 / 文档树
 // ─────────────────────────────────────────────────────────────
 export interface NotebookInfo {
+  auto_organize?: boolean
   id: string
   name: string
 }
@@ -34,6 +35,7 @@ export interface DocNode {
 // 3. /notes/save 响应
 // ─────────────────────────────────────────────────────────────
 export interface SaveTabResult {
+  duplicate?: boolean
   ok: boolean
   note_id?: string                    // 成功时返回新建/追加的 doc id
   error?: string                      // 失败时填原因

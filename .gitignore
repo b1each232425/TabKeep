@@ -46,6 +46,14 @@ desktop/src-tauri/binaries/*.exe
 !/design.md
 /docs/*.md
 /docs/**/*.md
+!/docs/FEATURE_BACKLOG.md
+!/docs/COMMUNITY_BETA_PLAN.md
+!/docs/desktop-components.md
+!/docs/OCR_HISTORY.md
+!/docs/news-recommendation-review.md
+!/docs/restore-performance.md
+!/docs/selection-translation-mixed-text.md
+!/docs/superpowers/specs/2026-12-14-browsing-statistics-design.md
 
 # === 通用构建缓存 / 日志 / 临时文件 ===
 *.tsbuildinfo
@@ -67,3 +75,15 @@ temp/
 .vscode/
 保存效果.md
 TABKEEP_RAG_TECH_SELECTION.md
+
+/.planning/
+/skill-exports/
+/backend/evaluation/
+/design/
+/docs/
+*.iso
+*.pem
+*.key
+*.sqlite3
+*.db
+

@@ -10,7 +10,7 @@ from services import storage
 _LOG_LOCK = threading.Lock()
 _LOG_MAX_BYTES = 1_000_000
 _EVENTS = {"video_search_dom", "video_platform_api", "video_comment_task"}
-_PROVIDERS = {"douyin", "bilibili", "kuaishou"}
+_PROVIDERS = {"douyin", "bilibili", "kuaishou", "xiaoheihe", "weibo"}
 _STATES = {
     "queued", "running", "completed", "partial", "failed", "empty",
     "login_required", "limited", "error", "http_error", "cancelled",

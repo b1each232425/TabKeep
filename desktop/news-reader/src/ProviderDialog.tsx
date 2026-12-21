@@ -27,11 +27,11 @@ import {
   logoutXiaoheihe,
   NewsApiError,
   importCivitaiFavorites,
-  importGitHubWatchList,
+  importGitHubStarList,
   subscribeCivitaiModels,
   subscribeGitHubRepositories,
   subscribeXiaoheiheTopics,
-  type GitHubWatchedRepository,
+  type GitHubStarredRepository,
   type CivitaiFavoriteModel,
   type XiaoheiheAccount,
   type XiaoheiheLogin,
@@ -61,11 +61,14 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
   const [search, setSearch] = useState("")
   const [githubToken, setGithubToken] = useState("")
   const [githubLogin, setGithubLogin] = useState("")
-  const [githubRepositories, setGithubRepositories] = useState<GitHubWatchedRepository[]>([])
+  const [githubRepositories, setGithubRepositories] = useState<GitHubStarredRepository[]>([])
   const [githubSelection, setGithubSelection] = useState<string[]>([])
   const [githubSearch, setGithubSearch] = useState("")
   const [githubTruncated, setGithubTruncated] = useState(false)
   const [githubCredentialSaved, setGithubCredentialSaved] = useState(false)
+  const [githubEditing, setGithubEditing] = useState(false)
+  const [githubChecking, setGithubChecking] = useState(false)
+  const githubRequest = useRef(0)
   const [githubCredentialNotice, setGithubCredentialNotice] = useState("")
   const [civitaiToken, setCivitaiToken] = useState("")
   const [civitaiUsername, setCivitaiUsername] = useState("")
@@ -76,7 +79,8 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
   const [civitaiCredentialSaved, setCivitaiCredentialSaved] = useState(false)
   const [civitaiCredentialNotice, setCivitaiCredentialNotice] = useState("")
   const [loading, setLoading] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [operation, setOperation] = useState<boolean | "readStars" | "subscribe" | "removeToken">(false)
+  const busy = Boolean(operation)
   const [error, setError] = useState("")
 
   useEffect(() => {
@@ -88,7 +92,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
   }, [open])
 
   async function startLogin(): Promise<void> {
-    setBusy(true)
+    setOperation(true)
     setError("")
     setLogin(null)
     try {
@@ -101,7 +105,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "暂时无法生成二维码")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
@@ -168,16 +172,23 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
 
   useEffect(() => {
     if (!open || view !== "github") return
-    let cancelled = false
+    const id = ++githubRequest.current
+    setGithubChecking(true)
     void getGitHubCredentialStatus()
-      .then((status) => {
-        if (!cancelled) setGithubCredentialSaved(status.saved)
+      .then(({ saved }) => {
+        if (id !== githubRequest.current) return
+        setGithubCredentialSaved(saved)
+        if (saved) void handleGithubImport("")
       })
       .catch(() => {
-        if (!cancelled) setGithubCredentialSaved(false)
+        if (id === githubRequest.current) setError("无法确认是否已保存令牌，请重新输入。")
+      })
+      .finally(() => {
+        if (id === githubRequest.current) setGithubChecking(false)
       })
     return () => {
-      cancelled = true
+      githubRequest.current++
+      setOperation((current) => current === "readStars" ? false : current)
     }
   }, [open, view])
 
@@ -243,6 +254,9 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
   function openGithub(): void {
     viewRef.current = "github"
     setView("github")
+    setGithubChecking(true)
+    setGithubEditing(false)
+    setOperation(false)
     setError("")
     setGithubToken("")
     setGithubLogin("")
@@ -289,58 +303,55 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     setView("providers")
   }
 
-  async function handleGithubImport(): Promise<void> {
-    const token = githubToken.trim()
-    if (!token && !githubCredentialSaved) {
-      setError("请输入 GitHub Token。")
-      return
-    }
+  async function handleGithubImport(token: string): Promise<void> {
+    const id = githubRequest.current
     setGithubToken("")
-    setBusy(true)
+    setOperation("readStars")
     setError("")
     try {
-      const result = await importGitHubWatchList(token || undefined)
-      if (!openRef.current || viewRef.current !== "github") return
+      const result = await importGitHubStarList(token || undefined)
+      if (id !== githubRequest.current || viewRef.current !== "github") return
+      setGithubEditing(false)
+      setGithubSearch("")
       setGithubCredentialSaved(result.credentialSaved)
-      setGithubCredentialNotice(
-        result.credentialSaved
-          ? "GitHub Token 已安全保存在本机。"
-          : "Watch 列表读取成功，但当前系统没有保存 Token；下次需要重新输入。",
-      )
+      setGithubCredentialNotice(result.credentialSaved ? "" : "令牌未保存，下次读取时需重新输入。")
       setGithubLogin(result.viewerLogin)
       setGithubRepositories(result.items)
-      setGithubSelection(
-        result.items
-          .filter((repository) => !repository.isPrivate && !repository.isArchived && !repository.isSubscribed)
-          .slice(0, 10)
-          .map((repository) => repository.fullName),
-      )
+      setGithubSelection([])
       setGithubTruncated(result.truncated)
-      if (result.items.length === 0) setError("这个 GitHub 账号当前没有 Watch 仓库。")
+      if (result.items.length === 0) setError("这个账号还没有给仓库点过 Star。")
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "读取 GitHub Watch 列表失败")
+      if (id !== githubRequest.current || viewRef.current !== "github") return
+      if (requestError instanceof NewsApiError && [401, 403, 422].includes(requestError.status)) {
+        setGithubEditing(true)
+      }
+      setError(requestError instanceof Error ? requestError.message : "读取 GitHub Star 列表失败")
     } finally {
-      setBusy(false)
+      if (id === githubRequest.current) setOperation(false)
     }
   }
 
   async function handleGithubForgetCredential(): Promise<void> {
-    setBusy(true)
+    setOperation("removeToken")
     setError("")
     try {
       await deleteGitHubCredential()
       if (!openRef.current || viewRef.current !== "github") return
       setGithubCredentialSaved(false)
-      setGithubCredentialNotice("已移除本机保存的 GitHub Token。")
+      setGithubEditing(false)
+      setGithubLogin("")
+      setGithubRepositories([])
+      setGithubSelection([])
+      setGithubCredentialNotice("本机令牌已移除，已有订阅不受影响。")
       setGithubToken("")
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "移除已保存的 GitHub Token 失败")
+      setError(requestError instanceof Error ? requestError.message : "移除已保存的 GitHub 令牌 失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
-  function toggleGithubRepository(repository: GitHubWatchedRepository): void {
+  function toggleGithubRepository(repository: GitHubStarredRepository): void {
     if (repository.isPrivate || repository.isArchived || repository.isSubscribed) return
     setGithubSelection((current) => {
       if (current.includes(repository.fullName)) {
@@ -360,17 +371,24 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
 
   async function handleGithubSubscribe(): Promise<void> {
     if (!githubSelection.length) return
-    setBusy(true)
+    setOperation("subscribe")
     setError("")
     try {
       const result = await subscribeGitHubRepositories(githubSelection)
-      const notice = `已添加 ${result.sources.length} 个 GitHub Releases 订阅，跳过 ${result.alreadySubscribed} 个已有订阅，新增 ${result.newItems} 条资讯${result.historicalItems ? `，并回顾 ${result.historicalItems} 条订阅前内容` : ""}${result.failedSources ? `；${result.failedSources} 个订阅首次采集失败` : ""}。`
+      const notice = [
+        `已订阅 ${result.sources.length} 个仓库`,
+        result.alreadySubscribed && `已跳过 ${result.alreadySubscribed} 个已有订阅`,
+        result.newItems && `新增 ${result.newItems} 条资讯`,
+        result.historicalItems && `已导入 ${result.historicalItems} 条历史动态`,
+        result.syncPending && "首次同步在后台进行，稍后刷新查看更新",
+        result.failedSources && `${result.failedSources} 个仓库首次同步失败`,
+      ].filter(Boolean).join("，")
       onSubscribed(result.sources, result.newItems, notice)
       closeDialog()
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "添加 GitHub Releases 订阅失败")
+      setError(requestError instanceof Error ? requestError.message : "订阅 GitHub 仓库失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
@@ -381,7 +399,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
       return
     }
     setCivitaiToken("")
-    setBusy(true)
+    setOperation(true)
     setError("")
     try {
       const result = await importCivitaiFavorites(token || undefined)
@@ -405,12 +423,12 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "读取 Civitai 收藏失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
   async function handleCivitaiForgetCredential(): Promise<void> {
-    setBusy(true)
+    setOperation(true)
     setError("")
     try {
       await deleteCivitaiCredential()
@@ -421,7 +439,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "移除已保存的 Civitai API Key 失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
@@ -443,7 +461,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
 
   async function handleCivitaiSubscribe(): Promise<void> {
     if (!civitaiSelection.length) return
-    setBusy(true)
+    setOperation(true)
     setError("")
     try {
       const result = await subscribeCivitaiModels(civitaiSelection)
@@ -454,7 +472,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "添加 Civitai 模型跟踪失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
@@ -469,7 +487,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
 
   async function handleSubscribe(): Promise<void> {
     if (!selectedIds.length) return
-    setBusy(true)
+    setOperation(true)
     setError("")
     try {
       const result = await subscribeXiaoheiheTopics(selectedIds)
@@ -486,13 +504,13 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
         setError(requestError instanceof Error ? requestError.message : "添加话题失败")
       }
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
   async function handleLogout(): Promise<void> {
     if (!window.confirm("清除保存在此电脑上的小黑盒登录信息？现有话题订阅会保留，但之后需要重新扫码。")) return
-    setBusy(true)
+    setOperation(true)
     setError("")
     try {
       await logoutXiaoheihe()
@@ -502,7 +520,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "退出小黑盒账号失败")
     } finally {
-      setBusy(false)
+      setOperation(false)
     }
   }
 
@@ -522,12 +540,11 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
             </button>
           )}
           <div>
-            <p className="reader-eyebrow">SPECIAL SOURCES</p>
             <h2 id="reader-provider-title">
               {view === "providers"
                 ? "添加特殊订阅源"
                 : view === "github"
-                  ? "GitHub Releases"
+                  ? "订阅 GitHub 仓库"
                   : view === "civitai"
                     ? "Civitai 模型更新"
                     : "小黑盒话题"}
@@ -544,7 +561,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
               <span className="reader-provider-logo"><GitBranch aria-hidden="true" /></span>
               <span className="reader-provider-copy">
                 <strong>GitHub</strong>
-                <small>导入账号 Watch 的仓库，跟踪 Releases</small>
+                <small>从 Star 列表选择仓库，跟踪更新</small>
               </span>
               <ChevronRight aria-hidden="true" />
             </button>
@@ -570,57 +587,82 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
             </button>
           </div>
         ) : view === "github" ? (
-          <section className="reader-github-section" aria-label="导入 GitHub Watch 仓库">
-            <form
-              className="reader-github-import-form"
-              onSubmit={(event) => { event.preventDefault(); void handleGithubImport() }}
-            >
-              <label className="reader-github-token-label" htmlFor="reader-github-token">GitHub Token</label>
-              <div className="reader-github-token-row">
-                <input
-                  id="reader-github-token"
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={githubToken}
-                  onChange={(event) => setGithubToken(event.target.value)}
-                  placeholder={githubCredentialSaved ? "已保存；留空使用，或输入新 Token" : "粘贴个人访问令牌"}
-                  aria-describedby="reader-github-help"
-                />
-                <button className="reader-button reader-button-primary" type="submit" disabled={busy || (!githubToken.trim() && !githubCredentialSaved)}>
-                  {busy ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <RefreshCw aria-hidden="true" />}
-                  <span>{busy ? "读取中" : githubRepositories.length ? "重新导入" : "读取 Watch 列表"}</span>
-                </button>
+          <section className="reader-github-section" aria-label="导入 GitHub Star 仓库">
+            {githubChecking ? (
+              <p className="reader-topic-help" role="status">正在检查本机令牌…</p>
+            ) : githubCredentialSaved && !githubEditing ? (
+              <div className="reader-github-account" style={{ alignItems: "center" }}>
+                <span role="status">
+                  {operation === "readStars" ? "正在读取 Star 列表…" : githubLogin
+                    ? `@${githubLogin} · ${githubRepositories.length} 个已加星仓库`
+                    : "GitHub Star"}
+                  {githubTruncated && <small>（仅显示前 2,000 个）</small>}
+                </span>
+                <div className="reader-github-token-row">
+                  <button type="button" className="reader-button reader-button-secondary" disabled={busy}
+                    onClick={() => void handleGithubImport("")}>
+                    {githubLogin ? "刷新列表" : "重新读取"}
+                  </button>
+                  <button type="button" className="reader-button reader-button-secondary" disabled={busy}
+                    onClick={() => setGithubEditing(true)}>修改令牌</button>
+                </div>
               </div>
-              <p id="reader-github-help" className="reader-topic-help">
-                Token 验证成功后会保存在当前 Windows 用户的凭据管理器中；留空可复用，输入新 Token 可替换。创建 Fine-grained Token 时，将账号权限 Watching 设为只读；仅公开且未归档的仓库可加入 Releases 跟踪。
-                <a href="https://github.com/settings/personal-access-tokens/new?name=TabKeep+Watch+reader&description=Read+your+watched+repositories&watching=read" target="_blank" rel="noreferrer">创建并预设只读权限</a>
-              </p>
-              {githubCredentialSaved && (
-                <div className="reader-github-account">
-                  <span>本机已保存 GitHub Token。</span>
-                  <button className="reader-button reader-button-secondary" type="button" disabled={busy} onClick={() => void handleGithubForgetCredential()}>
-                    移除已保存 Token
+            ) : (
+              <form
+                className="reader-github-import-form"
+                onSubmit={(event) => { event.preventDefault(); if (githubToken.trim()) void handleGithubImport(githubToken.trim()) }}
+              >
+                <label className="reader-github-token-label" htmlFor="reader-github-token">GitHub 令牌</label>
+                <div className="reader-github-token-row">
+                  <input
+                    id="reader-github-token"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={busy}
+                    value={githubToken}
+                    onChange={(event) => setGithubToken(event.target.value)}
+                    placeholder={githubCredentialSaved ? "粘贴新令牌" : "粘贴个人访问令牌"}
+                    aria-describedby="reader-github-help"
+                  />
+                  <button className="reader-button reader-button-primary" type="submit" disabled={busy || !githubToken.trim()}>
+                    {operation === "readStars" ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <RefreshCw aria-hidden="true" />}
+                    <span>{operation === "readStars" ? "读取中" : githubCredentialSaved ? "验证并替换" : "读取 Star 列表"}</span>
                   </button>
                 </div>
-              )}
-              {githubCredentialNotice && <p className="reader-topic-help" role="status">{githubCredentialNotice}</p>}
-              <p className="reader-topic-help">
-                默认选中前 10 个可订阅仓库。订阅时会回顾最近 3 条 Release 和近 7 天的项目动态，并单独标记为订阅前历史；新发布的 Release 会用当前模型配置自动翻译，可随时切换查看原文。
-              </p>
-              <p className="reader-topic-help">
-                后续每天检查 Release、Issue/PR、评论、评审和默认分支 Commit；每天结束后用当前模型生成中文摘要，可展开查看原始动态。也可以在资讯页点击“立即检查”手动触发。
-              </p>
-            </form>
+                <p id="reader-github-help" className="reader-topic-help">
+                  请将 Starring 权限设为只读，无需开启 Watch。
+                  {!githubCredentialSaved && "验证通过后，令牌会保存在本机。"}
+                  <a href="https://github.com/settings/personal-access-tokens/new?name=TabKeep+Star+reader&description=Read+your+starred+repositories&starring=read" target="_blank" rel="noreferrer">创建只读令牌</a>
+                </p>
+                {githubCredentialSaved && (
+                  <div className="reader-github-account">
+                    <span>令牌已保存在本机</span>
+                    <button className="reader-button reader-button-secondary" type="button" disabled={busy} onClick={() => void handleGithubForgetCredential()}>
+                      {operation === "removeToken" ? "正在移除" : "移除令牌"}
+                    </button>
+                  </div>
+                )}
+                {githubCredentialNotice && <p className="reader-topic-help" role="status">{githubCredentialNotice}</p>}
+                {githubCredentialSaved && (
+                  <button type="button" className="reader-button reader-button-secondary" disabled={busy}
+                    onClick={() => { setGithubToken(""); setGithubEditing(false); setError("") }}>收起配置</button>
+                )}
+              </form>
+            )}
+            <details className="reader-topic-help">
+              <summary>订阅后会收到哪些更新？</summary>
+              <p>首次订阅会导入最近 3 个版本，并回顾近 7 天的项目动态。先展示近期动态，其余记录在后台分批补齐。GitHub 限流时会暂停并自动重试。</p>
+              <p>TabKeep 每天检查新版本、议题、拉取请求、评论、评审和默认分支的提交，并生成中文摘要。新版本说明会自动翻译，也可查看原文。</p>
+            </details>
 
             {error && <p className="reader-dialog-error" role="alert">{error}</p>}
 
             {githubRepositories.length > 0 && (
               <>
-                <div className="reader-github-account">
-                  <span>已读取 @{githubLogin} 的 {githubRepositories.length} 个 Watch 仓库</span>
-                  {githubTruncated && <small>列表较长，仅显示前 2,000 个</small>}
-                </div>
+                {(!githubCredentialSaved || githubEditing) && (
+                  <span className="reader-github-account">@{githubLogin} · {githubRepositories.length} 个已加星仓库{githubTruncated && "（仅显示前 2,000 个）"}</span>
+                )}
                 <div className="reader-topic-toolbar">
                   <label className="reader-topic-search">
                     <Search aria-hidden="true" />
@@ -631,7 +673,7 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
                     全选当前结果
                   </button>
                 </div>
-                <p className="reader-topic-help">选择要跟踪的仓库。最多选择 100 个；重复导入不会重复创建订阅。</p>
+                <p className="reader-topic-help">仅可订阅公开且未归档的仓库。</p>
                 <div className="reader-topic-list" aria-live="polite">
                   {filteredGithubRepositories.map((repository) => {
                     const unavailableReason = repository.isPrivate
@@ -664,8 +706,8 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
                 <footer className="reader-topic-footer">
                   <span>已选择 {githubSelection.length} / 100</span>
                   <button className="reader-button reader-button-primary" type="button" disabled={!githubSelection.length || busy} onClick={() => void handleGithubSubscribe()}>
-                    {busy ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Plus aria-hidden="true" />}
-                    <span>{busy ? "正在添加" : "添加所选仓库"}</span>
+                    {operation === "subscribe" ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Plus aria-hidden="true" />}
+                    <span>{operation === "subscribe" ? "正在订阅" : "订阅所选仓库"}</span>
                   </button>
                 </footer>
               </>

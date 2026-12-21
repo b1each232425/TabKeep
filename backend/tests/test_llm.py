@@ -25,29 +25,17 @@ class LlmConfigTestCase(unittest.TestCase):
         self.assertNotIn("temperature", kwargs)
         self.assertNotIn("extra_body", kwargs)
 
-    def test_compatible_provider_can_opt_into_thinking_extension(self) -> None:
-        config = ModelConfig(
-            model="reasoning-model",
-            baseURL="https://example.test/v1",
-            apiKey="test-key",
-            enableThinking=True,
-        )
-
-        kwargs = build_chat_completion_kwargs(config, [])
-
-        self.assertEqual(kwargs["extra_body"], {"thinking": {"type": "adaptive"}})
-
-    def test_siliconflow_uses_native_thinking_extension(self) -> None:
-        config = ModelConfig(
-            model="Qwen/Qwen3.5-4B",
-            baseURL="https://api.siliconflow.cn/v1",
-            apiKey="test-key",
-            enableThinking=True,
-        )
-
-        kwargs = build_chat_completion_kwargs(config, [])
-
-        self.assertEqual(kwargs["extra_body"], {"enable_thinking": True})
+    def test_old_thinking_setting_is_ignored(self) -> None:
+        for url in ("https://api.siliconflow.cn/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"):
+            with self.subTest(url=url):
+                config = ModelConfig.model_validate({
+                    "model": "test-model", "baseURL": url, "apiKey": "test-key", "enableThinking": True,
+                })
+                self.assertNotIn("enableThinking", config.model_dump())
+                messages = [{"role": "user", "content": "hi"}]
+                self.assertEqual(build_chat_completion_kwargs(config, messages), {
+                    "model": "test-model", "messages": messages,
+                })
 
 
 if __name__ == "__main__":

@@ -11,6 +11,11 @@ EVAL_DIR = ROOT / "backend/evaluation/rag"
 
 class MysqlEvalDatasetTests(unittest.TestCase):
     def test_v2_keeps_v1_and_covers_core_sources(self) -> None:
+        # 个人笔记评估集不随源码分发。只提供了一份时仍应报告缺失。
+        if not any((EVAL_DIR / name).exists() for name in (
+            "tabkeep_mysql_notes_20260906.json", "tabkeep_mysql_notes_v2.json"
+        )):
+            self.skipTest("未提供可选的个人笔记评估集")
         old = json.loads((EVAL_DIR / "tabkeep_mysql_notes_20260906.json").read_text(encoding="utf-8"))
         cases = json.loads((EVAL_DIR / "tabkeep_mysql_notes_v2.json").read_text(encoding="utf-8"))
         self.assertEqual(len(old), 56)

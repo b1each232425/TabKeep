@@ -1,37 +1,49 @@
+import { bindWaiting, originalTab, pendingPage } from "./services/restore"
+import "./services/devReload"
+import { connectDesktop } from "./services/desktopPair"
+import "./services/watchWorker"
+import { checking } from "./services/watchTabs"
 /// <reference types="chrome" />
+import "./services/activity"
+import "./services/relatedBadge"
+import { pageKnowledge } from "./services/pageKnowledge"
+import { lookupPageTranslations, translatePageBatch } from "./services/pageTranslationCache"
 //
 // background service worker —— 整个扩展的"中枢"。
 //
 // 按职能分 11 段:
 //   1. imports + 常量
 //   2. 标签数据:fetchAllTabs / saveTabsData / syncToBackend / IDB 持久化
-//   3. Tab Group 建组:applyGrouping / createTabGroups
+//   3. 标签分组见 services/tabGrouping
 //   4. 消息监听 dispatch table
 //   5. 全文提取:extractContentForPicker / trySendMessage
 //   6. 摘录与自动保存:summarizeContent / summarizeAndSave
 //   7. 通知:notifyUser
 //   8. 收藏:saveTabToNote(仅链接)/ saveTabToNoteFull(全文旧版,已不再被 popup 触发)
-//   9. LLM 分类:classifyCurrentWindowTabs / classifyAndGroupCurrentWindowTabs
+//   9. 主题分类见 services/tabGrouping
 //  10. 浏览器事件监听 + 定时任务
 //  11. Token 初始化 + 初始保存
 
-import { groupTabsByDomain } from "./utils/tabUtils"
+import { organizeTabs } from "./services/tabGrouping"
 import { saveToIDB } from "./utils/indexedDB"
-import type { TabData, TabGroupColor, TabGroupStyleOptions } from "./types"
+import type { TabData } from "./types"
 import {
   apiFetch,
-  captureWithDesktop,
+  saveNote,
+  saveMessage,
   ensureApiToken,
   ocrWithDesktop,
   translateBatchWithDesktop,
 } from "./config/api"
 import {
+  archiveGroupsForBrowserClose,
   activateTabGroupArchiveBridge,
-  markTabKeepManagedGroup,
+  bridgeConnected,
+  getBrowserIdentity,
   registerTabGroupArchiveBridge,
 } from "./services/tabGroupArchive"
+import { registerTabTools } from "./services/tabTools"
 import {
-  enableBrowserHistorySync,
   getBrowserHistorySyncStatus,
   restoreBrowserHistorySyncAlarm,
   runBrowserHistorySync,
@@ -59,12 +71,6 @@ import {
 // ─────────────────────────────────────────────────────────────
 // 1. 常量
 // ─────────────────────────────────────────────────────────────
-const DEFAULT_STYLE: TabGroupStyleOptions = {
-  colorMode: "random",
-  uniformColor: "blue",
-  useDomainAsTitle: true,
-  collapsedByDefault: false
-}
 const SYNC_INTERVAL_MINUTES = 1
 const videoTranslationRequests = new Map<
   string,
@@ -92,13 +98,9 @@ function cancelVideoTranslationRequests(
     }
   }
 }
+
 // 全文 / 摘录时前端能接受的最大字符数(超长截断)
 const MAX_CONTENT_CHARS = 200_000
-
-// 9 种 chrome tab group 颜色(从 types.TabGroupColor 复一份常量,方便在 background 引用)
-const COLOR_PALETTE: TabGroupColor[] = [
-  "grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"
-]
 
 
 // ─────────────────────────────────────────────────────────────
@@ -107,8 +109,8 @@ const COLOR_PALETTE: TabGroupColor[] = [
 //
 // 拉所有 tab,转成 TabData 形状(只保留需要的字段,避免把 chrome.tabs 整个塞进 IDB)
 const fetchAllTabs = async (): Promise<TabData[]> => {
-  const tabs = await chrome.tabs.query({})
-  return tabs.map(tab => ({
+  const tabs = (await chrome.tabs.query({})).map(originalTab)
+  return tabs.filter(tab => !tab.incognito && !checking.has(tab.id!)).map(tab => ({
     id: tab.id,
     title: tab.title,
     url: tab.url,
@@ -118,17 +120,19 @@ const fetchAllTabs = async (): Promise<TabData[]> => {
   }))
 }
 
-// 把所有 tab 同步到后端(覆盖式;后端用 tabs_storage 内存存)
+// 只更新当前浏览器实例的在线快照。
 const syncToBackend = async () => {
+  if (!bridgeConnected()) return
   try {
     const tabs = await fetchAllTabs()
-    const res = await apiFetch("/tabs", {
+    const { instanceId, sessionId } = await getBrowserIdentity()
+    const query = new URLSearchParams({ instance: instanceId, session: sessionId })
+    const res = await apiFetch("/tabs/?" + query, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(tabs)
     })
-    const data = await res.json()
-    console.log("同步到后端:", data)
+    if (!res.ok) throw new Error("标签同步失败 " + res.status)
   } catch (err) {
     console.error("同步失败:", err)
   }
@@ -147,221 +151,41 @@ const saveTabsData = async () => {
 
 
 // ─────────────────────────────────────────────────────────────
-// 3. Tab Group 建组
-// ─────────────────────────────────────────────────────────────
-interface GroupingOptions {
-  colorMode: "random" | "uniform"
-  uniformColor: TabGroupColor
-  collapsedByDefault: boolean
-}
-
-/**
- * 字符串 → 32 位 hash(FNV-1a)。stable,无依赖。
- * 给 group name 一个稳定数字 seed,驱动稳定的 Fisher-Yates 打乱。
- */
-function fnv1aHash(str: string): number {
-  let h = 0x811c9dc5
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i)
-    h = Math.imul(h, 0x01000193)
-  }
-  return h >>> 0
-}
-
-/**
- * 种子 PRNG(mulberry32)。给定同一 seed 产出同一序列。
- * 用于"按名字稳定随机"。
- */
-function mulberry32(seed: number) {
-  let s = seed >>> 0
-  return () => {
-    s = (s + 0x6D2B79F5) >>> 0
-    let t = s
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
-
-/**
- * 构造一个长度为 n 的颜色序列,满足:
- *   - n ≤ 9:9 色全 unique 不重复
- *   - 9 < n ≤ 27:尽量保证每种颜色最多出现 3 次(超出 n 时保不齐有颜色出现 4 次,不严格)
- *   - n > 27:不再严格保 3,顺序循环填
- * 之后用 seed 对序列做 Fisher-Yates 打乱 → 同名(经排序后)在序列同一槽位,得到同色。
- */
-function buildColorSequence(n: number, seed: number): TabGroupColor[] {
-  if (n <= 0) return []
-  const counts: Record<string, number> = {}
-  for (const c of COLOR_PALETTE) counts[c] = 0
-  const seq: TabGroupColor[] = []
-
-  // 第 1 步:贪心填,直到填满 n
-  let cursor = 0
-  let safety = 0
-  while (seq.length < n && safety < n * 4) {
-    const c = COLOR_PALETTE[cursor % COLOR_PALETTE.length]
-    const canAdd =
-      counts[c] < 3 || // 严格 ≤ 3
-      seq.length >= COLOR_PALETTE.length * 3 // 已超过 27,放弃约束继续填
-    if (canAdd) {
-      seq.push(c)
-      counts[c]++
-    }
-    cursor++
-    safety++
-  }
-  // 兜底:极少数情况下因 cursor 漏过所有 < 3 的槽(理论上不会),用循环填
-  while (seq.length < n) {
-    seq.push(COLOR_PALETTE[seq.length % COLOR_PALETTE.length])
-  }
-
-  // 第 2 步:稳定打乱 → 同名稳定同色
-  const rand = mulberry32(seed)
-  for (let i = seq.length - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1))
-    ;[seq[i], seq[j]] = [seq[j], seq[i]]
-  }
-  return seq
-}
-
-/**
- * 把 {tabId: groupName} 真正建到 chrome.tabGroups。
- * - 过滤掉 pinned / <2 个的组(Chrome 不让 <2 tab 的组)
- * - 单个 group 失败不影响其他
- * - 颜色分配:由 options.colorMode 决定
- *     - "uniform":所有组用 options.uniformColor
- *     - "random":按排序后的 groupNames 哈希出 seed,生成颜色序列,按数组顺序取
- * - 幂等:每次调用前,先把当前窗口里"title 出现在 expectedDomains 里"的 group 解散
- *   (TabKeep 自己建的),用户手动建的不动
- */
-async function applyGrouping(
-  classification: Record<number, string>,
-  options: GroupingOptions,
-  expectedDomains: Set<string> = new Set()
-) {
-  const byCategory = new Map<string, number[]>()
-  for (const [tabIdStr, groupName] of Object.entries(classification)) {
-    const ids = byCategory.get(groupName) ?? []
-    ids.push(Number(tabIdStr))
-    byCategory.set(groupName, ids)
-  }
-
-  const allTabs = await chrome.tabs.query({ currentWindow: true })
-  const validTabIds = new Set(
-    allTabs.filter(t => !t.pinned).map(t => t.id).filter(Boolean)
-  )
-
-  // 1) 先过滤掉 <2 tab 的 group(Chrome 不让建),按 groupName 排序后定颜色序列
-  const eligibleNames: string[] = []
-  const eligibleIds: Map<string, number[]> = new Map()
-  for (const [groupName, tabIds] of byCategory) {
-    const valid = tabIds.filter(id => validTabIds.has(id))
-    if (valid.length < 2) continue
-    eligibleNames.push(groupName)
-    eligibleIds.set(groupName, valid)
-  }
-  eligibleNames.sort() // 排序让"同名同色"在不同次建组时一致
-
-  // 2) 幂等:解散当前窗口里 TabKeep 自己建的 group(title ∈ expectedDomains)
-  if (expectedDomains.size > 0) {
-    const existingGroups = await chrome.tabGroups.query({})
-    for (const g of existingGroups) {
-      if (g.title && expectedDomains.has(g.title)) {
-        // 这个 group 是 TabKeep 上一次(或前几次)建的 → 解散
-        const memberTabs = await chrome.tabs.query({ groupId: g.id })
-        const memberIds = memberTabs
-          .map(t => t.id)
-          .filter((id): id is number => id !== undefined)
-        if (memberIds.length > 0) {
-          try {
-            await chrome.tabs.ungroup(memberIds)
-            console.log(`[TabKeep] 清理旧 group "${g.title}" (${memberIds.length} 个 tab)`)
-          } catch (e) {
-            console.warn(`[TabKeep] 清理旧 group "${g.title}" 失败:`, e)
-          }
-        }
-      }
-    }
-  }
-
-  // 3) 颜色序列(只在 random 模式算)
-  const colorSeq =
-    options.colorMode === "random"
-      ? buildColorSequence(eligibleNames.length, fnv1aHash(eligibleNames.join("|")))
-      : null
-
-  for (let i = 0; i < eligibleNames.length; i++) {
-    const groupName = eligibleNames[i]
-    const valid = eligibleIds.get(groupName)!
-    const color: TabGroupColor =
-      options.colorMode === "random"
-        ? colorSeq![i]
-        : options.uniformColor
-    try {
-      const groupId = await chrome.tabs.group({ tabIds: valid })
-      await chrome.tabGroups.update(groupId, {
-        title: groupName,
-        color,
-        collapsed: options.collapsedByDefault
-      })
-      try {
-        await markTabKeepManagedGroup(groupId)
-      } catch (e) {
-        console.warn(`[TabKeep] 标记自建标签组失败:`, e)
-      }
-      console.log(`[TabKeep] 已建组 "${groupName}" (${valid.length} 个 tab, 颜色 ${color})`)
-    } catch (e) {
-      console.warn(`[TabKeep] 建组 "${groupName}" 失败:`, e)
-    }
-  }
-}
-
-/**
- * 按域名建组(当前窗口)—— 薄壳:算分类后调 applyGrouping。
- * "其他"组不建(没意义)。
- */
-async function createTabGroups(style: Partial<TabGroupStyleOptions> = {}) {
-  const options = { ...DEFAULT_STYLE, ...style }
-
-  try {
-    const allTabs = await fetchAllTabs()
-    const grouped = groupTabsByDomain(allTabs)
-
-    const classification: Record<number, string> = {}
-    // 收集所有"TabKeep 这次应该建的 domain"(给 applyGrouping 当清理依据)
-    const expectedDomains = new Set<string>()
-    for (const group of grouped) {
-      if (group.isOther) continue
-      expectedDomains.add(group.domain)
-      for (const tab of group.tabs) {
-        if (tab.id !== undefined) classification[tab.id] = group.domain
-      }
-    }
-
-    await applyGrouping(
-      classification,
-      {
-        colorMode: options.colorMode,
-        uniformColor: options.uniformColor,
-        collapsedByDefault: options.collapsedByDefault
-      },
-      expectedDomains
-    )
-    console.log("Tab Group 创建完成")
-  } catch (err) {
-    console.error("创建 Tab Group 失败:", err)
-  }
-}
-
-
-// ─────────────────────────────────────────────────────────────
 // 4. 消息 dispatch table
 //    - sync handler → 直接 sendResponse({success})
 //    - async handler → return true + .then(sendResponse)(保持通道)
 // ─────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.type === "TKTRANSLATOR_VIDEO_TRANSLATE_BATCH") {
+  if (_sender.tab?.incognito) {
+    sendResponse({ ok: false, error: "无痕页面不参与 TabKeep 处理" })
+    return false
+  }
+  if (msg.type === "CONNECT_DESKTOP" && _sender.id === chrome.runtime.id &&
+      _sender.url === chrome.runtime.getURL("popup.html")) {
+    void connectDesktop().then(result => {
+      if (result.connected) activateTabGroupArchiveBridge()
+      sendResponse(result)
+    }).catch(() => sendResponse({ connected: false }))
+    return true
+  }
+  if (msg.type === "RECONNECT_BRIDGE" && !_sender.tab) {
+    activateTabGroupArchiveBridge()
+    sendResponse({ ok: true })
+    return false
+  }
+  if (msg.type === "REFRESH_HISTORY_SYNC") {
+    void restoreBrowserHistorySyncAlarm().then(() => sendResponse({ ok: true }))
+    return true
+  }
+  if (msg.type === "ARCHIVE_GROUPS_AND_CLOSE_BROWSER") {
+    archiveGroupsForBrowserClose(_sender.tab?.windowId)
+      .then(plan => sendResponse({ ok: true, groupCount: plan.groupCount, tabCount: plan.tabCount }))
+      .catch((error: unknown) => sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : "无法保存分组或关闭浏览器",
+      }))
+    return true
+  } else if (msg.type === "TKTRANSLATOR_VIDEO_TRANSLATE_BATCH") {
     const tabId = _sender.tab?.id
     const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : ""
     const requestId = typeof msg.requestId === "string" ? msg.requestId : ""
@@ -408,12 +232,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     sendResponse({ ok: true })
     return false
+  } else if (msg.type === "TKTRANSLATOR_LOOKUP_PAGE") {
+    lookupPageTranslations({
+      items: Array.isArray(msg.items) ? msg.items : [],
+      sourceLang: msg.sourceLang,
+      targetLang: msg.targetLang,
+    }, _sender).then(sendResponse).catch(() => sendResponse([]))
+    return true
   } else if (msg.type === "TKTRANSLATOR_TRANSLATE_BATCH") {
-    translateBatchWithDesktop({
+    translatePageBatch({
       items: Array.isArray(msg.items) ? msg.items : [],
       sourceLang: typeof msg.sourceLang === "string" ? msg.sourceLang : "auto",
       targetLang: typeof msg.targetLang === "string" ? msg.targetLang : "简体中文",
-    })
+    }, _sender, translateBatchWithDesktop)
       .then(sendResponse)
       .catch((error: unknown) => sendResponse({
         ok: false,
@@ -480,6 +311,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   } else if (msg.type === "GET_BROWSER_HISTORY_SYNC_STATUS") {
     getBrowserHistorySyncStatus().then(sendResponse)
     return true
+  } else if (msg.type === "QUICK_SAVE" && (!_sender.tab || _sender.url === chrome.runtime.getURL("popup.html"))) {
+    quickSave(msg.tab, msg.mode).then(sendResponse)
+    return true
   } else if (msg.type === "OPEN_TABKEEP_SAVE") {
     const tab = _sender.tab
     if (
@@ -504,40 +338,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       createdAt: Date.now(),
     }
 
-    chrome.storage.local
-      .set({ [FLOATING_SAVE_REQUEST_KEY]: request })
-      .then(async () => {
-        const action = chrome.action as typeof chrome.action & {
-          openPopup?: (options?: { windowId?: number }) => Promise<void>
+    const startSave = async () => {
+      if (!msg.manual) {
+        const result = await quickSave(request.tab, request.mode)
+        if (!result.picker) return sendResponse(result)
+      }
+      await chrome.storage.local.set({ [FLOATING_SAVE_REQUEST_KEY]: request })
+      const action = chrome.action as typeof chrome.action & {
+        openPopup?: (options?: { windowId?: number }) => Promise<void>
+      }
+      if (typeof action.openPopup === "function") {
+        try {
+          await action.openPopup({ windowId: tab.windowId })
+          sendResponse({ ok: true })
+          return
+        } catch (error) {
+          console.warn("[TabKeep] 无法打开扩展弹窗，改为新标签页:", error)
         }
-        if (typeof action.openPopup === "function") {
-          try {
-            await action.openPopup({ windowId: tab.windowId })
-            sendResponse({ ok: true })
-            return
-          } catch (error) {
-            console.warn("[TabKeep] 无法打开扩展弹窗，改为新标签页:", error)
-          }
-        }
+      }
 
-        await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })
-        sendResponse({ ok: true })
+      await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })
+      sendResponse({ ok: true })
+    }
+    startSave().catch((error: unknown) => {
+      sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : "无法打开收藏流程",
       })
-      .catch((error: unknown) => {
-        sendResponse({
-          ok: false,
-          error: error instanceof Error ? error.message : "无法打开收藏流程",
-        })
-      })
+    })
     return true
-  } else if (msg.type === "CREATE_TAB_GROUPS") {
-    createTabGroups(msg.style)
-    sendResponse({ success: true })
-  } else if (msg.type === "CLASSIFY_TABS") {
-    classifyCurrentWindowTabs().then(sendResponse)
-    return true
-  } else if (msg.type === "CLASSIFY_AND_GROUP_TABS") {
-    classifyAndGroupCurrentWindowTabs(msg.style).then(sendResponse)
+  } else if (msg.type === "CREATE_TAB_GROUPS" || msg.type === "CLASSIFY_TABS" ||
+      msg.type === "CLASSIFY_AND_GROUP_TABS") {
+    organizeTabs(msg.type, _sender.tab?.windowId, msg.style)
+      .then(sendResponse)
+      .catch(error => sendResponse({
+        success: false,
+        error: error instanceof Error ? error.message : "整理标签页失败"
+      }))
     return true
   } else if (msg.type === "SAVE_TAB_TO_NOTE") {
     saveTabToNote(msg.tab).then(sendResponse)
@@ -576,10 +413,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     summarizeAndSave(msg.tab, msg.content, msg.notebookId, msg.targetDoc).then(sendResponse)
     return true
   } else if (msg.type === "START_DESKTOP_OCR_RECOGNIZE") {
-    startDesktopOcr("recognize", msg).then(sendResponse)
-    return true
-  } else if (msg.type === "START_DESKTOP_OCR_TRANSLATE") {
-    startDesktopOcr("translate", msg).then(sendResponse)
+    startDesktopOcr(msg).then(sendResponse)
     return true
   }
 })
@@ -600,7 +434,12 @@ const extractContentForPicker = async (
     return { ok: false, error: "tab 没有 id" }
   }
 
-  let extract: any = await trySendMessage(tab.id)
+  let extract
+  try {
+    extract = await extractFromTarget(tab.id, tab.url)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "无法读取目标网页" }
+  }
   if (!extract) {
     const err = "提取失败:无法访问页面 content script(请刷新该标签页后重试,或避开 chrome:// 内部页 / PDF)"
     console.error(`[TabKeep] extract-for-picker ${err}`)
@@ -618,6 +457,43 @@ const extractContentForPicker = async (
   return { ok: true, content }
 }
 
+// 只允许唤醒本扩展创建且与用户所选网址一致的占位页，不切换前台标签。
+async function collectionTarget(id: number, url?: string) {
+  const current = await chrome.tabs.get(id).catch(() => undefined)
+  if (!current || current.incognito) throw new Error("无法访问目标标签页")
+  const pending = pendingPage(current.url)
+  if (!url || (pending?.url ?? current.url) !== url ||
+      (current.pendingUrl && current.pendingUrl !== url && current.pendingUrl !== current.url)) {
+    throw new Error("页面已跳转，请重新收藏")
+  }
+  return current
+}
+
+async function extractFromTarget(id: number, url?: string) {
+  let current = await collectionTarget(id, url)
+  const wake = pendingPage(current.url)
+  if (wake && !current.pendingUrl) {
+    await bindWaiting(id, wake)
+    await chrome.tabs.update(id, { url: wake.url })
+  }
+  const deadline = Date.now() + 15000
+  // 网页提交导航和内容脚本就绪存在时间差。等待期间若发生其他跳转则立即停止。
+  do {
+    current = await collectionTarget(id, url)
+    if (current.url === url && !current.pendingUrl && current.status !== "loading") {
+      const result = await trySendMessage(id)
+      if (result) {
+        const latest = await collectionTarget(id, url)
+        if (latest.url !== url || latest.pendingUrl) throw new Error("页面已跳转，请重新收藏")
+        return result
+      }
+      if (!wake) return null
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+  } while (Date.now() < deadline)
+  throw new Error("网页尚未加载完成，请打开该页后重试")
+}
+
 // 给 content script 发消息,失败返 null
 const trySendMessage = async (tabId: number): Promise<any> => {
   try {
@@ -629,7 +505,6 @@ const trySendMessage = async (tabId: number): Promise<any> => {
 }
 
 const startDesktopOcr = async (
-  mode: "recognize" | "translate",
   msg: { sourceLang?: string; targetLang?: string }
 ): Promise<{ ok: boolean; error?: string }> => {
   try {
@@ -639,21 +514,20 @@ const startDesktopOcr = async (
         sourceLang: msg.sourceLang ?? "auto",
         targetLang: msg.targetLang ?? "简体中文",
       },
-      mode === "recognize" ? "/ocr_recognize" : "/ocr_translate",
     )
     if (result.ok) {
       notifyUser(
-        mode === "recognize" ? "截图 OCR 已完成" : "截图翻译已完成",
+        "截图识字已完成",
         "结果已显示在 TabKeep 桌面悬浮窗"
       )
       return { ok: true }
     }
     const error = result.error ?? "桌面端 OCR 未完成"
-    notifyUser(mode === "recognize" ? "截图 OCR 失败" : "截图翻译失败", error)
+    notifyUser("截图识字失败", error)
     return { ok: false, error }
   } catch (e) {
     const error = String(e)
-    notifyUser(mode === "recognize" ? "截图 OCR 失败" : "截图翻译失败", error)
+    notifyUser("截图识字失败", error)
     return { ok: false, error }
   }
 }
@@ -744,46 +618,56 @@ type SaveBackendParams = {
   targetDoc: string | null
 }
 
-const saveThroughAvailableBackend = async ({
-  tab,
-  mode,
-  content,
-  excerpt,
-  notebookId,
-  targetDoc,
-}: SaveBackendParams): Promise<{ ok: boolean; note_id?: string; error?: string }> => {
-  const title = tab.title ?? ""
-  const url = tab.url ?? ""
-  const desktopSaved = await captureWithDesktop({
-    source: "tabkeep",
-    mode,
-    title,
-    url,
-    contentMarkdown: content,
-    excerpt,
-    favIconUrl: tab.favIconUrl,
-    capturedAt: new Date().toISOString(),
-    notebookId,
-    targetDoc,
+const saveThroughAvailableBackend = ({ tab, mode, content, excerpt, notebookId, targetDoc }: SaveBackendParams) =>
+  saveNote({
+    source: "tabkeep", mode, title: tab.title ?? "", url: tab.url ?? "",
+    contentMarkdown: content, excerpt, favIconUrl: tab.favIconUrl,
+    capturedAt: new Date().toISOString(), notebookId, targetDoc
   })
-  if (desktopSaved) {
-    return { ok: true, note_id: "openwiki-desktop" }
-  }
 
-  const res = await apiFetch("/notes/save", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      title,
-      url,
-      content: content || undefined,
-      excerpt,
-      notebook_id: notebookId,
-      target_doc: targetDoc,
-      mode,
+type QuickResult = { ok: boolean; picker?: boolean; message?: string; error?: string }
+const savingPages = new Set<number>()
+
+async function quickSave(tab: TabData, mode: "full" | "summary"): Promise<QuickResult> {
+  const id = tab.id
+  if (id === undefined || !tab.url || !["full", "summary"].includes(mode)) {
+    return { ok: false, error: "当前网页无法收藏" }
+  }
+  if (savingPages.has(id)) return { ok: false, error: "当前网页正在保存" }
+  savingPages.add(id)
+  try {
+    await collectionTarget(id, tab.url)
+    const response = await apiFetch("/notes/notebooks")
+    if (!response.ok) throw new Error("无法读取笔记设置，请检查后端连接")
+    const books = await response.json()
+    if (!Array.isArray(books) || !books.length || !books[0].auto_organize || books[0].confirm_folder) {
+      return { ok: true, picker: true }
+    }
+    const extracted = await extractContentForPicker(tab)
+    if (!extracted.content?.trim()) throw new Error(extracted.error || "没有提取到正文")
+    const current = await collectionTarget(id, tab.url)
+    // 自动归档碰到已收录内容时，交由用户核对，避免自动删减。
+    const comparison = await pageKnowledge(current, extracted.content).catch(() => null)
+    if (comparison?.passages.some(p => p.coveredBy || p.similarBy) || comparison?.matches.some(m => m.reason === "同一网页")) {
+      return { ok: true, picker: true }
+    }
+    let content = extracted.content
+    if (mode === "summary") {
+      await initializeSummaryTemplateFromLegacyStorage()
+      const result = await summarizeContent(tab, content)
+      if (!result.summary_markdown?.trim()) throw new Error(result.error || "摘要生成失败，请重试")
+      content = result.summary_markdown
+    }
+    await collectionTarget(id, tab.url)
+    const saved = await saveThroughAvailableBackend({
+      tab, mode, content, notebookId: books.length === 1 ? books[0].id : "", targetDoc: null
     })
-  })
-  return res.json()
+    return { ok: true, message: saveMessage(saved, mode) }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    savingPages.delete(id)
+  }
 }
 
 const summarizeAndSave = async (
@@ -800,62 +684,18 @@ const summarizeAndSave = async (
     return { ok: false, error: "未指定 notebook", stage: "save" }
   }
 
-  const sum = await summarizeContent(tab, content)
-  if (!sum.ok || !sum.summary_markdown) {
-    const reason = sum.error ?? "LLM 摘录失败"
-    console.warn(`[TabKeep] 摘录失败,尝试回退保存全文: ${reason}`)
-    try {
-      const fallback = await saveThroughAvailableBackend({
-        tab,
-        mode: "full",
-        content,
-        notebookId,
-        targetDoc,
-      })
-      if (fallback.ok) {
-        notifyUser("摘录失败,已保存全文", `${tab.title ?? "无标题"} → 全文已保存`)
-        return { ok: true, note_id: fallback.note_id, stage: "fallback-full" }
-      }
-      notifyUser("摘录失败", `${reason}; 全文保存也失败:${fallback.error ?? "未知错误"}`)
-      return { ok: false, error: fallback.error ?? reason, stage: "fallback-full" }
-    } catch (e) {
-      notifyUser("摘录失败", `${reason}; 全文保存也失败:${String(e)}`)
-      return { ok: false, error: String(e), stage: "fallback-full" }
-    }
-  }
-
-  console.log(
-    `[TabKeep] summarizeAndSave 摘录完成 ${sum.summary_markdown.length} 字, 立即写笔记`
-  )
   try {
-    const data = await saveThroughAvailableBackend({
-      tab,
-      mode: "summary",
-      content: sum.summary_markdown,
-      notebookId,
-      targetDoc,
+    await initializeSummaryTemplateFromLegacyStorage()
+    const sum = await summarizeContent(tab, content)
+    if (!sum.summary_markdown?.trim()) throw new Error(sum.error || "摘要生成失败")
+    const saved = await saveThroughAvailableBackend({
+      tab, mode: "summary", content: sum.summary_markdown, notebookId, targetDoc
     })
-    if (data.ok) {
-      console.log(`[TabKeep] summarizeAndSave ok tab=${tab.id} doc=${data.note_id}`)
-      const target = data.note_id === "openwiki-desktop"
-        ? "已保存到 OpenWiki 桌面端"
-        : targetDoc
-        ? "已追加到文档"
-        : "已新建 doc"
-      notifyUser(
-        "摘录已保存",
-        `${tab.title ?? "无标题"} → ${target} (${sum.summary_markdown.length} 字)`
-      )
-      return { ok: true, note_id: data.note_id }
-    }
-    const err = data.error ?? "保存失败"
-    console.warn(`[TabKeep] summarizeAndSave save fail: ${err}`)
-    notifyUser("收藏失败", err)
-    return { ok: false, error: err, stage: "save" }
-  } catch (e) {
-    console.error("[TabKeep] summarizeAndSave save 异常:", e)
-    notifyUser("收藏失败", String(e))
-    return { ok: false, error: String(e), stage: "save" }
+    notifyUser("收藏完成", saveMessage(saved, "summary"))
+    return { ...saved, stage: "summary" }
+  } catch (error) {
+    notifyUser("收藏失败", String(error))
+    return { ok: false, error: String(error) }
   }
 }
 
@@ -916,166 +756,37 @@ const saveTabToNote = async (tab: TabData) => {
  * 当前 popup 主要走 NotebookPickerModal,这里保留给消息路径和未来快捷键用。
  */
 const saveTabToNoteFull = async (tab: TabData) => {
-  console.log(`[TabKeep] 收藏(全文) 开始 tab=${tab.id} title=${tab.title} url=${tab.url}`)
-  if (tab.id === undefined) {
-    const err = "tab 没有 id"
-    console.error(`[TabKeep] 收藏(全文) 失败: ${err}`)
-    return { ok: false, error: err }
-  }
-
-  console.log(`[TabKeep] 收藏(全文) 第 1 步: 向 tab ${tab.id} content script 发 EXTRACT_CONTENT`)
-  let extract: any
   try {
-    extract = await chrome.tabs.sendMessage(tab.id, { type: "EXTRACT_CONTENT" })
-    console.log(`[TabKeep] 收藏(全文) content script 响应:`, extract)
-  } catch (e) {
-    const err = "提取失败:无法访问页面 content script(可能是 chrome:// 内部页或 PDF)"
-    console.error(`[TabKeep] 收藏(全文) ${err}:`, e)
-    return { ok: false, error: err }
-  }
-  if (!extract?.ok) {
-    const err = `提取失败:${extract?.error ?? "未知错误"}`
-    console.warn(`[TabKeep] 收藏(全文) ${err}`)
-    return { ok: false, error: err }
-  }
-
-  const raw = extract.data.contentMarkdown || extract.data.content || ""
-  const truncated = raw.length > MAX_CONTENT_CHARS
-  const content = truncated ? raw.slice(0, MAX_CONTENT_CHARS) + "\n\n> _(内容已截断)_" : raw
-  console.log(
-    `[TabKeep] 收藏(全文) 提取结果: title=${extract.data.title} ` +
-      `raw_len=${raw.length} content_len=${content.length} truncated=${truncated} ` +
-      `wordCount=${extract.data.wordCount}`
-  )
-
-  if (content.length === 0) {
-    console.warn("[TabKeep] 收藏(全文) 提取为空,回退到仅链接模式")
-  }
-
-  try {
-    const data = await saveThroughAvailableBackend({
-      tab: {
-        ...tab,
-        title: tab.title ?? extract.data.title,
-      },
-      mode: content ? "full" : "link",
-      content: content || undefined,
-      excerpt: extract.data.description || extract.data.author || undefined,
-      notebookId: "",
-      targetDoc: null,
+    const result = await extractContentForPicker(tab)
+    if (!result.content?.trim()) return { ok: false, error: result.error || "没有提取到正文" }
+    return await saveThroughAvailableBackend({
+      tab, mode: "full", content: result.content, notebookId: "", targetDoc: null
     })
-    if (data.ok) {
-      console.log(`[TabKeep] 收藏(全文) ok: ${tab.title} (${content.length} 字符${truncated ? " 已截断" : ""}) doc=${data.note_id}`)
-    } else {
-      console.warn(`[TabKeep] 收藏(全文) 后端失败: ${data.error}`)
-    }
-    return data
   } catch (err) {
-    console.error("[TabKeep] 收藏(全文) 请求后端失败:", err)
     return { ok: false, error: String(err) }
   }
 }
 
 // ─────────────────────────────────────────────────────────────
-// 9. LLM 分类
-// ─────────────────────────────────────────────────────────────
-/**
- * 给当前窗口的 tab 用 LLM 分类。结果 console.log 出来,不做建组。
- */
-const classifyCurrentWindowTabs = async () => {
-  const tabs = await chrome.tabs.query({ currentWindow: true })
-  const tabDataList: TabData[] = tabs.map(tab => ({
-    id: tab.id,
-    title: tab.title,
-    url: tab.url,
-    favIconUrl: tab.favIconUrl,
-    active: tab.active,
-    pinned: tab.pinned
-  }))
-  if (tabDataList.length === 0) {
-    console.log("[TabKeep] 当前窗口无标签页")
-    return { error: "无标签页" }
-  }
-  try {
-    const res = await apiFetch("/classify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tabs: tabDataList })
-    })
-    const data = await res.json()
-    if (data.error) {
-      console.error("[TabKeep] 后端分类失败:", data.error)
-      return data
-    }
-    console.log("[TabKeep] LLM 原始响应:", data.raw)
-    console.log("[TabKeep] 分类结果:")
-    for (const tab of tabDataList) {
-      const cat = data.result?.[tab.id] ?? "未分类"
-      console.log(`  [${tab.id}] ${tab.title || tab.url} → ${cat}`)
-    }
-    return data
-  } catch (err) {
-    console.error("[TabKeep] 请求后端失败:", err)
-    return { error: String(err) }
-  }
-}
-
-/**
- * LLM 分类 + 真的建组(过滤掉"未分类"标签,避免建空组)。
- */
-async function classifyAndGroupCurrentWindowTabs(
-  style: Partial<TabGroupStyleOptions> = {}
-) {
-  const options = { ...DEFAULT_STYLE, ...style }
-  const result = await classifyCurrentWindowTabs()
-  if (result?.error || !result?.result) return result
-
-  const classification = result.result as Record<number, string>
-  const filtered: Record<number, string> = {}
-  for (const [id, cat] of Object.entries(classification)) {
-    if (cat !== "未分类") filtered[Number(id)] = cat
-  }
-
-  // AI 分类路径:category 是 LLM 自由文字,无法用 title 判定旧 group。
-  // 走粗暴策略 —— 把当前窗口所有 group 全部解散,再由 applyGrouping 重建。
-  const existingGroups = await chrome.tabGroups.query({})
-  for (const g of existingGroups) {
-    const memberTabs = await chrome.tabs.query({ groupId: g.id })
-    const memberIds = memberTabs
-      .map(t => t.id)
-      .filter((id): id is number => id !== undefined)
-    if (memberIds.length > 0) {
-      try {
-        await chrome.tabs.ungroup(memberIds)
-      } catch (e) {
-        console.warn(`[TabKeep] AI 分组: 清理 group "${g.title}" 失败:`, e)
-      }
-    }
-  }
-
-  await applyGrouping(filtered, {
-    colorMode: options.colorMode,
-    uniformColor: options.uniformColor,
-    collapsedByDefault: options.collapsedByDefault
-  })
-  return result
-}
-
-
-// ─────────────────────────────────────────────────────────────
 // 10. 浏览器事件 + 定时任务
 // ─────────────────────────────────────────────────────────────
-// tab 增删改都同步到后端 + 写 IDB
-chrome.tabs.onCreated.addListener(() => { saveTabsData(); syncToBackend() })
+// 批量恢复时合并连续事件，避免每个标签都触发两次全量读取。
+let pendingSync: ReturnType<typeof setTimeout> | undefined
+function scheduleTabSync() {
+  clearTimeout(pendingSync)
+  pendingSync = setTimeout(() => {
+    void saveTabsData()
+    void syncToBackend()
+  }, 300)
+}
+chrome.tabs.onCreated.addListener(scheduleTabSync)
 chrome.tabs.onRemoved.addListener((tabId) => {
   cancelVideoTranslationRequests(tabId)
-  saveTabsData()
-  syncToBackend()
+  scheduleTabSync()
 })
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") cancelVideoTranslationRequests(tabId)
-  saveTabsData()
-  syncToBackend()
+  scheduleTabSync()
 })
 
 // 定时同步(防止 popup 一直不开,事件触发有遗漏)
@@ -1085,47 +796,19 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "syncBrowserHistory") void runBrowserHistorySync()
 })
 
-chrome.runtime.onInstalled.addListener(() => {
-  void enableBrowserHistorySync().catch((error) => {
-    console.error("[TabKeep] 默认启用浏览历史同步失败:", error)
-  })
-})
-
-chrome.runtime.onStartup.addListener(() => {
-  void restoreBrowserHistorySyncAlarm()
-})
-
-
-// ─────────────────────────────────────────────────────────────
-// 11. Token 初始化 + 初始保存
-// ─────────────────────────────────────────────────────────────
-/**
- * 插件端不再维护模型、分组、笔记等配置,这些统一由桌面端保存。
- * 这里仅确保后端有 API token,避免旧 chrome.storage 配置覆盖桌面端配置。
- */
-const initializeApiToken = async () => {
-  try {
-    const token = await ensureApiToken()
-    activateTabGroupArchiveBridge()
-    const res = await apiFetch("/config/sync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ apiToken: token })
-    })
-    const data = await res.json()
-    if (data.ok) {
-      console.log("[TabKeep] API token 已初始化")
-    } else {
-      console.warn(`[TabKeep] API token 初始化失败: ${data.error}`)
-    }
-  } catch (e) {
-    console.warn(`[TabKeep] API token 初始化异常: ${e}`)
-  }
-}
+chrome.runtime.onInstalled.addListener(() => { void restoreBrowserHistorySyncAlarm() })
+chrome.runtime.onStartup.addListener(() => { void restoreBrowserHistorySyncAlarm() })
 
 // 入口
+registerTabTools()
 registerTabGroupArchiveBridge()
 saveTabsData()
-initializeApiToken().then(syncToBackend)
+void ensureApiToken().then(() => {
+  activateTabGroupArchiveBridge(() => {
+    void syncToBackend()
+    void restoreBrowserHistorySyncAlarm()
+  })
+})
+void restoreBrowserHistorySyncAlarm()
 
 console.log("TabKeep background loaded")

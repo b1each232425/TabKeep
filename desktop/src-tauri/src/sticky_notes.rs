@@ -1339,8 +1339,12 @@ fn category_chars_valid(value: &str) -> bool {
         .any(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
-fn normalize_color(_value: Option<&str>) -> String {
-    DEFAULT_COLOR.to_string()
+fn normalize_color(value: Option<&str>) -> String {
+    // 仅保留便签调色板中的浅色，保证正文与背景对比度。
+    match value {
+        Some(color @ ("#fff3cd" | "#def5e6" | "#ffe6ec" | "#eee7ff" | "#e8edf3")) => color.to_owned(),
+        _ => DEFAULT_COLOR.to_owned(),
+    }
 }
 
 fn normalize_view_mode(value: &str) -> String {
@@ -1429,6 +1433,13 @@ fn clamp_chars(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_palette_preserves_valid_colors_only() {
+        assert_eq!(normalize_color(Some("#def5e6")), "#def5e6");
+        assert_eq!(normalize_color(Some("#000000")), DEFAULT_COLOR);
+        assert_eq!(normalize_color(None), DEFAULT_COLOR);
+    }
 
     #[test]
     fn imported_markdown_title_prefers_first_h1() {

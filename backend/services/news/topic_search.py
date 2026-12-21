@@ -4,8 +4,8 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import json
 import os
+import json
 import re
 import secrets
 import shutil
@@ -23,9 +23,9 @@ from playwright.async_api import async_playwright
 from logger import logger
 from services import storage
 from services.news import db
-from services.news.topic_search_auth import QR_TTL_SECONDS, qr_auth
+from services.news.topic_search_auth import qr_auth
 from services.news.url_utils import canonicalize_url
-from services.news import video_topic_search
+from services.news import topic_extension, video_topic_search, weibo_search, xiaoheihe_search
 from services.news.video_comment_jobs import VideoCommentCollectionError, video_comment_jobs
 
 VIDEO_PROVIDERS = {"douyin", "bilibili", "kuaishou"}
@@ -43,8 +43,6 @@ PROVIDER_TITLES = {
 }
 SEARCH_LIMIT = 20
 SEARCH_TIMEOUT_SECONDS = 18
-ZHIHU_CDP_DEFAULT_ENDPOINT = "http://127.0.0.1:9222"
-ZHIHU_CDP_CONNECT_TIMEOUT_MS = 20_000
 AUTHENTICATED_BODY_READ_TIMEOUT_MS = 20_000
 AUTHENTICATED_JSON_FETCH_TIMEOUT_MS = 20_000
 PROVIDER_SEARCH_TIMEOUT_SECONDS = 70
@@ -69,13 +67,13 @@ _RESULT_PATTERNS = {
     "weibo": re.compile(r"/(?:\d+/[A-Za-z0-9]+|\w+/status/\d+)(?:[/?#]|$)"),
 }
 _LOGIN_COOKIE_NAMES = {
-    # Presence-only checks: cookie values remain inside the dedicated Edge profile.
+    # 仅凭用户编号或登录时间等辅助字段无法确认登录。
     "tieba": {"BDUSS"},
     "zhihu": {"z_c0"},
-    "weibo": {"SUB", "SSOLoginState"},
+    "weibo": {"SUB"},
     "douyin": {"sessionid", "sessionid_ss"},
-    "bilibili": {"SESSDATA", "DedeUserID"},
-    "kuaishou": {"kuaishou.server.web_st", "userId"},
+    "bilibili": {"SESSDATA"},
+    "kuaishou": {"kuaishou.server.web_st"},
 }
 _LOGIN_COOKIE_DOMAINS = {
     "tieba": ("baidu.com",),
@@ -85,10 +83,13 @@ _LOGIN_COOKIE_DOMAINS = {
     "bilibili": ("bilibili.com",),
     "kuaishou": ("kuaishou.com",),
 }
-_MANUAL_LOGIN_URLS = {
-    "douyin": "https://www.douyin.com/",
-    "bilibili": "https://passport.bilibili.com/login",
-    "kuaishou": "https://www.kuaishou.com/",
+_SESSION_ORIGINS = {
+    "tieba": ["https://tieba.baidu.com/"],
+    "weibo": ["https://s.weibo.com/"],
+    "zhihu": ["https://www.zhihu.com/"],
+    "douyin": ["https://www.douyin.com/"],
+    "bilibili": ["https://www.bilibili.com/", "https://api.bilibili.com/"],
+    "kuaishou": ["https://www.kuaishou.com/"],
 }
 _LOGIN_WALL_TEXT = (
     "登录后继续",
@@ -100,11 +101,10 @@ _LOGIN_WALL_TEXT = (
     "登录知乎",
     "登录微博",
     "扫码登录",
-    "验证后继续",
 )
 _CHALLENGE_TEXT = ("安全验证", "访问过于频繁", "操作频繁", "验证码")
 _TIEBA_ORIGIN = "https://tieba.baidu.com"
-_TIEBA_PC_SIGN_SECRET = "36770b1f34c9bbf2e7d1a99d2b82fa9e"
+_TIEBA_PC_SIGN_SECRET = os.getenv("TABKEEP_TIEBA_PC_SIGN_SECRET", "").strip()
 
 
 @dataclass
@@ -151,6 +151,10 @@ class _TiebaApiResponseError(Exception):
         self.error_code = error_code
 
 
+class _LoginExpired(Exception):
+    """浏览器可用，但目标平台已没有有效的登录凭据。"""
+
+
 class TopicSearchBrowser:
     """管理匿名搜索会话和供资讯弹窗显示的站点登录页。"""
 
@@ -158,12 +162,10 @@ class TopicSearchBrowser:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._authenticated_contexts: dict[str, BrowserContext] = {}
-        self._authenticated_pages: dict[str, Page] = {}
-        self._login_pages: dict[str, Page] = {}
-        self._cdp_browsers: dict[str, Browser] = {}
+        self._pending_tabs: dict[str, tuple[str, int, float]] = {}
         self._login_images: dict[str, str] = {}
-        self._login_started_at: dict[str, float] = {}
-        self._login_messages: dict[str, str] = {}
+        self._session_states: dict[str, str] = {}
+        self._session_errors: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     async def _ensure_browser(self) -> Browser:
@@ -184,208 +186,184 @@ class TopicSearchBrowser:
             raise ValueError("登录配置目录无效")
         return profile
 
-    def _zhihu_cdp_endpoints(self) -> list[str]:
-        endpoints: list[str] = []
-        active_ws_endpoints: list[str] = []
-        active_http_endpoints: list[str] = []
-        configured_endpoint = os.environ.get("TABKEEP_ZHIHU_CDP_ENDPOINT", "").strip()
-        if configured_endpoint:
-            endpoint_parts = urlsplit(configured_endpoint)
-            if endpoint_parts.scheme not in {"http", "https", "ws", "wss"} or endpoint_parts.hostname not in {
-                "127.0.0.1", "localhost", "::1",
-            }:
-                raise RuntimeError("平台授权只允许连接本机浏览器的 CDP 地址。")
-            endpoints.append(configured_endpoint)
-
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            user_data_dirs = (
-                Path(local_app_data) / "Microsoft" / "Edge" / "User Data",
-                Path(local_app_data) / "Google" / "Chrome" / "User Data",
-            )
-            for user_data_dir in user_data_dirs:
-                active_port_file = user_data_dir / "DevToolsActivePort"
-                try:
-                    active_port_lines = active_port_file.read_text(encoding="utf-8").splitlines()
-                    port = int(active_port_lines[0].strip())
-                    if 1 <= port <= 65_535:
-                        ws_path = active_port_lines[1].strip() if len(active_port_lines) > 1 else ""
-                        if ws_path.startswith("/devtools/browser/"):
-                            # Chrome/Edge's edge://inspect toggle exposes WebSocket CDP only;
-                            # its HTTP /json/version discovery endpoint returns 404.
-                            active_ws_endpoints.append(f"ws://127.0.0.1:{port}{ws_path}")
-                        else:
-                            active_http_endpoints.append(f"http://127.0.0.1:{port}")
-                except (OSError, ValueError, IndexError):
-                    pass
-
-        if active_ws_endpoints:
-            # Prefer the exact endpoint published by the active browser. Re-trying the
-            # same port through HTTP or a second WebSocket path can waste another timeout.
-            endpoints.extend(active_ws_endpoints)
-        else:
-            endpoints.extend(active_http_endpoints)
-            # Fallback for browser-instance debugging when DevToolsActivePort is unavailable.
-            endpoints.append("ws://127.0.0.1:9222/devtools/browser")
-            endpoints.append(ZHIHU_CDP_DEFAULT_ENDPOINT)
-        return list(dict.fromkeys(endpoints))
-
-    async def _ensure_zhihu_context(self) -> BrowserContext:
-        async with self._lock:
-            browser = self._cdp_browsers.get("zhihu")
-            context = self._authenticated_contexts.get("zhihu")
-            if browser is not None and browser.is_connected() and context is not None:
-                return context
-
-            self._cdp_browsers.pop("zhihu", None)
-            self._authenticated_contexts.pop("zhihu", None)
-            self._authenticated_pages.pop("zhihu", None)
-            self._login_pages.pop("zhihu", None)
-            if self._playwright is None:
-                self._playwright = await async_playwright().start()
-
-            last_connect_error = "未收到浏览器连接响应"
-            for endpoint in self._zhihu_cdp_endpoints():
-                try:
-                    browser = await self._playwright.chromium.connect_over_cdp(
-                        endpoint,
-                        timeout=ZHIHU_CDP_CONNECT_TIMEOUT_MS,
-                    )
-                except Exception as exc:
-                    last_connect_error = type(exc).__name__
-                    continue
-                if not browser.contexts:
-                    await browser.close()
-                    last_connect_error = "浏览器未提供可用上下文"
-                    continue
-                context = browser.contexts[0]
-                self._cdp_browsers["zhihu"] = browser
-                self._authenticated_contexts["zhihu"] = context
-                return context
-
-        raise RuntimeError(
-            f"已检测到本机浏览器调试端口，但 CDP 连接失败（{last_connect_error}）。"
-            "请留意 Edge 是否弹出远程调试授权提示并允许；如果连接超时，先唤醒休眠标签页后重试。"
-        )
-
-    async def _ensure_video_cdp_context(self, provider: str) -> BrowserContext:
-        """连接用户当前本机浏览器；不启动持久化的自动化账号配置。"""
-        if provider not in VIDEO_PROVIDERS:
-            raise ValueError("该平台不支持当前浏览器登录")
-        async with self._lock:
-            browser = self._cdp_browsers.get(provider)
-            context = self._authenticated_contexts.get(provider)
-            if browser is not None and browser.is_connected() and context is not None:
-                return context
-
-            self._cdp_browsers.pop(provider, None)
-            self._authenticated_contexts.pop(provider, None)
-            self._authenticated_pages.pop(provider, None)
-            self._login_pages.pop(provider, None)
-            if self._playwright is None:
-                self._playwright = await async_playwright().start()
-
-            last_connect_error = "未收到浏览器连接响应"
-            for endpoint in self._zhihu_cdp_endpoints():
-                try:
-                    browser = await self._playwright.chromium.connect_over_cdp(
-                        endpoint,
-                        timeout=ZHIHU_CDP_CONNECT_TIMEOUT_MS,
-                    )
-                except Exception as exc:
-                    last_connect_error = type(exc).__name__
-                    continue
-                if not browser.contexts:
-                    await browser.close()
-                    last_connect_error = "浏览器未提供可用上下文"
-                    continue
-                context = browser.contexts[0]
-                self._cdp_browsers[provider] = browser
-                self._authenticated_contexts[provider] = context
-                return context
-
-        raise RuntimeError(
-            f"无法连接本机 Edge/Chrome 的远程调试会话（{last_connect_error}）。"
-            "请在 edge://inspect 或 chrome://inspect 允许当前浏览器实例的远程调试，然后重试。"
-        )
-
-    async def _manual_login_page(self, provider: str) -> tuple[BrowserContext, Page]:
-        context = await self._ensure_video_cdp_context(provider)
-        async with self._lock:
-            page = self._login_pages.get(provider)
-            if page is None or page.is_closed():
-                page = await context.new_page()
-                self._login_pages[provider] = page
-            return context, page
-
-    async def _start_manual_browser_login(self, provider: str) -> dict[str, Any]:
-        """在用户现有浏览器的新标签打开登录页，由用户自行完成登录或验证。"""
-        _context, page = await self._manual_login_page(provider)
+    def _extension_client(self, provider: str) -> str:
         try:
-            await page.goto(
-                _MANUAL_LOGIN_URLS[provider],
-                wait_until="domcontentloaded",
-                timeout=SEARCH_TIMEOUT_SECONDS * 1000,
-            )
-        except PlaywrightTimeoutError:
-            # 登录页可能继续加载；用户仍可在新标签中手动完成后续操作。
-            pass
-        except Exception as exc:
-            raise RuntimeError(f"无法打开{PROVIDER_TITLES[provider]}登录页，请在当前浏览器检查网络后重试。") from exc
-        self._login_started_at[provider] = time.monotonic()
-        self._login_images.pop(provider, None)
-        self._login_messages[provider] = f"已在当前浏览器新标签打开{PROVIDER_TITLES[provider]}。请手动登录或完成平台验证，完成后返回此处。"
-        return {
-            "provider": provider,
-            "connected": False,
-            "state": "connecting",
-            "loginImage": None,
-            "message": self._login_messages[provider],
-        }
+            data = json.loads(self._marker_path(provider).read_text(encoding="utf-8"))
+            return str(data.get("extensionId") or "") if data.get("provider") == provider else ""
+        except (OSError, ValueError, AttributeError):
+            return ""
 
-    async def _zhihu_login_page(self) -> tuple[BrowserContext, Page]:
-        context = await self._ensure_zhihu_context()
-        async with self._lock:
-            page = self._login_pages.get("zhihu")
-            if page is None or page.is_closed():
-                page = await context.new_page()
-                self._login_pages["zhihu"] = page
-            return context, page
+    async def _extension_login(self, provider: str, browser: str | None = None) -> dict[str, Any]:
+        if browser is not None:
+            client = await topic_extension.select_client(browser)
+            reply = await topic_extension.request(client, provider, "start")
+            if reply["state"] != "pending" or not isinstance(reply.get("tabId"), int):
+                raise RuntimeError(topic_extension.OFFLINE)
+            self._pending_tabs[provider] = (client, reply["tabId"], time.monotonic())
+        pending = self._pending_tabs.get(provider)
+        if not pending:
+            return self.status(provider)
+        client, tab_id, started = pending
+        message = "请在扩展打开的标签页中登录，完成后返回这里。"
+        if browser is None:
+            try:
+                reply = await topic_extension.request(client, provider, "poll", tabId=tab_id)
+            except RuntimeError:
+                reply = {"state": "offline"}
+            if pending != self._pending_tabs.get(provider):
+                return self.status(provider)
+            if reply["state"] == "connected":
+                self._pending_tabs.pop(provider, None)
+                return self._save_login(provider, client)
+            if reply["state"] in {"closed", "offline"} or time.monotonic() - started > 180:
+                self._pending_tabs.pop(provider, None)
+                reason = topic_extension.OFFLINE if reply["state"] == "offline" else "登录页已关闭或检测超时，请重新连接。"
+                return {**self.status(provider), "state": "unavailable", "connected": False, "message": reason}
+            if reply["state"] == "verify":
+                message = "请先在平台页面完成安全验证。"
+        return {**self.status(provider), "connected": False, "state": "connecting", "message": message}
 
     def _marker_path(self, provider: str) -> Path:
         return self._profile_dir(provider) / "tabkeep-session.json"
 
-    def _is_connected(self, provider: str) -> bool:
+    def _has_saved_login(self, provider: str) -> bool:
         marker = self._marker_path(provider)
-        if not marker.is_file():
+        if self._session_states.get(provider) == "login_required" or not marker.is_file():
             return False
         try:
             data = json.loads(marker.read_text(encoding="utf-8"))
-            return data.get("provider") == provider and bool(data.get("connectedAt"))
-        except (OSError, json.JSONDecodeError):
+            return isinstance(data, dict) and data.get("provider") == provider and bool(data.get("connectedAt"))
+        except (OSError, ValueError):
             return False
+
+    def _is_connected(self, provider: str) -> bool:
+        if self._session_states.get(provider) != "connected" or not self._has_saved_login(provider):
+            return False
+        if provider in CURRENT_BROWSER_PROVIDERS:
+            return bool(self._extension_client(provider))
+        return provider in self._authenticated_contexts
+
+    async def _platform_cookies(self, provider: str, context: BrowserContext) -> list[Any]:
+        cookies = await context.cookies(_SESSION_ORIGINS[provider])
+        now = time.time()
+        return [
+            cookie for cookie in cookies
+            if cookie.get("value")
+            and (cookie.get("expires", -1) == -1 or cookie["expires"] > now)
+            and any(
+                cookie["domain"].lstrip(".").casefold() == domain
+                or cookie["domain"].lstrip(".").casefold().endswith("." + domain)
+                for domain in _LOGIN_COOKIE_DOMAINS[provider]
+            )
+        ]
+
+    async def _checked_cookies(self, provider: str, context: BrowserContext) -> list[Any]:
+        cookies = await self._platform_cookies(provider, context)
+        if not any(cookie["name"] in _LOGIN_COOKIE_NAMES[provider] for cookie in cookies):
+            raise _LoginExpired
+        self._session_states[provider] = "connected"
+        return cookies
+
+    async def check_login(self, provider: str, *, reconnect: bool = False) -> dict[str, Any]:
+        """普通查询只复核当前会话，主动检测才尝试重新连接浏览器。"""
+        if not self._has_saved_login(provider) or provider in self._login_images:
+            return self.status(provider)
+        if provider in CURRENT_BROWSER_PROVIDERS:
+            if not reconnect:
+                if self._is_connected(provider) and not await topic_extension.online(self._extension_client(provider)):
+                    self._session_states[provider] = "unavailable"
+                    self._session_errors[provider] = topic_extension.OFFLINE
+                return self.status(provider)
+            try:
+                result = await topic_extension.request(self._extension_client(provider), provider, "check")
+                if result["state"] == "connected":
+                    self._session_states[provider] = "connected"
+                elif result["state"] == "signedOut":
+                    await self.expire(provider)
+                else:
+                    raise RuntimeError("未能确认登录，请在浏览器中完成登录或验证后重试。")
+            except RuntimeError as exc:
+                await self.mark_unavailable(provider, exc)
+                self._session_errors[provider] = str(exc)
+            return self.status(provider)
+        context = self._authenticated_contexts.get(provider)
+        try:
+            if reconnect:
+                context, _ = await self._profile_page(provider)
+            if context is not None:
+                await self._checked_cookies(provider, context)
+        except _LoginExpired:
+            await self.expire(provider)
+        except Exception as exc:
+            await self.mark_unavailable(provider, exc)
+        return self.status(provider)
+
+    async def mark_unavailable(self, provider: str, error: Exception) -> None:
+        self._session_states[provider] = "unavailable"
+        code = _safe_error_code(error)
+        if code in {"BROWSER_SUBPROCESS_UNAVAILABLE", "PLAYWRIGHT_EXECUTABLE_MISSING"}:
+            message = _request_error_message(code)
+        elif provider in CURRENT_BROWSER_PROVIDERS:
+            message = "暂时无法连接浏览器，请重新检测。"
+        else:
+            message = "无法打开登录会话，请重启 TabKeep 后重新检测。"
+        self._session_errors[provider] = message
+        logger.warning("topic_search_login provider={} stage=session_open error_code={}", provider, code)
+        await self._close_provider_contexts(provider)
 
     def status(self, provider: str) -> dict[str, Any]:
         connected = self._is_connected(provider)
         preferences = storage.get_news_search_preferences()
+        state = self._session_states.get(provider)
+        if connected:
+            state = "connected"
+        elif self._has_saved_login(provider):
+            state = "unavailable" if state in {"connected", "unavailable"} else "unverified"
+        else:
+            state = "login_required" if state == "login_required" or preferences.get(provider) else "disconnected"
+        messages = {
+            "connected": "已检测到登录状态。" if preferences.get(provider) else "已登录，搜索仍使用匿名模式。",
+            "unverified": "已保存登录记录，请检测当前登录状态。",
+            "unavailable": self._session_errors.get(provider, "登录会话暂不可用，请重新检测。"),
+            "login_required": "登录已失效，请重新登录。",
+            "disconnected": "未连接账号。",
+        }
         return {
             "provider": provider,
             "connected": connected,
-            "state": "connected" if connected else "disconnected",
+            "state": state,
             "useAuthenticated": bool(preferences.get(provider, False)),
-            "message": "账号已连接；搜索是否使用账号由下方偏好单独控制。" if connected else "未连接账号，匿名搜索照常可用。",
+            "message": messages[state],
         }
 
-    async def start_login(self, provider: str) -> dict[str, Any]:
+    def _save_login(self, provider: str, client: str = "") -> dict[str, Any]:
+        marker = self._marker_path(provider)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps({"provider": provider, "connectedAt": _now_iso(), "extensionId": client}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self._login_images.pop(provider, None)
+        self._session_states[provider] = "connected"
+        return self.status(provider)
+
+    async def start_login(self, provider: str, browser: str = "") -> dict[str, Any]:
         if provider not in AUTH_PROVIDERS:
             raise ValueError("该平台不支持独立登录配置")
         try:
-            if provider in VIDEO_PROVIDERS:
-                result = await self._start_manual_browser_login(provider)
-            elif provider == "zhihu":
-                result = await self._start_zhihu_browser_login()
+            if provider in CURRENT_BROWSER_PROVIDERS:
+                return await self._extension_login(provider, browser)
             else:
+                # 先确认本机能接收扫码结果，避免手机已确认后才发现登录环境不可用。
+                try:
+                    await self._profile_page(provider)
+                except Exception as exc:
+                    await self.mark_unavailable(provider, exc)
+                    raise RuntimeError(self._session_errors[provider]) from None
                 result = await qr_auth.start(provider)
+        except NotImplementedError as exc:
+            await self.mark_unavailable(provider, exc)
+            raise RuntimeError(self._session_errors[provider]) from None
         except RuntimeError:
             raise
         except Exception as exc:
@@ -393,214 +371,11 @@ class TopicSearchBrowser:
         self._login_images[provider] = str(result.get("loginImage") or "")
         return {**result, "useAuthenticated": storage.get_news_search_preferences().get(provider, False)}
 
-    async def _start_zhihu_browser_login(self) -> dict[str, Any]:
-        """在知乎网页会话中读取二维码，扫码状态由该浏览器上下文的 Cookie 确认。"""
-        await qr_auth.cancel("zhihu")
-        self._login_images.pop("zhihu", None)
-        self._login_started_at.pop("zhihu", None)
-        self._login_messages.pop("zhihu", None)
-        _context, page = await self._zhihu_login_page()
-
-        qr_canvas = page.locator("canvas.Qrcode-qrcode")
-        page_urls = (
-            "https://www.zhihu.com/",
-            "https://www.zhihu.com/signin?next=%2F",
-        )
-        last_http_status: int | None = None
-        last_navigation_error: str | None = None
-        qr_found = False
-        for page_url in page_urls:
-            try:
-                response = await page.goto(
-                    page_url,
-                    wait_until="domcontentloaded",
-                    timeout=SEARCH_TIMEOUT_SECONDS * 1000,
-                )
-            except Exception as exc:
-                last_navigation_error = type(exc).__name__
-                continue
-            last_navigation_error = None
-            if response:
-                last_http_status = response.status
-            try:
-                await qr_canvas.wait_for(state="visible", timeout=12_000)
-                qr_found = True
-                break
-            except PlaywrightTimeoutError:
-                if await self._zhihu_page_requires_verification(page):
-                    last_navigation_error = "verification_required"
-
-        self._login_started_at["zhihu"] = time.monotonic()
-        if qr_found:
-            screenshot = await qr_canvas.screenshot(timeout=5_000)
-            self._login_images["zhihu"] = f"data:image/png;base64,{base64.b64encode(screenshot).decode('ascii')}"
-            self._login_messages["zhihu"] = "请使用知乎 App 扫码，并在手机上确认登录。"
-        else:
-            self._login_messages["zhihu"] = self._zhihu_login_wait_message(
-                last_http_status,
-                last_navigation_error,
-            )
-            self._login_images.pop("zhihu", None)
-            page_path = urlsplit(str(page.url)).path or "/"
-            logger.warning(
-                "topic_search_zhihu_login event=qr_not_visible "
-                f"http_status={last_http_status or '-'} page_path={page_path} "
-                f"navigation_error={last_navigation_error or '-'}"
-            )
-        return {
-            "provider": "zhihu",
-            "connected": False,
-            "state": "connecting",
-            "loginImage": self._login_images.get("zhihu"),
-            "message": self._login_messages["zhihu"],
-        }
-
-    def _zhihu_login_wait_message(self, http_status: int | None, navigation_error: str | None) -> str:
-        if navigation_error == "verification_required":
-            return "知乎要求安全验证，请在已连接浏览器的知乎标签页按页面提示操作；TabKeep 不会自动绕过验证。"
-        if http_status in {403, 429}:
-            return f"知乎页面返回 HTTP {http_status}，请在已连接浏览器的知乎标签页按页面提示操作。"
-        if navigation_error:
-            return "知乎登录页暂未加载完成，请在已连接浏览器的知乎标签页检查页面；二维码出现后会自动显示在这里。"
-        return "知乎页面暂未显示二维码。请在已连接浏览器的知乎标签页切换到扫码登录或完成页面提示；二维码出现后会自动显示在这里。"
-
-    async def _zhihu_page_requires_verification(self, page: Any) -> bool:
-        page_url = str(page.url).casefold()
-        if "/account/risk_control" in page_url or "/account/unhuman" in page_url:
-            return True
-        try:
-            body = await page.locator("body").inner_text(timeout=1_000)
-        except Exception:
-            return False
-        return any(
-            text in body
-            for text in ("安全验证", "访问异常", "网络环境存在异常", "访问频繁", "异常请求", "开始验证")
-        )
-
-    async def _complete_zhihu_browser_login(self) -> dict[str, Any]:
-        provider = "zhihu"
-        preferences = storage.get_news_search_preferences()
-        login_image = self._login_images.get(provider)
-        started_at = self._login_started_at.get(provider)
-        context = self._authenticated_contexts.get(provider)
-        if started_at is None or context is None:
-            return {
-                "provider": provider,
-                "connected": self._is_connected(provider),
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": "没有待确认的知乎二维码，请重新生成。",
-            }
-
-        try:
-            cookies = await context.cookies(["https://www.zhihu.com"])
-        except Exception:
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": "知乎登录页已关闭，请重新生成二维码。",
-            }
-
-        cookie_names = {
-            str(cookie.get("name", ""))
-            for cookie in cookies
-            if str(cookie.get("domain", "")).lstrip(".").casefold().endswith("zhihu.com")
-        }
-        if "z_c0" in cookie_names:
-            marker = self._marker_path(provider)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(
-                json.dumps({"provider": provider, "connectedAt": _now_iso()}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            self._login_images.pop(provider, None)
-            self._login_started_at.pop(provider, None)
-            self._login_messages.pop(provider, None)
-            return {
-                "provider": provider,
-                "connected": True,
-                "state": "connected",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": "知乎账号已通过浏览器会话确认并保存在本机。授权搜索仍默认关闭。",
-            }
-
-        if time.monotonic() - started_at >= QR_TTL_SECONDS:
-            self._login_images.pop(provider, None)
-            self._login_started_at.pop(provider, None)
-            self._login_messages.pop(provider, None)
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": "知乎二维码已过期，请重新生成。",
-            }
-
-        page = self._login_pages.get(provider)
-        if page is None or page.is_closed():
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": "知乎登录浏览器页面已关闭，请重新生成二维码。",
-            }
-
-        qr_canvas = page.locator("canvas.Qrcode-qrcode")
-        qr_visible = False
-        if login_image:
-            try:
-                qr_visible = await qr_canvas.is_visible()
-            except Exception:
-                qr_visible = False
-        else:
-            try:
-                await qr_canvas.wait_for(state="visible", timeout=100)
-                qr_visible = True
-                screenshot = await qr_canvas.screenshot(timeout=2_000)
-                login_image = f"data:image/png;base64,{base64.b64encode(screenshot).decode('ascii')}"
-                self._login_images[provider] = login_image
-                self._login_messages[provider] = "请使用知乎 App 扫码，并在手机上确认登录。"
-            except PlaywrightTimeoutError:
-                pass
-
-        if not qr_visible and await self._zhihu_page_requires_verification(page):
-            self._login_images.pop(provider, None)
-            message = self._zhihu_login_wait_message(None, "verification_required")
-            self._login_messages[provider] = message
-            login_image = None
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "connecting",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": message,
-            }
-
-        return {
-            "provider": provider,
-            "connected": False,
-            "state": "connecting",
-            "useAuthenticated": bool(preferences.get(provider, False)),
-            "loginImage": login_image,
-            "message": self._login_messages.get(provider, "等待知乎 App 扫码并确认登录。"),
-        }
-
     async def complete_login(self, provider: str) -> dict[str, Any]:
         if provider not in AUTH_PROVIDERS:
             raise ValueError("该平台不支持独立登录配置")
-        if provider in VIDEO_PROVIDERS:
-            return await self._complete_manual_browser_login(provider)
-        if provider == "zhihu":
-            return await self._complete_zhihu_browser_login()
+        if provider in CURRENT_BROWSER_PROVIDERS:
+            return await self._extension_login(provider)
         try:
             result = await qr_auth.poll(provider)
         except RuntimeError as exc:
@@ -637,25 +412,10 @@ class TopicSearchBrowser:
                     "message": "平台确认了扫码，但没有返回可用的登录凭据；请重新扫码。",
                 }
             try:
-                context, _page = await self.authenticated_page(provider)
+                context, _page = await self._profile_page(provider)
                 await context.add_cookies(cookies)
-                cookie_names = {
-                    str(cookie.get("name", ""))
-                    for cookie in await context.cookies()
-                    if any(
-                        str(cookie.get("domain", "")).lstrip(".").casefold() == domain
-                        or str(cookie.get("domain", "")).lstrip(".").casefold().endswith("." + domain)
-                        for domain in _LOGIN_COOKIE_DOMAINS[provider]
-                    )
-                }
-                if not (_LOGIN_COOKIE_NAMES[provider] & cookie_names):
-                    raise RuntimeError("登录凭据未通过本机校验")
-                marker = self._marker_path(provider)
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(
-                    json.dumps({"provider": provider, "connectedAt": _now_iso()}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
+                await self._checked_cookies(provider, context)
+                return self._save_login(provider)
             except Exception:
                 await self._close_provider_contexts(provider)
                 self._login_images.pop(provider, None)
@@ -667,15 +427,6 @@ class TopicSearchBrowser:
                     "loginImage": None,
                     "message": f"{PROVIDER_TITLES[provider]}已确认扫码，但登录凭据未能保存到本机；请重新扫码。",
                 }
-            self._login_images.pop(provider, None)
-            return {
-                "provider": provider,
-                "connected": True,
-                "state": "connected",
-                "useAuthenticated": storage.get_news_search_preferences().get(provider, False),
-                "loginImage": None,
-                "message": "账号登录配置已保存。授权搜索仍默认关闭，可在搜索设置中主动开启。",
-            }
         self._login_images.pop(provider, None)
         return {
             "provider": provider,
@@ -686,135 +437,43 @@ class TopicSearchBrowser:
             "message": str(result.get("message") or "没有待确认的二维码，请重新生成。"),
         }
 
-    async def _complete_manual_browser_login(self, provider: str) -> dict[str, Any]:
-        """只检查登录 Cookie 名称；不读取、传回或记录 Cookie 值。"""
-        preferences = storage.get_news_search_preferences()
-        context = self._authenticated_contexts.get(provider)
-        page = self._login_pages.get(provider)
-        if context is None or page is None or page.is_closed():
-            return {
-                "provider": provider,
-                "connected": self._is_connected(provider),
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": f"没有待确认的{PROVIDER_TITLES[provider]}登录页，请重新连接账号。",
-            }
-
-        try:
-            origin = _MANUAL_LOGIN_URLS[provider]
-            cookies = await context.cookies([origin])
-        except Exception:
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": f"{PROVIDER_TITLES[provider]}浏览器会话已关闭，请重新连接账号。",
-            }
-        allowed_domains = _LOGIN_COOKIE_DOMAINS[provider]
-        cookie_names = {
-            str(cookie.get("name", ""))
-            for cookie in cookies
-            if any(
-                str(cookie.get("domain", "")).lstrip(".").casefold() == domain
-                or str(cookie.get("domain", "")).lstrip(".").casefold().endswith("." + domain)
-                for domain in allowed_domains
-            )
-        }
-        if _LOGIN_COOKIE_NAMES[provider] & cookie_names:
-            marker = self._marker_path(provider)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(
-                json.dumps({"provider": provider, "connectedAt": _now_iso()}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            self._login_started_at.pop(provider, None)
-            self._login_messages.pop(provider, None)
-            return {
-                "provider": provider,
-                "connected": True,
-                "state": "connected",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": f"{PROVIDER_TITLES[provider]}登录状态已通过本机浏览器会话确认。授权搜索仍默认关闭。",
-            }
-
-        started_at = self._login_started_at.get(provider)
-        if started_at is None or time.monotonic() - started_at >= 15 * 60:
-            self._login_started_at.pop(provider, None)
-            return {
-                "provider": provider,
-                "connected": False,
-                "state": "login_required",
-                "useAuthenticated": bool(preferences.get(provider, False)),
-                "loginImage": None,
-                "message": f"尚未检测到{PROVIDER_TITLES[provider]}登录状态；请在新标签完成登录后重试。",
-            }
-        return {
-            "provider": provider,
-            "connected": False,
-            "state": "connecting",
-            "useAuthenticated": bool(preferences.get(provider, False)),
-            "loginImage": None,
-            "message": f"等待在浏览器中完成{PROVIDER_TITLES[provider]}登录。",
-        }
-
     async def cancel_login(self, provider: str) -> dict[str, Any]:
         if provider not in AUTH_PROVIDERS:
             raise ValueError("该平台不支持独立登录配置")
         async with self._lock:
-            if provider not in VIDEO_PROVIDERS:
+            if provider not in CURRENT_BROWSER_PROVIDERS:
                 await qr_auth.cancel(provider)
             self._login_images.pop(provider, None)
-            self._login_started_at.pop(provider, None)
-            self._login_messages.pop(provider, None)
-            if provider in CURRENT_BROWSER_PROVIDERS:
-                page = self._login_pages.pop(provider, None)
-                if page is not None and not page.is_closed():
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
+            self._pending_tabs.pop(provider, None)
         return self.status(provider)
 
     async def disconnect(self, provider: str) -> dict[str, Any]:
         if provider not in AUTH_PROVIDERS:
             raise ValueError("该平台不支持独立登录配置")
         async with self._lock:
-            if provider not in VIDEO_PROVIDERS:
+            if provider not in CURRENT_BROWSER_PROVIDERS:
                 await qr_auth.cancel(provider)
             self._login_images.pop(provider, None)
-            self._login_started_at.pop(provider, None)
-            self._login_messages.pop(provider, None)
             await self._close_provider_contexts(provider)
             profile_dir = self._profile_dir(provider)
             root = (storage.DATA_DIR / "topic-search-profiles").resolve()
             if profile_dir.exists() and profile_dir.parent == root:
                 shutil.rmtree(profile_dir)
+            self._session_states.pop(provider, None)
+            self._session_errors.pop(provider, None)
             storage.set_news_search_preference(provider, False)
         return self.status(provider)
 
     async def authenticated_page(self, provider: str) -> tuple[BrowserContext, Page]:
+        context, page = await self._profile_page(provider)
+        await self._checked_cookies(provider, context)
+        return context, page
+
+    async def _profile_page(self, provider: str) -> tuple[BrowserContext, Page]:
         if provider not in AUTH_PROVIDERS:
             raise ValueError("该平台不支持独立登录配置")
-        if provider == "zhihu":
-            context = await self._ensure_zhihu_context()
-            async with self._lock:
-                page = self._authenticated_pages.get(provider)
-                if page is None or page.is_closed():
-                    page = await context.new_page()
-                    self._authenticated_pages[provider] = page
-                return context, page
-        if provider in VIDEO_PROVIDERS:
-            context = await self._ensure_video_cdp_context(provider)
-            async with self._lock:
-                page = self._authenticated_pages.get(provider)
-                if page is None or page.is_closed():
-                    page = await context.new_page()
-                    self._authenticated_pages[provider] = page
-                return context, page
+        if provider in CURRENT_BROWSER_PROVIDERS:
+            raise ValueError("请通过扩展连接")
         async with self._lock:
             context = self._authenticated_contexts.get(provider)
             if context is None:
@@ -829,20 +488,8 @@ class TopicSearchBrowser:
         page = context.pages[0] if context.pages else await context.new_page()
         return context, page
 
-    async def authenticated_context(self, provider: str) -> BrowserContext:
-        """返回视频平台的当前浏览器上下文，不额外创建空白标签。"""
-        if provider not in VIDEO_PROVIDERS:
-            raise ValueError("当前浏览器上下文仅用于视频平台")
-        return await self._ensure_video_cdp_context(provider)
-
-    async def invisible_video_context(self, provider: str) -> BrowserContext:
-        """复制当前视频平台登录态到无界面的临时上下文，不操作用户浏览器标签。"""
-        source_context = await self.authenticated_context(provider)
-        storage_state = await source_context.storage_state()
-        browser = await self._ensure_browser()
-        return await browser.new_context(storage_state=storage_state)
-
     async def expire(self, provider: str) -> None:
+        self._session_states[provider] = "login_required"
         marker = self._marker_path(provider)
         try:
             marker.unlink(missing_ok=True)
@@ -851,25 +498,7 @@ class TopicSearchBrowser:
         await self._close_provider_contexts(provider)
 
     async def _close_provider_contexts(self, provider: str) -> None:
-        if provider in CURRENT_BROWSER_PROVIDERS:
-            pages = [
-                self._authenticated_pages.pop(provider, None),
-                self._login_pages.pop(provider, None),
-            ]
-            for page in pages:
-                if page is not None and not page.is_closed():
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
-            self._authenticated_contexts.pop(provider, None)
-            browser = self._cdp_browsers.pop(provider, None)
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
-            return
+        self._pending_tabs.pop(provider, None)
         context = self._authenticated_contexts.pop(provider, None)
         if context is not None:
             try:
@@ -880,8 +509,6 @@ class TopicSearchBrowser:
     async def close(self) -> None:
         await qr_auth.close()
         self._login_images.clear()
-        self._login_started_at.clear()
-        self._login_messages.clear()
         for provider in AUTH_PROVIDERS:
             await self._close_provider_contexts(provider)
         if self._browser is not None:
@@ -935,7 +562,7 @@ def _decode_cursor(value: str | None, query_hash: str) -> _SearchCursor:
         pages = {
             str(key): min(MAX_CURSOR_PAGE, max(0, int(page)))
             for key, page in raw_pages.items()
-            if key in {"local", "tieba", "zhihu", "weibo", *VIDEO_PROVIDERS}
+            if key in PROVIDER_TITLES
         }
         return _SearchCursor(
             query_hash=query_hash,
@@ -991,6 +618,13 @@ def _normalize_page_time(value: str | None) -> str | None:
 
     china_tz = timezone(timedelta(hours=8))
     china_now = now_utc.astimezone(china_tz)
+    value = value.lstrip("· ").strip()
+    short_date = re.fullmatch(r"(\d{1,2})月(\d{1,2})日", value)
+    if short_date:
+        month, day = map(int, short_date.groups())
+        year = china_now.year - int((month, day) > (china_now.month, china_now.day))
+        value = f"{year}-{month:02d}-{day:02d}"
+    value = re.sub(r"^(\d{4})年(\d{1,2})月(\d{1,2})日$", r"\1-\2-\3", value)
     local_value = value.replace("今天", china_now.strftime("%Y-%m-%d"))
     local_value = local_value.replace("昨天", (china_now - timedelta(days=1)).strftime("%Y-%m-%d"))
     candidates = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%m-%d %H:%M")
@@ -1037,8 +671,9 @@ def _result_key(provider: str, url: str | None, provider_id: str) -> str:
 
 def _login_wall(page_url: str, body: str) -> bool:
     lowered = body.casefold()
+    path = urlsplit(page_url).path.casefold()
     return any(fragment.casefold() in lowered for fragment in _LOGIN_WALL_TEXT) or any(
-        part in page_url.casefold() for part in ("/signin", "/login")
+        part in path for part in ("/signin", "/login")
     )
 
 
@@ -1147,6 +782,8 @@ async def _extract_page_items(page: Any, provider: str) -> list[dict[str, Any]]:
 
 def _safe_error_code(error: Exception) -> str:
     """Extract a bounded diagnostic category; never persist raw exception text."""
+    if isinstance(error, NotImplementedError):
+        return "BROWSER_SUBPROCESS_UNAVAILABLE"
     message = str(error)
     network_match = re.search(r"net::(ERR_[A-Z0-9_]+)", message)
     if network_match:
@@ -1161,6 +798,7 @@ def _safe_error_code(error: Exception) -> str:
 
 def _request_error_message(error_code: str) -> str:
     messages = {
+        "BROWSER_SUBPROCESS_UNAVAILABLE": "当前服务无法启动浏览器。请重启 TabKeep 后端，再重新检测。",
         "ERR_NETWORK_ACCESS_DENIED": "系统或网络策略阻止自动化浏览器连接平台；TabKeep 未收到平台响应。",
         "ERR_NAME_NOT_RESOLVED": "平台域名无法解析；请检查 DNS 或网络连接。",
         "ERR_CONNECTION_TIMED_OUT": "连接平台超时；请检查网络后重试。",
@@ -1262,6 +900,8 @@ def _extract_tieba_api_items(payload: Any) -> list[dict[str, Any]]:
 
 
 async def _fetch_tieba_search_response(page: Any, query: str, page_number: int) -> tuple[int, str]:
+    if not _TIEBA_PC_SIGN_SECRET:
+        raise _TiebaApiResponseError("configuration", "TIEBA_SIGN_NOT_CONFIGURED")
     page_host = (urlsplit(page.url).hostname or "").lower()
     if page_host != "tieba.baidu.com":
         response = await page.goto(
@@ -1359,13 +999,13 @@ async def _search_page(
         except Exception as exc:
             raise _ProviderRequestFailure("navigation", exc) from exc
         response_status = response.status if response else None
+        if response_status in {401, 403, 412, 429}:
+            return [], "", page.url, response_status
         try:
             await page.wait_for_timeout(1000)
             body = " ".join((await page.locator("body").inner_text(timeout=4000)).split())[:12000]
         except Exception as exc:
             raise _ProviderRequestFailure("response_read", exc) from exc
-        if response_status in {401, 403, 429}:
-            return [], body, page.url, response_status
         try:
             items = await _extract_page_items(page, provider)
         except Exception as exc:
@@ -1376,6 +1016,30 @@ async def _search_page(
             await page.close()
         except Exception:
             pass
+
+
+async def _search_weibo(
+    context: BrowserContext, query: str, page_number: int, authenticated: bool = False,
+) -> ProviderResult:
+    page = await context.new_page()
+    try:
+        items, more, issue = await weibo_search.search(page, _SEARCH_URLS["weibo"](query, page_number))
+    finally:
+        await page.close()
+    messages = {
+        "login_required": "请在「管理平台账号」中扫码登录微博，并勾选「使用账号搜索」。",
+        "limited": "微博要求安全验证，已暂停本次搜索。",
+        "failed": "未能读取微博帖子，请稍后重试。",
+    }
+    state = "success" if items else "empty"
+    if issue:
+        state = "login_required" if issue == "login_required" else "error"
+    return ProviderResult(
+        items, state, messages.get(issue, ""), more,
+        connected=authenticated, use_authenticated=authenticated,
+        diagnostic_stage=issue or "weibo_search",
+        request_mode="authenticated" if authenticated else "anonymous",
+    )
 
 
 async def _anonymous_search(
@@ -1390,6 +1054,21 @@ async def _anonymous_search(
         stage = "context_create"
         context = await browser.new_context()
         try:
+            if provider == "weibo":
+                stage = "weibo_search"
+                return await _search_weibo(context, query, page_number)
+            if provider == "xiaoheihe":
+                stage = "public_post_search"
+                try:
+                    rows, more = await xiaoheihe_search.search(context, query, page_number)
+                except xiaoheihe_search.PublicPageError as exc:
+                    return ProviderResult([], "error", str(exc), diagnostic_stage=stage)
+                except asyncio.TimeoutError:
+                    return ProviderResult([], "timeout", "小黑盒搜索加载超时。", diagnostic_stage=stage)
+                message = "公开帖子" if rows else "没有找到相关帖子。"
+                if page_number == xiaoheihe_search.MAX_PAGES and rows:
+                    message = "已达到本次搜索的 5 页上限。"
+                return ProviderResult(rows, "success" if rows else "empty", message, more, diagnostic_stage=stage)
             items, body, final_url, response_status = await _search_page(
                 provider, query, page_number, context, request_id
             )
@@ -1431,7 +1110,7 @@ async def _anonymous_search(
             [], "error", f"平台公开搜索受限（HTTP {response_status}）；TabKeep 不会绕过访问限制。",
             diagnostic_stage="http_response", http_status=response_status,
         )
-    if _login_wall(final_url, body):
+    if _login_wall(final_url, "" if items else body):
         return ProviderResult(
             [], "login_required", "平台要求登录后才能查看搜索结果。",
             diagnostic_stage="login_wall", http_status=response_status,
@@ -1446,45 +1125,68 @@ async def _anonymous_search(
     )
 
 
-def _is_retryable_video_session_failure(error_type: str, error_code: str, stage: str) -> bool:
-    if stage == "context_start":
-        return True
-    if error_type in {"TargetClosedError", "BrowserClosedError", "BrowserContextClosedError"}:
-        return True
-    return error_code.upper() in {
-        "API_TRANSPORT_ERROR",
-        "API_TIMEOUT",
-        "API_RESPONSE_MISSING",
-        "TARGET_CLOSED",
-        "BROWSER_DISCONNECTED",
-    }
-
-
 async def _search_provider(
     provider: str,
     query: str,
     page_number: int,
     use_authenticated: bool,
     request_id: str | None = None,
-    context_reconnect_attempted: bool = False,
 ) -> ProviderResult:
-    if provider == "xiaoheihe":
-        return ProviderResult(
-            [], "unsupported", "当前适配器只有新闻、折扣和话题流；未验证到可用的公开关键词搜索。",
-            diagnostic_stage="capability_check",
-        )
     connected = browser_sessions._is_connected(provider) if provider in AUTH_PROVIDERS else False
-    if use_authenticated and provider in AUTH_PROVIDERS and connected:
+    if use_authenticated and provider in AUTH_PROVIDERS and (connected or browser_sessions._has_saved_login(provider)):
+        async def expired_search(status: int | None) -> ProviderResult:
+            await browser_sessions.expire(provider)
+            fallback = await _anonymous_search(provider, query, page_number, request_id)
+            fallback.state = "auth_expired_fallback"
+            fallback.message = "登录已失效，请重新登录。" + fallback.message
+            fallback.connected = False
+            fallback.use_authenticated = False
+            fallback.diagnostic_stage = "authenticated_expired_fallback"
+            fallback.authenticated_http_status = status
+            fallback.request_mode = "anonymous_fallback"
+            return fallback
+
         auth_stage = "context_start"
         response_status: int | None = None
         api_fallback_reason: str | None = None
         try:
-            if provider in VIDEO_PROVIDERS:
-                _context = await browser_sessions.invisible_video_context(provider)
-                page = None
-            else:
-                _context, page = await browser_sessions.authenticated_page(provider)
-            # 视频平台使用本次复制的临时会话；采集不会读取或返回 Cookie 值。
+            if provider in CURRENT_BROWSER_PROVIDERS:
+                response = await topic_extension.request(
+                    browser_sessions._extension_client(provider), provider, "search", query=query, page=page_number,
+                )
+                if response["state"] == "signedOut":
+                    return await expired_search(None)
+                if response["state"] != "connected":
+                    browser_sessions._session_states[provider] = "unavailable"
+                    return ProviderResult([], "error", "请在平台页面确认登录或完成验证，再重新检测。",
+                                          diagnostic_stage="extension_check", request_mode="authenticated")
+                browser_sessions._session_states[provider] = "connected"
+                if provider == "bilibili" and not response.get("videoCardsVersion"):
+                    # 旧版会把导航区的视频当作搜索结果，且没有一级评论接口。
+                    fallback = await _anonymous_search(provider, query, page_number, request_id)
+                    fallback.request_mode = "anonymous_fallback"
+                    fallback.diagnostic_stage = "legacy_extension_public_search"
+                    fallback.connected = True
+                    fallback.message = (
+                        "扩展尚未更新，暂用公开搜索，评论可能不完整。请先保存工作空间，再更新扩展。"
+                        + fallback.message
+                    )
+                    return fallback
+                items = topic_extension.items(provider, response)
+                for item in items:
+                    item["publishedAt"] = _normalize_page_time(str(item["publishedAt"] or ""))
+                return ProviderResult(items, "success" if items else "empty",
+                                      "" if items else "未在浏览器页面识别到匹配结果。",
+                                      len(items) >= SEARCH_LIMIT and provider not in {"douyin", "kuaishou"},
+                                      connected=True, use_authenticated=True, request_mode="authenticated")
+            _context, page = await browser_sessions.authenticated_page(provider)
+            if provider == "weibo":
+                auth_stage = "weibo_search"
+                result = await _search_weibo(_context, query, page_number, True)
+                if result.state == "login_required":
+                    await browser_sessions.expire(provider)
+                    result.connected = result.use_authenticated = False
+                return result
             if provider == "tieba":
                 auth_stage = "api_request"
                 try:
@@ -1501,16 +1203,7 @@ async def _search_provider(
                             request_mode="authenticated",
                         )
                     if response_status == 401:
-                        await browser_sessions.expire(provider)
-                        fallback = await _anonymous_search(provider, query, page_number, request_id)
-                        fallback.state = "auth_expired_fallback"
-                        fallback.message = "授权登录已失效，已尝试匿名搜索；请重新连接账号以使用登录搜索。"
-                        fallback.connected = False
-                        fallback.use_authenticated = True
-                        fallback.diagnostic_stage = "authenticated_expired_fallback"
-                        fallback.http_status = response_status
-                        fallback.request_mode = "anonymous_fallback"
-                        return fallback
+                        raise _LoginExpired
                     if response_status == 200:
                         try:
                             payload = json.loads(response_text)
@@ -1543,6 +1236,8 @@ async def _search_provider(
                             )
                     else:
                         api_fallback_reason = "api_http_fallback"
+                except _LoginExpired:
+                    raise
                 except _TiebaApiResponseError as exc:
                     api_fallback_reason = exc.stage
                 except (asyncio.TimeoutError, PlaywrightTimeoutError):
@@ -1551,25 +1246,15 @@ async def _search_provider(
                     api_fallback_reason = "api_request_error"
 
             auth_stage = "navigation"
-            if provider in VIDEO_PROVIDERS:
-                try:
-                    items, body, final_url, response_status = await _search_page(
-                        provider,
-                        query,
-                        page_number,
-                        _context,
-                        request_id,
-                    )
-                finally:
-                    await _context.close()
-            else:
-                page_url = _SEARCH_URLS[provider](query, page_number)
-                response = await page.goto(
-                    page_url,
-                    wait_until="domcontentloaded",
-                    timeout=SEARCH_TIMEOUT_SECONDS * 1000,
-                )
-                response_status = response.status if response else None
+            page_url = _SEARCH_URLS[provider](query, page_number)
+            response = await page.goto(
+                page_url,
+                wait_until="domcontentloaded",
+                timeout=SEARCH_TIMEOUT_SECONDS * 1000,
+            )
+            response_status = response.status if response else None
+            body = ""
+            if response_status not in {401, 403, 412, 429}:
                 auth_stage = "post_navigation_wait"
                 await page.wait_for_timeout(800)
                 auth_stage = "body_read"
@@ -1585,29 +1270,21 @@ async def _search_provider(
                     http_status=response_status,
                     request_mode="authenticated",
                 )
-            if response_status == 401 or _login_wall(final_url if provider in VIDEO_PROVIDERS else page.url, body):
-                await browser_sessions.expire(provider)
-                fallback = await _anonymous_search(provider, query, page_number, request_id)
-                fallback.state = "auth_expired_fallback"
-                fallback.message = "授权登录已失效，已尝试匿名搜索；请重新连接账号以使用登录搜索。"
-                fallback.connected = False
-                fallback.use_authenticated = True
-                fallback.diagnostic_stage = "authenticated_expired_fallback"
-                fallback.http_status = response_status
-                fallback.request_mode = "anonymous_fallback"
-                return fallback
-            if response_status in {403, 412, 429} or _is_challenge(body):
+            if response_status == 401:
+                return await expired_search(response_status)
+            if _is_challenge(body):
                 return ProviderResult(
                     [], "error", "平台要求安全验证或限制了访问；TabKeep 不会绕过验证。",
                     connected=True,
                     use_authenticated=True,
-                    diagnostic_stage="authenticated_challenge" if _is_challenge(body) else "http_response",
+                    diagnostic_stage="authenticated_challenge",
                     http_status=response_status,
                     request_mode="authenticated",
                 )
             auth_stage = "result_parse"
-            if provider not in VIDEO_PROVIDERS:
-                items = await _extract_page_items(page, provider)
+            items = await _extract_page_items(page, provider)
+            if _login_wall(page.url, "" if items else body):
+                return await expired_search(response_status)
             return ProviderResult(
                 items,
                 "success" if items else "empty",
@@ -1619,19 +1296,14 @@ async def _search_provider(
                 http_status=response_status,
                 request_mode="authenticated_dom_fallback" if api_fallback_reason else "authenticated",
             )
+        except _LoginExpired:
+            return await expired_search(response_status)
         except _ProviderRequestFailure as exc:
-            if (
-                provider in VIDEO_PROVIDERS
-                and not context_reconnect_attempted
-                and _is_retryable_video_session_failure(exc.error_type, exc.error_code, exc.stage)
-            ):
-                await browser_sessions._close_provider_contexts(provider)
-                return await _search_provider(
-                    provider, query, page_number, use_authenticated, request_id, True
-                )
+            if exc.state == "login_required" or exc.http_status == 401:
+                return await expired_search(exc.http_status)
             return ProviderResult(
                 [],
-                exc.state if exc.state in {"error", "login_required"} else "error",
+                "error",
                 exc.message or "授权搜索暂不可用。",
                 connected=True,
                 use_authenticated=True,
@@ -1641,53 +1313,22 @@ async def _search_provider(
                 error_code=exc.error_code,
                 request_mode="authenticated_api",
             )
-        except PlaywrightTimeoutError as exc:
-            if (
-                provider in VIDEO_PROVIDERS
-                and not context_reconnect_attempted
-                and auth_stage == "context_start"
-            ):
-                await browser_sessions._close_provider_contexts(provider)
-                return await _search_provider(
-                    provider, query, page_number, use_authenticated, request_id, True
-                )
-            fallback = await _anonymous_search(provider, query, page_number, request_id)
-            fallback.state = "timeout"
-            if fallback.http_status in {403, 412, 429}:
-                fallback.message = f"授权搜索超时；匿名回退同时收到 HTTP {fallback.http_status}，平台限制了访问。"
-            else:
-                fallback.message = "授权搜索超时，当前未返回结果。可稍后重试。"
-            fallback.connected = connected
-            fallback.use_authenticated = True
-            api_prefix = f"{api_fallback_reason}_dom_" if provider == "tieba" and api_fallback_reason else ""
-            fallback.diagnostic_stage = f"authenticated_{api_prefix}{auth_stage}_timeout_fallback"
-            fallback.authenticated_http_status = response_status
-            fallback.error_type = type(exc).__name__
-            fallback.error_code = _safe_error_code(exc)
-            fallback.request_mode = "anonymous_fallback"
-            return fallback
         except Exception as exc:
-            if (
-                provider in VIDEO_PROVIDERS
-                and not context_reconnect_attempted
-                and (
-                    auth_stage == "context_start"
-                    or _is_retryable_video_session_failure(
-                        type(exc).__name__, _safe_error_code(exc), auth_stage
-                    )
-                )
-            ):
-                await browser_sessions._close_provider_contexts(provider)
-                return await _search_provider(
-                    provider, query, page_number, use_authenticated, request_id, True
-                )
+            timed_out = isinstance(exc, PlaywrightTimeoutError)
+            if auth_stage == "context_start":
+                await browser_sessions.mark_unavailable(provider, exc)
             fallback = await _anonymous_search(provider, query, page_number, request_id)
-            fallback.state = "error"
-            fallback.message = "授权搜索暂不可用，已尝试匿名搜索；账号连接状态未更改。"
-            fallback.connected = connected
-            fallback.use_authenticated = True
+            if timed_out and fallback.http_status in {403, 412, 429}:
+                fallback.state = "timeout"
+                fallback.message = f"授权搜索超时，匿名回退同时收到 HTTP {fallback.http_status}，平台限制了访问。"
+            else:
+                reason = "授权搜索超时" if timed_out else "暂时无法使用账号"
+                fallback.message = f"{reason}，已改用匿名搜索。" + fallback.message
+            fallback.connected = browser_sessions._is_connected(provider)
+            fallback.use_authenticated = False
             api_prefix = f"{api_fallback_reason}_dom_" if provider == "tieba" and api_fallback_reason else ""
-            fallback.diagnostic_stage = f"authenticated_{api_prefix}{auth_stage}_error_fallback"
+            kind = "timeout" if timed_out else "error"
+            fallback.diagnostic_stage = f"authenticated_{api_prefix}{auth_stage}_{kind}_fallback"
             fallback.authenticated_http_status = response_status
             fallback.error_type = type(exc).__name__
             fallback.error_code = _safe_error_code(exc)
@@ -1695,7 +1336,7 @@ async def _search_provider(
             return fallback
     result = await _anonymous_search(provider, query, page_number, request_id)
     result.connected = connected
-    result.use_authenticated = bool(use_authenticated)
+    result.use_authenticated = False
     if use_authenticated and not connected:
         result.message = ("未连接账号，已按匿名方式搜索。" + (" " + result.message if result.message else "")).strip()
     return result
@@ -1797,11 +1438,7 @@ async def search_topics(
     async def run_provider(provider: str) -> tuple[str, ProviderResult]:
         started = time.perf_counter()
         try:
-            if provider == "xiaoheihe":
-                result = await _search_provider(
-                    provider, clean_query, cursor.pages.get(provider, 1), False, request_id
-                )
-            elif cursor.pages.get(provider, 1) == 0:
+            if cursor.pages.get(provider, 1) == 0:
                 result = ProviderResult([], "empty", "该平台结果已全部加载。", diagnostic_stage="pagination_complete")
             else:
                 preference = bool(preferences.get(provider, False))
@@ -1835,14 +1472,13 @@ async def search_topics(
 
     results = await asyncio.gather(*(run_provider(provider) for provider in remote_providers))
     for provider, provider_result in results:
-        preferences_enabled = bool(preferences.get(provider, False)) if provider in AUTH_PROVIDERS else False
         states.append({
             "provider": provider,
             "title": PROVIDER_TITLES[provider],
             "state": provider_result.state,
             "message": provider_result.message,
-            "connected": provider_result.connected or (provider in AUTH_PROVIDERS and browser_sessions._is_connected(provider)),
-            "useAuthenticated": provider_result.use_authenticated or preferences_enabled,
+            "connected": provider in AUTH_PROVIDERS and browser_sessions._is_connected(provider),
+            "useAuthenticated": provider_result.use_authenticated,
         })
         current_page = cursor.pages.get(provider, 1)
         if provider_result.state in {"error", "timeout", "login_required", "auth_expired_fallback"}:
@@ -1872,7 +1508,7 @@ async def search_topics(
                 "state": "not_selected",
                 "message": "未选择该平台。",
                 "connected": provider in AUTH_PROVIDERS and browser_sessions._is_connected(provider),
-                "useAuthenticated": bool(preferences.get(provider, False)) if provider in AUTH_PROVIDERS else False,
+                "useAuthenticated": False,
             })
 
     seen = set(cursor.seen_keys)
@@ -1904,16 +1540,28 @@ async def search_topics(
         ))
 
     async def collect_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
-        use_authenticated = bool(preferences.get(provider, False)) and browser_sessions._is_connected(provider)
+        use_authenticated = (
+            any(source == provider and result.use_authenticated for source, result in results)
+            and storage.get_news_search_preferences().get(provider, False)
+            and browser_sessions._is_connected(provider)
+        )
         if use_authenticated:
-            context = await browser_sessions.invisible_video_context(provider)
-            try:
-                return await video_topic_search.collect_video_comments(provider, video_item, context)
-            finally:
-                await context.close()
+            if provider == "weibo":
+                try:
+                    context, _ = await browser_sessions.authenticated_page(provider)
+                except _LoginExpired as exc:
+                    raise VideoCommentCollectionError(
+                        "login_required", "微博登录已失效，请重新扫码登录。", True,
+                    ) from exc
+                return await weibo_search.comments(context, video_item)
+            return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
         browser = await browser_sessions._ensure_browser()
         context = await browser.new_context()
         try:
+            if provider == "weibo":
+                return await weibo_search.comments(context, video_item)
+            if provider == "xiaoheihe":
+                return await xiaoheihe_search.comments(context, video_item)
             return await video_topic_search.collect_video_comments(provider, video_item, context)
         finally:
             await context.close()

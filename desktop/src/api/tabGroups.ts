@@ -23,6 +23,13 @@ export async function restoreTabGroupArchive(
   )
 }
 
+export async function stashTabGroupArchive(archiveId: string): Promise<TabGroupCommandResponse> {
+  return backendRequest<TabGroupCommandResponse>(
+    "POST",
+    `/tab-groups/${encodeURIComponent(archiveId)}/stash`,
+  )
+}
+
 export async function getTabGroupCommandStatus(commandId: string): Promise<TabGroupCommandStatus> {
   return backendRequest<TabGroupCommandStatus>(
     "GET",

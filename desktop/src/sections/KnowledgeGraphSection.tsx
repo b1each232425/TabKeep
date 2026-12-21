@@ -1,7 +1,8 @@
 import { useState } from "react"
 
 import type { NoteAdapterConfig } from "../types"
-import { Notice } from "../components/primitives"
+import { PageHeader, Tabs, Toast } from "../components"
+import "./knowledgeGraph/workspace.css"
 import { KnowledgeGraphPanel } from "./KnowledgeGraphPanel"
 import { TopicMapPanel } from "./TopicMapPanel"
 
@@ -10,37 +11,29 @@ type WorkbenchView = "graph" | "topics"
 export function KnowledgeGraphSection({ noteAdapter }: { noteAdapter: NoteAdapterConfig }) {
   const [status, setStatus] = useState<string | null>(null)
   const [view, setView] = useState<WorkbenchView>("graph")
-  const statusTone =
-    status?.includes("已更新") || status?.includes("已生成") || status?.includes("已打开") || status?.includes("已重建")
-      ? "success"
-      : "warning"
-
   return (
-    <div className="space-y-5">
-      <header className="tk-topbar">
-        <div>
-          <h1 className="tk-page-title">知识图谱</h1>
-          <p className="tk-page-subtitle">关系与主题</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            className={view === "graph" ? "tk-primary-button" : "tk-secondary-button"}
-            onClick={() => setView("graph")}>
-            关系图谱
-          </button>
-          <button
-            className={view === "topics" ? "tk-primary-button" : "tk-secondary-button"}
-            onClick={() => setView("topics")}>
-            主题目录
-          </button>
-        </div>
-      </header>
-      {status && <Notice tone={statusTone}>{status}</Notice>}
-      {view === "graph" ? (
-        <KnowledgeGraphPanel onStatus={setStatus} noteAdapter={noteAdapter} />
-      ) : (
-        <TopicMapPanel onStatus={setStatus} noteAdapter={noteAdapter} />
-      )}
+    <div className="space-y-3">
+      <PageHeader title="知识图谱" />
+      <Tabs<WorkbenchView>
+        label="图谱视图"
+        value={view}
+        onChange={setView}
+        tabs={[
+          { value: "graph", label: "关系图谱" },
+          { value: "topics", label: "主题目录" },
+        ]}
+      >
+        {view === "graph" ? (
+          <KnowledgeGraphPanel onStatus={setStatus} noteAdapter={noteAdapter} />
+        ) : (
+          <TopicMapPanel onStatus={setStatus} noteAdapter={noteAdapter} />
+        )}
+      </Tabs>
+      <Toast
+        message={status ?? ""}
+        onClose={() => setStatus(null)}
+        tone={/失败|无法|错误|没有/.test(status ?? "") ? "error" : "success"}
+      />
     </div>
   )
 }

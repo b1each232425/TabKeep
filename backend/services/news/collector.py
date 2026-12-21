@@ -772,6 +772,10 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                 "notModified": False,
                 "error": "订阅源不存在",
             }
+        if source["source_type"] == "web_monitor":
+            with db.connect() as conn:
+                conn.execute("UPDATE watches SET due=0 WHERE id=? AND paused=0",(source_id,))
+            return {"sourceId":source_id,"sourceTitle":str(source["title"]),"newItems":0,"notModified":True,"error":None}
         source_title = str(source["title"])
         if bool(source.get("is_deleted")):
             return {

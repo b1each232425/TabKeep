@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, ops::Range, path::PathBuf, time::Duration};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -57,30 +57,167 @@ impl TranslateProvider {
     }
 }
 
-pub fn load_config(app: &AppHandle) -> TranslateProviderConfig {
-    let Ok(path) = config_path(app) else {
-        return TranslateProviderConfig::default();
+use crate::vault;
+
+fn masked(mut config: TranslateProviderConfig) -> TranslateProviderConfig {
+    for field in [
+        &mut config.baidu_app_id,
+        &mut config.baidu_secret,
+        &mut config.volcengine_access_key,
+        &mut config.volcengine_secret_key,
+    ] {
+        if !field.is_empty() {
+            *field = vault::MASK.into();
+        }
+    }
+    config
+}
+
+pub fn resolve(
+    app: &AppHandle,
+    mut config: TranslateProviderConfig,
+) -> Result<TranslateProviderConfig, String> {
+    let current = load_config(app)?;
+    for (field, saved) in [
+        (&mut config.baidu_app_id, current.baidu_app_id),
+        (&mut config.baidu_secret, current.baidu_secret),
+        (
+            &mut config.volcengine_access_key,
+            current.volcengine_access_key,
+        ),
+        (
+            &mut config.volcengine_secret_key,
+            current.volcengine_secret_key,
+        ),
+    ] {
+        if field == vault::MASK {
+            *field = saved;
+        }
+    }
+    Ok(sanitize_config(config))
+}
+
+fn read_file(app: &AppHandle) -> Result<(TranslateProviderConfig, Option<String>), String> {
+    read_provider_file(config_path(app)?)
+}
+
+fn read_provider_file(path: PathBuf) -> Result<(TranslateProviderConfig, Option<String>), String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((TranslateProviderConfig::default(), None))
+        }
+        Err(_) => return Err("无法读取翻译配置".into()),
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return TranslateProviderConfig::default();
-    };
-    sanitize_config(serde_json::from_str(&raw).unwrap_or_default())
+    let mut data: Value = serde_json::from_slice(&raw).map_err(|_| "翻译配置格式错误")?;
+    let mut old = None;
+    if let Some(id) = data["credential"].as_str() {
+        let target = vault::name("translation", id)?;
+        let payload = vault::read(&target)?;
+        let secrets: Value = match payload {
+            Some(raw) => serde_json::from_str(&raw).map_err(|_| "翻译凭据格式错误")?,
+            None => json!({}),
+        };
+        for key in [
+            "baiduAppId",
+            "baiduSecret",
+            "volcengineAccessKey",
+            "volcengineSecretKey",
+        ] {
+            data[key] = json!(secrets[key].as_str().unwrap_or_default());
+        }
+        old = Some(target);
+    }
+    let config = serde_json::from_value(data).map_err(|_| "翻译配置字段不完整")?;
+    Ok((sanitize_config(config), old))
+}
+
+pub fn load_config(app: &AppHandle) -> Result<TranslateProviderConfig, String> {
+    read_file(app).map(|(config, _)| config)
+}
+
+#[test]
+#[ignore = "Uses configured translation provider on public comic fixtures"]
+fn live_comic_int8_translation() {
+    let folder = PathBuf::from(std::env::var_os("TABKEEP_COMIC_FIXTURE").unwrap());
+    let config_path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("com.tabkeep.desktop").join(CONFIG_FILE);
+    let (config, _) = read_provider_file(config_path).unwrap();
+    let mut regions: Vec<Value> = serde_json::from_slice(&fs::read(folder.join("regions.json")).unwrap()).unwrap();
+    let texts: Vec<_> = regions.iter().map(|r| r["sourceText"].as_str().unwrap().to_owned()).collect();
+    assert!(!texts.is_empty() && texts.len() <= 20);
+    let results = tauri::async_runtime::block_on(async {
+        translate_comic_batch(&reqwest::Client::new(), &config, &texts, "ja-JP", "zh-CN").await
+    });
+    assert_eq!(results.len(), texts.len());
+    for ((region, source), result) in regions.iter_mut().zip(texts).zip(results) {
+        let value = result.unwrap();
+        assert!(crate::usable_comic_text(&source, &value));
+        region["translatedText"] = json!(value);
+    }
+    fs::write(folder.join("translated.json"), serde_json::to_vec(&regions).unwrap()).unwrap();
+}
+
+pub fn read_settings(app: &AppHandle) -> Result<TranslateProviderConfig, String> {
+    let (config, old) = read_file(app)?;
+    if old.is_none() && has_keys(&config) {
+        store(app, &config, None)?;
+    }
+    Ok(masked(config))
+}
+
+fn has_keys(config: &TranslateProviderConfig) -> bool {
+    [
+        &config.baidu_app_id,
+        &config.baidu_secret,
+        &config.volcengine_access_key,
+        &config.volcengine_secret_key,
+    ]
+    .iter()
+    .any(|s| !s.is_empty())
+}
+
+fn store(
+    app: &AppHandle,
+    config: &TranslateProviderConfig,
+    old: Option<String>,
+) -> Result<(), String> {
+    let path = config_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "创建翻译配置目录失败")?;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let target = vault::name("translation", &id)?;
+    let mut public = json!(TranslateProviderConfig::default());
+    public["provider"] = json!(config.provider);
+    public["volcengineRegion"] = json!(config.volcengine_region);
+    if has_keys(config) {
+        vault::write(&target, &json!(config).to_string())?;
+        public["credential"] = json!(id);
+    }
+    let tmp = path.with_extension(format!("{id}.tmp"));
+    if fs::write(&tmp, public.to_string())
+        .and_then(|_| fs::rename(&tmp, &path))
+        .is_err()
+    {
+        let _ = fs::remove_file(tmp);
+        let _ = vault::delete(&target);
+        return Err("写入翻译配置失败，已保留原配置".into());
+    }
+    if let Some(name) = old {
+        let _ = vault::delete(&name);
+    }
+    Ok(())
 }
 
 pub fn save_config(
     app: &AppHandle,
     config: &TranslateProviderConfig,
 ) -> Result<TranslateProviderConfig, String> {
-    let config = sanitize_config(config.clone());
+    let config = resolve(app, config.clone())?;
     validate_config(&config)?;
-    let path = config_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建翻译配置目录失败: {err}"))?;
-    }
-    let raw = serde_json::to_string_pretty(&config)
-        .map_err(|err| format!("序列化翻译配置失败: {err}"))?;
-    fs::write(path, raw).map_err(|err| format!("写入翻译配置失败: {err}"))?;
-    Ok(config)
+    store(app, &config, read_file(app)?.1)?;
+    Ok(masked(config))
 }
 
 pub fn validate_config(config: &TranslateProviderConfig) -> Result<(), String> {
@@ -124,6 +261,147 @@ pub async fn translate_fast_provider(
     }
 }
 
+pub fn unchanged(text: &str, result: &str) -> bool {
+    text.split_whitespace()
+        .flat_map(str::chars)
+        .eq(result.split_whitespace().flat_map(str::chars))
+}
+
+// 整句被当作中文原样返回时，仅补译独立英文短语，避免改写中文或拆开网址、标识符。
+fn english_parts(text: &str, result: &str, source: &str, target: &str) -> Vec<Range<usize>> {
+    if volcengine_lang(source, true) != "auto"
+        || !matches!(volcengine_lang(target, false).as_str(), "zh" | "zh-Hant")
+        || !text.contains(|c| matches!(c, '一'..='鿿'))
+        || text.contains(|c| matches!(c, 'ぁ'..='ヿ' | '가'..='힣'))
+        || !unchanged(text, result)
+    {
+        return Vec::new();
+    }
+
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let boundary = |c: char| !c.is_ascii() || matches!(c, '\n' | '\r');
+    for (end, separator) in text
+        .match_indices(boundary)
+        .chain(std::iter::once((text.len(), "")))
+    {
+        let raw = &text[start..end];
+        let phrase = raw
+            .trim()
+            .trim_end_matches(['.', ',', '!', '?', ';'])
+            .trim_end();
+        if phrase.len() >= 2
+            && phrase.starts_with(|c: char| c.is_ascii_alphabetic())
+            && phrase.ends_with(|c: char| c.is_ascii_alphabetic())
+            && phrase
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '\'' | '-'))
+            && phrase
+                .split_whitespace()
+                .all(|word| !word.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+        {
+            let offset = start + raw.len() - raw.trim_start().len();
+            parts.push(offset..offset + phrase.len());
+        }
+        start = end + separator.len();
+    }
+    parts
+}
+
+fn replace_parts(text: &str, parts: &[Range<usize>], translations: &[String]) -> String {
+    let mut output = text.to_string();
+    for (range, value) in parts.iter().zip(translations).rev() {
+        output.replace_range(range.clone(), value.trim());
+    }
+    output
+}
+
+pub async fn translate_volcengine_selection(
+    client: &reqwest::Client,
+    config: &TranslateProviderConfig,
+    text: &str,
+    source: &str,
+    target: &str,
+) -> Result<String, String> {
+    let result = translate_volcengine(client, config, text, source, target).await?;
+    let parts = english_parts(text, &result, source, target);
+    if parts.is_empty() {
+        return Ok(result);
+    }
+    let phrases: Vec<_> = parts.iter().map(|r| text[r.clone()].to_string()).collect();
+    let translations = translate_volcengine_batch(client, config, &phrases, "en", target).await?;
+    Ok(replace_parts(text, &parts, &translations))
+}
+
+// Separate cached gaps and bound the UTF-8 payload without cutting a balloon.
+pub fn comic_runs(pending: &[usize], texts: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (i, text) in texts.iter().enumerate() {
+        if i > start && (pending[i] != pending[i-1] + 1 || bytes + text.len() > 4500) {
+            runs.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes += text.len() + 1;
+    }
+    if start < texts.len() { runs.push(start..texts.len()); }
+    runs
+}
+
+pub async fn translate_comic_batch(
+    client: &reqwest::Client,
+    config: &TranslateProviderConfig,
+    texts: &[String],
+    source_lang: &str,
+    target_lang: &str,
+) -> Vec<Result<String, String>> {
+    if texts.len() > 1 && texts.iter().all(|t| !t.trim().is_empty()) {
+        let page = texts.iter().map(|text| text.replace(['\n', '\r'], " "))
+            .collect::<Vec<_>>().join("\n");
+        let result = translate_fast_provider_batch(client, config, &[page], source_lang, target_lang).await;
+        match result.into_iter().next() {
+            Some(Ok(value)) => {
+                if let Some(lines) = parse_comic_page(&value, texts) {
+                    return lines.into_iter().map(Ok).collect();
+                }
+            }
+            Some(Err(err)) => return vec![Err(err); texts.len()],
+            None => {}
+        }
+    }
+    let mut output = Vec::new();
+    for batch in texts.chunks(8) {
+        output.extend(translate_fast_provider_batch(client, config, batch, source_lang, target_lang).await);
+    }
+    output
+}
+
+fn parse_comic_page(value: &str, texts: &[String]) -> Option<Vec<String>> {
+    let mut lines = value.trim().lines().map(str::trim);
+    let mut out = Vec::new();
+    for source in texts {
+        let line = lines.next()?;
+        if !crate::usable_comic_text(source, line) { return None; }
+        out.push(line.to_owned());
+    }
+    lines.next().is_none().then_some(out)
+}
+
+#[test]
+fn comic_context_boundaries() {
+    let texts = vec!["字".repeat(900); 3];
+    assert_eq!(comic_runs(&[0,1,2], &texts), vec![0..1,1..2,2..3]);
+    let lines = vec![String::from("对白"); 10];
+    assert_eq!(comic_runs(&(0..10).collect::<Vec<_>>(), &lines), vec![0..10]);
+    assert_eq!(comic_runs(&[0,2,3], &lines[..3]), vec![0..1,1..3]);
+    for bad in ["合并", "甲\n\n乙", "甲\n乙\n丙"] {
+        assert!(parse_comic_page(bad, &lines[..2]).is_none());
+    }
+    assert_eq!(parse_comic_page("甲\r\n乙", &lines[..2]).unwrap(), ["甲","乙"]);
+}
+
 pub async fn translate_fast_provider_batch(
     client: &reqwest::Client,
     config: &TranslateProviderConfig,
@@ -134,8 +412,14 @@ pub async fn translate_fast_provider_batch(
     match config.provider {
         TranslateProvider::Baidu => {
             let mut results = Vec::with_capacity(texts.len());
-            for text in texts {
-                results.push(translate_baidu(client, config, text, source_lang, target_lang).await);
+            for group in texts.chunks(2) {
+                let first = translate_baidu(client, config, &group[0], source_lang, target_lang);
+                if let Some(second) = group.get(1) {
+                    let (a, b) = tokio::join!(first, translate_baidu(client, config, second, source_lang, target_lang));
+                    results.extend([a, b]);
+                } else {
+                    results.push(first.await);
+                }
             }
             results
         }
@@ -418,6 +702,10 @@ fn sanitize_config(mut config: TranslateProviderConfig) -> TranslateProviderConf
     config
 }
 
+pub fn settings_revision(app: &AppHandle) -> Option<std::time::SystemTime> {
+    fs::metadata(config_path(app).ok()?).ok()?.modified().ok()
+}
+
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -619,7 +907,63 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::md5_hex;
+    use super::{english_parts, md5_hex, replace_parts};
+
+    #[test]
+    fn retries_only_the_english_part_of_an_echoed_selection() {
+        let text = "非常的fantastic";
+        let parts = english_parts(text, text, "auto", "简体中文");
+        assert_eq!(&text[parts[0].clone()], "fantastic");
+        assert_eq!(replace_parts(text, &parts, &["棒".into()]), "非常的棒");
+    }
+
+    #[test]
+    fn keeps_phrases_and_original_separators() {
+        let text = "这句“well done”很cool！\n再说一次cool。";
+        let echoed = "这句“well done”很 cool！\n再说一次 cool。";
+        let parts = english_parts(text, echoed, "auto", "zh");
+        let phrases: Vec<_> = parts.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(phrases, ["well done", "cool", "cool"]);
+        let translations = ["干得好".into(), "酷".into(), "酷".into()];
+        assert_eq!(
+            replace_parts(text, &parts, &translations),
+            "这句“干得好”很酷！\n再说一次酷。"
+        );
+    }
+
+    #[test]
+    fn preserves_identical_words_inside_links() {
+        let text = "看https://example.com/?cool，感觉 cool!";
+        let parts = english_parts(text, text, "auto", "中文");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            replace_parts(text, &parts, &["酷".into()]),
+            "看https://example.com/?cool，感觉 酷!"
+        );
+    }
+
+    #[test]
+    fn skips_translated_text_other_languages_and_technical_tokens() {
+        let text = "非常的fantastic";
+        assert!(english_parts(text, "非常棒", "auto", "中文").is_empty());
+        assert!(english_parts(text, text, "auto", "英语").is_empty());
+        assert!(english_parts(text, text, "zh", "zh").is_empty());
+        for input in [
+            "只有中文",
+            "fantastic",
+            "请用API和TabKeep",
+            "网址https://example.com/path",
+            "邮件a@example.com",
+            "变量foo_bar和test123",
+            "请用`print`",
+            "これはcoolな日本語です",
+        ] {
+            assert!(
+                english_parts(input, input, "auto", "zh").is_empty(),
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn md5_matches_known_values() {

@@ -6,12 +6,11 @@ import {
   askKnowledge,
   getKnowledgeConfig,
   getKnowledgeIndexHealth,
-  getKnowledgeSyncLogs,
+  backendRequest,
   getKnowledgeStats,
   repairKnowledgeIndex,
   searchKnowledge,
   setKnowledgeConfig,
-  syncAllKnowledge,
 } from "../api"
 import type {
   KnowledgeAskResponse,
@@ -19,26 +18,19 @@ import type {
   KnowledgeIndexHealthResponse,
   KnowledgeSearchResponse,
   KnowledgeStats,
-  KnowledgeSyncAllResponse,
 } from "../types"
-import { Button, Notice } from "../components/primitives"
+import { Button, Notice, PageHeader, Tabs } from "../components"
 import { errorMessage } from "../lib/errors"
 import { KnowledgeAskPanel } from "./knowledge/KnowledgeAskPanel"
 import { KnowledgeConfigPanel } from "./knowledge/KnowledgeConfigPanel"
 import { KnowledgeHealthSummary } from "./knowledge/KnowledgeHealthSummary"
 import { KnowledgeSearchPanel } from "./knowledge/KnowledgeSearchPanel"
-import { KnowledgeSyncPanel } from "./knowledge/KnowledgeSyncPanel"
-import {
-  KnowledgeSkillExportPanel,
-  KnowledgeSkillExportTrigger,
-} from "./knowledge/KnowledgeSkillExportPanel"
 import {
   formatIndexHealthStatus,
   formatIndexRepairStatus,
-  formatKnowledgeSyncStatus,
 } from "./knowledge/knowledgeFormat"
 
-export function KnowledgeSection() {
+export function KnowledgeSection({ onSettings }: { onSettings: () => void }) {
   const [config, setConfigState] = useState<KnowledgeConfig>(DEFAULT_KNOWLEDGE_CONFIG)
   const [pathText, setPathText] = useState("")
   const [stats, setStats] = useState<KnowledgeStats | null>(null)
@@ -49,8 +41,7 @@ export function KnowledgeSection() {
   const [syncingKnowledge, setSyncingKnowledge] = useState(false)
   const [checkingIndex, setCheckingIndex] = useState(false)
   const [repairingIndex, setRepairingIndex] = useState(false)
-  const [syncResult, setSyncResult] = useState<KnowledgeSyncAllResponse | null>(null)
-  const [syncLogs, setSyncLogs] = useState<KnowledgeSyncAllResponse[]>([])
+  const [tab, setTab] = useState("文档搜索")
   const [searchQuery, setSearchQuery] = useState("")
   const [searchResult, setSearchResult] = useState<KnowledgeSearchResponse | null>(null)
   const [searching, setSearching] = useState(false)
@@ -58,24 +49,21 @@ export function KnowledgeSection() {
   const [askResult, setAskResult] = useState<KnowledgeAskResponse | null>(null)
   const [asking, setAsking] = useState(false)
   const [sessionId, setSessionId] = useState<string | null>(null)
-  const [skillExportOpen, setSkillExportOpen] = useState(false)
   const autoRerankReady = Boolean(config.embedding.enabled && config.embedding.apiKey.trim())
 
   const refresh = async () => {
     setLoading(true)
     setStatus(null)
     try {
-      const [nextConfig, nextStats, nextHealth, nextLogs] = await Promise.all([
+      const [nextConfig, nextStats, nextHealth] = await Promise.all([
         getKnowledgeConfig(),
         getKnowledgeStats(),
         getKnowledgeIndexHealth(),
-        getKnowledgeSyncLogs(),
       ])
       setConfigState(nextConfig)
       setPathText(nextConfig.markdownPaths.join("\n"))
       setStats(nextStats)
       setIndexHealth(nextHealth)
-      setSyncLogs(nextLogs.items)
     } catch (err) {
       setStatus(errorMessage(err))
     } finally {
@@ -122,19 +110,12 @@ export function KnowledgeSection() {
   const runSyncAll = async () => {
     setSyncingKnowledge(true)
     setStatus(null)
-    setSyncResult(null)
     try {
       const saved = await setKnowledgeConfig(buildDraft())
       setConfigState(saved)
       setPathText(saved.markdownPaths.join("\n"))
-      const result = await syncAllKnowledge()
-      setStats(result.stats)
-      setSyncResult(result)
-      setStatus(formatKnowledgeSyncStatus(result))
-      const health = await getKnowledgeIndexHealth()
-      setIndexHealth(health)
-      const logs = await getKnowledgeSyncLogs()
-      setSyncLogs(logs.items)
+      if (saved.enabled) await backendRequest("POST", "/knowledge/background")
+      setStatus(saved.enabled ? "已安排后台同步，可离开此页。" : "已保存设置，自动同步已暂停。")
     } catch (err) {
       setStatus(errorMessage(err))
     } finally {
@@ -175,6 +156,7 @@ export function KnowledgeSection() {
   const runSearch = async () => {
     const query = searchQuery.trim()
     if (!query) return
+    setSearchResult(null)
     setSearching(true)
     setStatus(null)
     try {
@@ -225,77 +207,72 @@ export function KnowledgeSection() {
       : "warning"
 
   return (
-    <div className="space-y-5">
-      <header className="tk-topbar">
-        <div>
-          <h1 className="tk-page-title">知识库</h1>
-          <p className="tk-page-subtitle">搜索与问答</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <KnowledgeSkillExportTrigger onClick={() => setSkillExportOpen(true)} />
+    <div className="space-y-3">
+      <PageHeader
+        title="知识库"
+        actions={
           <Button variant="secondary" onClick={refresh} disabled={loading}>
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
-        </div>
-      </header>
+        }
+      />
 
       {status && <Notice tone={statusTone}>{status}</Notice>}
 
-      {skillExportOpen && (
-        <KnowledgeSkillExportPanel
-          onClose={() => setSkillExportOpen(false)}
-          onStatus={setStatus}
-        />
-      )}
+      <Tabs
+        label="知识库功能"
+        value={tab}
+        onChange={setTab}
+        tabs={["文档搜索", "知识问答", "同步与索引"].map((label) => ({ label, value: label }))}
+      >
+        <div hidden={tab !== "文档搜索"}>
+          <KnowledgeSearchPanel
+            searchQuery={searchQuery}
+            searchResult={searchResult}
+            searching={searching}
+            onQueryChange={setSearchQuery}
+            onSearch={runSearch}
+            onStatus={setStatus}
+          />
+        </div>
+        <div hidden={tab !== "知识问答"}>
+          <KnowledgeAskPanel
+            question={question}
+            askResult={askResult}
+            asking={asking}
+            onQuestionChange={setQuestion}
+            onAsk={runAsk}
+            onCopyAnswer={copyAnswer}
+            onStatus={setStatus}
+          />
+        </div>
+        <div hidden={tab !== "同步与索引"} className="space-y-4">
+          <KnowledgeHealthSummary
+            stats={stats}
+            health={indexHealth}
+            checking={checkingIndex}
+            repairing={repairingIndex}
+            onCheck={checkIndexHealth}
+            onRepair={repairIndex}
+          />
 
-      <section className="tk-knowledge-workspace">
-        <KnowledgeSearchPanel
-          searchQuery={searchQuery}
-          searchResult={searchResult}
-          searching={searching}
-          onQueryChange={setSearchQuery}
-          onSearch={runSearch}
-          onStatus={setStatus}
-        />
-        <KnowledgeAskPanel
-          question={question}
-          askResult={askResult}
-          asking={asking}
-          onQuestionChange={setQuestion}
-          onAsk={runAsk}
-          onCopyAnswer={copyAnswer}
-          onStatus={setStatus}
-        />
-      </section>
 
-      <KnowledgeHealthSummary
-        stats={stats}
-        health={indexHealth}
-        checking={checkingIndex}
-        repairing={repairingIndex}
-        onCheck={checkIndexHealth}
-        onRepair={repairIndex}
-      />
-
-      <KnowledgeSyncPanel
-        current={syncResult}
-        logs={syncLogs}
-        syncing={syncingKnowledge}
-      />
-
-      <KnowledgeConfigPanel
-        config={config}
-        pathText={pathText}
-        stats={stats}
-        autoRerankReady={autoRerankReady}
-        saving={saving}
-        syncingKnowledge={syncingKnowledge}
-        onConfigChange={setConfigState}
-        onPathTextChange={setPathText}
-        onSave={save}
-        onSyncAll={runSyncAll}
-      />
+          <KnowledgeConfigPanel
+            onSettings={onSettings}
+            config={config}
+            pathText={pathText}
+            stats={stats}
+            autoRerankReady={autoRerankReady}
+            saving={saving}
+            syncingKnowledge={syncingKnowledge}
+            onConfigChange={setConfigState}
+            onPathTextChange={setPathText}
+            onSave={save}
+            onSyncAll={runSyncAll}
+          />
+        </div>
+      </Tabs>
     </div>
   )
 }

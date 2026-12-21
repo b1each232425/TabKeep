@@ -15,7 +15,7 @@ import type {
   KnowledgeTopicListResponse,
   NoteAdapterConfig,
 } from "../types"
-import { Button } from "../components/primitives"
+import { Button, FilterBar, SplitPane, Skeleton, EmptyState, SearchBox, ConfirmDialog } from "../components"
 import { errorMessage } from "../lib/errors"
 
 export function TopicMapPanel({
@@ -25,6 +25,7 @@ export function TopicMapPanel({
   onStatus: (message: string) => void
   noteAdapter: NoteAdapterConfig
 }) {
+  const [confirm, setConfirm] = useState(false)
   const [topicResult, setTopicResult] = useState<KnowledgeTopicListResponse | null>(null)
   const [topicDetail, setTopicDetail] = useState<KnowledgeTopicDetailResponse | null>(null)
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null)
@@ -35,7 +36,8 @@ export function TopicMapPanel({
   const [topicRebuilding, setTopicRebuilding] = useState(false)
   const [topicExporting, setTopicExporting] = useState(false)
 
-  const selectedTopic = topicDetail?.topic ?? topicResult?.topics.find((topic) => topic.id === selectedTopicId) ?? null
+  const selectedTopic =
+    topicDetail?.topic ?? topicResult?.topics.find((topic) => topic.id === selectedTopicId) ?? null
 
   const loadTopics = async (preferredTopicId?: string | null) => {
     setTopicLoading(true)
@@ -46,9 +48,10 @@ export function TopicMapPanel({
         onStatus(result.error ?? "主题目录加载失败")
         return
       }
-      const nextTopicId = preferredTopicId && result.topics.some((topic) => topic.id === preferredTopicId)
-        ? preferredTopicId
-        : result.topics[0]?.id ?? null
+      const nextTopicId =
+        preferredTopicId && result.topics.some((topic) => topic.id === preferredTopicId)
+          ? preferredTopicId
+          : result.topics[0]?.id ?? null
       setSelectedTopicId(nextTopicId)
       if (nextTopicId) {
         await loadTopicDetail(nextTopicId)
@@ -64,6 +67,8 @@ export function TopicMapPanel({
   }
 
   const loadTopicDetail = async (topicId: string) => {
+    setTopicDetail(null)
+    setSelectedTopicDocument(null)
     setTopicDetailLoading(true)
     try {
       const detail = await getKnowledgeTopicDetail(topicId)
@@ -134,90 +139,113 @@ export function TopicMapPanel({
   }
 
   return (
-    <section className="tk-panel overflow-hidden">
-      <div className="tk-panel-header">
-        <div>
-          <h2 className="tk-panel-title">主题目录</h2>
-          <p className="text-xs text-muted-foreground">
-            {topicResult
-              ? `${topicResult.stats.topics}/${topicResult.stats.totalTopics} 个主题，覆盖 ${topicResult.stats.documents} 篇笔记`
-              : "从已索引知识库生成主题目录"}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="tk-badge">{topicResult?.stats.topics ?? 0} 个主题</span>
-          <Button variant="secondary" onClick={() => loadTopics(selectedTopicId)} disabled={topicLoading}>
-            <RefreshCw className={`h-4 w-4 ${topicLoading ? "animate-spin" : ""}`} />
-            {topicLoading ? "刷新中..." : "刷新"}
+    <section className="space-y-3">
+      <FilterBar
+        label="主题筛选"
+        filters={
+          <>
+            {topicResult && (
+              <span className="text-xs text-muted-foreground">
+                {topicResult.stats.topics} 个主题 · {topicResult.stats.documents} 篇笔记
+              </span>
+            )}
+            <Button
+              variant="secondary"
+              onClick={() => loadTopics(selectedTopicId)}
+              disabled={topicLoading || topicRebuilding || topicDetailLoading}
+            >
+              <RefreshCw size={15} />
+              刷新
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => setConfirm(true)}
+              disabled={topicLoading || topicRebuilding || topicDetailLoading}
+            >
+              更新主题列表
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!topicLoading && !topicRebuilding && !topicDetailLoading) void loadTopics(selectedTopicId)
+          }}
+        >
+          <SearchBox
+            label="搜索主题"
+            placeholder="搜索主题、关键词或摘要"
+            value={topicQuery}
+            onChange={setTopicQuery}
+          />
+          <Button type="submit" disabled={topicLoading || topicRebuilding || topicDetailLoading}>
+            <Search size={15} />
+            搜索
           </Button>
-          <Button variant="secondary" onClick={rebuildTopics} disabled={topicRebuilding}>
-            <RefreshCw className={`h-4 w-4 ${topicRebuilding ? "animate-spin" : ""}`} />
-            {topicRebuilding ? "生成中..." : "更新主题列表"}
-          </Button>
-        </div>
-      </div>
-
-      <div className="tk-panel-body bg-[rgb(241_248_255/0.68)]">
-        <div className="grid items-start gap-4 xl:grid-cols-[320px_minmax(0,1fr)]">
-          <aside className="sticky top-4 space-y-3 rounded-md border border-white/70 bg-[rgb(250_253_255)] p-3 shadow-[0_14px_34px_rgb(15_23_42/0.045)] ring-1 ring-slate-900/5">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-slate-950">主题列表</h3>
-              <span className="tk-badge">{topicResult?.topics.length ?? 0}</span>
-            </div>
-            <form
-              className="flex gap-2"
-              onSubmit={(event) => {
-                event.preventDefault()
-                loadTopics(selectedTopicId)
-              }}>
-              <input
-                className="tk-input min-w-0 flex-1"
-                value={topicQuery}
-                onChange={(event) => setTopicQuery(event.target.value)}
-                placeholder="搜索主题、关键词或摘要"
-              />
-              <Button type="submit" variant="secondary" className="shrink-0" disabled={topicLoading}>
-                <Search className="h-4 w-4" />
-                搜索
-              </Button>
-            </form>
-            <div className="grid max-h-[680px] gap-2 overflow-auto pr-1">
-              {topicResult?.topics.length ? (
-                topicResult.topics.map((topic) => (
-                  <button
-                    key={topic.id}
-                    className={`rounded-md border bg-white px-3 py-3 text-left transition-colors ${
-                      selectedTopicId === topic.id
-                        ? "border-blue-300 bg-blue-50/70 ring-2 ring-blue-100"
-                        : "border-white/70 ring-1 ring-slate-900/5 hover:border-blue-200/80 hover:bg-blue-50/50"
-                    }`}
-                    aria-pressed={selectedTopicId === topic.id}
-                    onClick={() => selectTopic(topic)}>
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
-                        {topic.title}
+        </form>
+      </FilterBar>
+      <ConfirmDialog
+        open={confirm}
+        title="更新主题列表？"
+        description="将根据当前知识库内容重新整理主题目录。"
+        confirmLabel="更新主题"
+        onCancel={() => setConfirm(false)}
+        onConfirm={() => {
+          setConfirm(false)
+          void rebuildTopics()
+        }}
+      />
+      {topicLoading || topicRebuilding ? (
+        <Skeleton rows={6} label="正在读取主题" />
+      ) : !topicResult?.topics.length ? (
+        <EmptyState
+          title={topicQuery.trim() ? "没有匹配的主题" : "暂无主题"}
+          description={
+            topicQuery.trim() ? "调整关键词后重新搜索。" : "先同步知识库，再点击「更新主题列表」。"
+          }
+        />
+      ) : (
+        <SplitPane
+          label="主题列表宽度"
+          className="tk-topic-grid"
+          min={23}
+          max={50}
+          initial={32}
+          first={
+            <aside className="tk-topic-list" aria-label="主题列表">
+              {topicResult.topics.map((topic) => (
+                <button
+                  key={topic.id}
+                  className="tk-detail-choice"
+                  title={topic.title}
+                  disabled={topicDetailLoading}
+                  aria-pressed={selectedTopicId === topic.id}
+                  onClick={() => selectTopic(topic)}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
+                      {topic.title}
+                    </span>
+                    <span className="tk-badge">{topic.documentCount} 篇</span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{topic.summary}</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {topic.keywords.slice(0, 4).map((keyword) => (
+                      <span
+                        key={keyword}
+                        className="rounded-md bg-[rgb(245_250_255)] px-1.5 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200/70"
+                      >
+                        {keyword}
                       </span>
-                      <span className="tk-badge">{topic.documentCount} 篇</span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{topic.summary}</p>
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {topic.keywords.slice(0, 4).map((keyword) => (
-                        <span key={keyword} className="rounded-md bg-[rgb(245_250_255)] px-1.5 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200/70">
-                          {keyword}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                ))
-              ) : (
-                <div className="tk-muted-box">
-                  暂无主题。先同步知识库，再点击“更新主题列表”生成主题目录。
-                </div>
-              )}
-            </div>
-          </aside>
-
-          <main className="space-y-4 rounded-md border border-white/70 bg-[rgb(250_253_255)] p-4 shadow-[0_16px_38px_rgb(15_23_42/0.045)] ring-1 ring-slate-900/5">
+                    ))}
+                  </div>
+                </button>
+              ))}
+            </aside>
+          }
+        >
+          <div className="tk-topic-details space-y-4" key={selectedTopicId}>
             {selectedTopic ? (
               <>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -226,7 +254,9 @@ export function TopicMapPanel({
                       <span className="tk-badge">{selectedTopic.documentCount} 篇笔记</span>
                       <span className="tk-badge">{Math.round(selectedTopic.confidence * 100)}% 匹配</span>
                       {selectedTopic.sourceTypes.map((source) => (
-                        <span key={source} className="tk-badge">{formatSourceType(source)}</span>
+                        <span key={source} className="tk-badge">
+                          {formatSourceType(source)}
+                        </span>
                       ))}
                     </div>
                     <h3 className="text-xl font-semibold leading-7 text-slate-950">{selectedTopic.title}</h3>
@@ -242,7 +272,10 @@ export function TopicMapPanel({
                   <div className="mb-2 text-xs font-semibold text-slate-700">目录关键词</div>
                   <div className="flex flex-wrap gap-2">
                     {selectedTopic.keywords.map((keyword) => (
-                      <span key={keyword} className="rounded-md border border-white/70 bg-white px-2 py-1 text-xs font-medium text-slate-700 ring-1 ring-slate-900/5">
+                      <span
+                        key={keyword}
+                        className="rounded-md border border-white/70 bg-white px-2 py-1 text-xs font-medium text-slate-700 ring-1 ring-slate-900/5"
+                      >
                         {keyword}
                       </span>
                     ))}
@@ -250,14 +283,14 @@ export function TopicMapPanel({
                 </div>
 
                 {topicDetailLoading ? (
-                  <div className="tk-muted-box">主题笔记加载中...</div>
+                  <Skeleton label="正在读取主题笔记" />
                 ) : (
                   <section>
                     <div className="mb-2 flex items-center justify-between">
                       <h4 className="text-sm font-semibold text-slate-900">对应笔记</h4>
                       <span className="tk-badge">{topicDetail?.documents.length ?? 0}</span>
                     </div>
-                    <div className="grid gap-3">
+                    <div className="grid max-h-72 gap-3 overflow-y-auto p-1">
                       {(topicDetail?.documents ?? []).map((document, index) => (
                         <TopicDocumentCard
                           key={document.documentId}
@@ -285,7 +318,8 @@ export function TopicMapPanel({
                       <Button
                         variant="secondary"
                         onClick={() => openTopicDocumentSource(selectedTopicDocument, onStatus, noteAdapter)}
-                        disabled={!topicDocumentOpenTarget(selectedTopicDocument, noteAdapter)}>
+                        disabled={!topicDocumentOpenTarget(selectedTopicDocument, noteAdapter)}
+                      >
                         <Folder className="h-4 w-4" />
                         打开笔记
                       </Button>
@@ -308,9 +342,9 @@ export function TopicMapPanel({
             ) : (
               <div className="tk-muted-box">选择左侧主题后，这里会展示目录摘要和对应笔记。</div>
             )}
-          </main>
-        </div>
-      </div>
+          </div>
+        </SplitPane>
+      )}
     </section>
   )
 }
@@ -337,7 +371,8 @@ function TopicDocumentCard({
           ? "border-blue-300 bg-blue-50/70 ring-2 ring-blue-100"
           : "border-white/70 bg-white ring-1 ring-slate-900/5 hover:border-blue-200/80 hover:bg-blue-50/50"
       }`}
-      onDoubleClick={() => openTopicDocumentSource(document, onStatus, noteAdapter)}>
+      onDoubleClick={() => openTopicDocumentSource(document, onStatus, noteAdapter)}
+    >
       <div className="absolute left-3 top-3 flex h-7 w-7 items-center justify-center rounded-md bg-[rgb(245_250_255)] text-xs font-semibold text-slate-700 ring-1 ring-slate-200/80">
         {String(index + 1).padStart(2, "0")}
       </div>
@@ -345,7 +380,8 @@ function TopicDocumentCard({
         <button
           className="min-w-0 flex-1 truncate text-left text-sm font-semibold text-slate-900 hover:text-blue-700"
           title="查看这篇笔记的关键片段"
-          onClick={onSelect}>
+          onClick={onSelect}
+        >
           {document.title}
         </button>
         <span className="tk-badge">{formatSourceType(document.sourceType)}</span>
@@ -354,14 +390,12 @@ function TopicDocumentCard({
           className="tk-icon-button h-7 w-7 bg-white/80 ring-1 ring-slate-200/70 group-hover:text-blue-700"
           title={formatTopicOpenTitle(document, noteAdapter)}
           onClick={() => openTopicDocumentSource(document, onStatus, noteAdapter)}
-          disabled={!topicDocumentOpenTarget(document, noteAdapter)}>
+          disabled={!topicDocumentOpenTarget(document, noteAdapter)}
+        >
           <Folder className="h-3.5 w-3.5" />
         </button>
       </div>
-      <button
-        className="block w-full text-left"
-        onClick={onSelect}
-        title="单击选中，双击卡片可打开原笔记">
+      <button className="block w-full text-left" onClick={onSelect} title="单击选中，双击卡片可打开原笔记">
         <p className="line-clamp-2 text-xs leading-5 text-slate-600">{formatTopicSnippet(document)}</p>
       </button>
     </div>
@@ -407,8 +441,14 @@ function stripLeadingFrontMatter(value: string): string {
 }
 
 function isInternalMetadataLine(line: string): boolean {
-  const key = line.trim().match(/^([a-z_]+)\s*:/i)?.[1]?.toLowerCase()
-  return !!key && ["source", "notebook", "notebook_id", "doc_id", "h_path", "date", "lastmod", "title"].includes(key)
+  const key = line
+    .trim()
+    .match(/^([a-z_]+)\s*:/i)?.[1]
+    ?.toLowerCase()
+  return (
+    !!key &&
+    ["source", "notebook", "notebook_id", "doc_id", "h_path", "date", "lastmod", "title"].includes(key)
+  )
 }
 
 function escapeRegExp(value: string): string {
@@ -420,7 +460,12 @@ function topicDocumentTarget(item: KnowledgeTopicDocument): string {
 }
 
 function topicDocumentOpenTarget(item: KnowledgeTopicDocument, noteAdapter?: NoteAdapterConfig): string {
-  if (item.sourceType === "markdown" && item.path && noteAdapter?.provider === "obsidian" && noteAdapter.vault) {
+  if (
+    item.sourceType === "markdown" &&
+    item.path &&
+    noteAdapter?.provider === "obsidian" &&
+    noteAdapter.vault
+  ) {
     const obsidianTarget = obsidianOpenUri(item.path, noteAdapter.vault, item.anchor)
     if (obsidianTarget) return obsidianTarget
   }

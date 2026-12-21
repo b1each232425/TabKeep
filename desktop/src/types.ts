@@ -5,10 +5,13 @@
 export type CaptureMode = "link" | "full" | "summary"
 
 export interface ModelConfig {
+  provider?: "api" | "chatgpt"
+  chatgptAccount?: string
+  chatgptModel?: string
+  enabled?: boolean
   model: string
   baseURL: string
   apiKey: string
-  enableThinking: boolean
 }
 
 // -----------------------------------------------------------------------------
@@ -53,6 +56,7 @@ export interface TabGroupArchiveTab {
 }
 
 export interface TabGroupArchive {
+  variants?: TabGroupArchive[]
   id: string
   browserInstanceId: string
   browser: "chrome" | "edge"
@@ -136,6 +140,7 @@ export interface NotebookInfo {
 
 export interface DesktopStatus {
   ok: boolean
+  startup_issue?: string | null
   app: string
   version: string
   backend_url: string
@@ -1040,7 +1045,7 @@ export interface TranslateProviderTestResponse {
 // OCR, region box, and selection translation
 // -----------------------------------------------------------------------------
 
-export type OcrProvider = "windows_ocr" | "paddleocr_json"
+export type OcrProvider = "paddleocr_v6"
 export type OcrTextLayoutMode = "auto" | "preserve" | "conservative" | "paragraph" | "manga"
 
 export interface OcrTextBox {
@@ -1075,9 +1080,6 @@ export interface ComicTextRegion {
 
 export interface OcrConfig {
   provider: OcrProvider
-  paddleExePath: string
-  paddleModelsPath: string
-  paddleConfigPath: string
   paddleMinScore: number
   preprocessEnabled: boolean
   preprocessScale: number
@@ -1117,7 +1119,7 @@ export interface OcrFlowResult {
   translatedText?: string | null
   model?: string | null
   error?: string | null
-  phase?: "ocr" | "translate" | "done" | "error" | null
+  phase?: "install-paddle" | "install-manga" | "ocr" | "translate" | "done" | "error" | null
   message?: string | null
   textBoxes?: OcrTextBox[]
   translatedRegions?: ComicTextRegion[]
@@ -1153,7 +1155,7 @@ export interface OcrDebugRecord {
   mode: "recognize" | "translate" | string
   sourceLang: string
   targetLang: string
-  provider: OcrProvider
+  provider: string
   ocrEngine?: string
   ocrFallbackReason?: string | null
   imagePath: string
@@ -1211,7 +1213,7 @@ export interface NewsSource {
   url: string
   title: string
   iconUrl?: string | null
-  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai"
+  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai" | "web_monitor"
   xiaoheiheSection?: "news" | "discount" | "topic" | null
   xiaoheihePlatform?: "pc" | "switch" | "psn" | "xbox" | null
   xiaoheiheTopicId?: string | null
@@ -1242,6 +1244,8 @@ export interface NewsItem {
   fetchedAt: string
   isHistorical?: boolean
   recommendationReason?: string | null
+  recommendationTopic?: string | null
+  relatedSources?: { title: string; url: string }[]
   lastOpenedAt?: string | null
   openCount?: number
   userFeedback?: "like" | "not_interested" | null
@@ -1275,6 +1279,7 @@ export interface NewsSourceListResponse {
 }
 
 export interface NewsItemListResponse {
+  snapshot?: string | null
   items: NewsItem[]
   total: number
   limit: number

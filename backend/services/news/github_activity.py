@@ -37,6 +37,16 @@ class GitHubActivityError(RuntimeError):
     """不包含访问令牌的 GitHub 动态采集错误。"""
 
 
+class GitHubRateLimit(GitHubActivityError):
+    def __init__(self, response: httpx.Response) -> None:
+        super().__init__("GitHub API 暂时限流，动态将在限流解除后重试。")
+        now = int(_now_utc().timestamp())
+        retry = response.headers.get("Retry-After", "")
+        reset = response.headers.get("X-RateLimit-Reset", "")
+        self.retry_at = max(now + (int(retry) if retry.isdigit() else 60),
+                            int(reset) if reset.isdigit() else 0) + 2
+
+
 def _as_dict(value: object) -> dict[str, object]:
     if isinstance(value, dict):
         return value
@@ -126,8 +136,8 @@ async def _get_json(
     if response.status_code == 401:
         raise GitHubActivityError("GitHub Token 无效或已过期，请更新 Token 后重试。")
     if response.status_code in {403, 429}:
-        if response.status_code == 429 or response.headers.get("X-RateLimit-Remaining") == "0":
-            raise GitHubActivityError("GitHub API 暂时限流，动态将在限流解除后重试。")
+        if response.status_code == 429 or "Retry-After" in response.headers or response.headers.get("X-RateLimit-Remaining") == "0":
+            raise GitHubRateLimit(response)
         raise GitHubActivityError("GitHub 拒绝了动态读取请求，请检查仓库访问权限或组织策略。")
     if response.status_code == 404:
         raise GitHubActivityError("GitHub 仓库无法访问或已删除，请检查订阅。")
@@ -158,6 +168,8 @@ async def _get_list(
     params: dict[str, str | int] | None = None,
     *,
     allow_missing: bool = False,
+    first_page_only: bool = False,
+    continuation: tuple[list[tuple[str, str, str]], str, str] | None = None,
 ) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     current_url = url
@@ -176,6 +188,11 @@ async def _get_list(
             raise GitHubActivityError("GitHub 返回的动态列表格式无效。")
         next_link = response.links.get("next")
         if not next_link or not isinstance(next_link.get("url"), str):
+            return result
+        if first_page_only:
+            if continuation:
+                jobs, kind, context = continuation
+                jobs.append((kind, str(next_link["url"]), context))
             return result
         current_url = str(next_link["url"])
         current_params = None
@@ -231,100 +248,16 @@ def _actor(value: object) -> str | None:
     return str(_as_dict(value).get("login") or "") or None
 
 
-async def _fetch_timeline(
-    client: httpx.AsyncClient,
-    headers: dict[str, str],
-    owner: str,
-    repository: str,
-    issue: dict[str, object],
-    source_id: str,
-    repository_url: str,
-    cutoff: datetime,
-    now: datetime,
+def _page_events(
+    kind: str, rows: list[dict[str, object]], source_id: str, repository_url: str,
+    cutoff: datetime, now: datetime, recent_issue_numbers: dict[str, dict[str, object]],
+    parent_issue: dict[str, object],
 ) -> list[ActivityEvent]:
-    number = issue.get("number")
-    if not isinstance(number, int):
-        return []
-    timeline = await _get_list(
-        client,
-        _api_url(f"repos/{owner}/{repository}/issues/{number}/timeline"),
-        headers,
-        {"per_page": 100},
-        allow_missing=True,
-    )
-    results: list[ActivityEvent] = []
-    pr = isinstance(issue.get("pull_request"), dict)
-    prefix = "PR" if pr else "Issue"
-    for event in timeline:
-        event_name = str(event.get("event") or "activity")
-        # PR 评审已从 reviews 接口采集，避免和 timeline 的 reviewed 事件重复。
-        if event_name in {"commented", "reviewed"}:
-            continue
-        occurred_at = str(event.get("created_at") or "")
-        parsed = _parse_timestamp(occurred_at, now)
-        if not _is_at_or_after(occurred_at, cutoff):
-            continue
-        event_id = str(event.get("id") or f"{number}:{event_name}:{occurred_at}")
-        actor = _actor(event.get("actor")) or _actor(event.get("user"))
-        details: list[str] = []
-        for field in ("label", "milestone", "assignee", "rename", "dismissed_review"):
-            value = event.get(field)
-            if isinstance(value, dict):
-                candidate = value.get("name") or value.get("login") or value.get("to")
-                if candidate:
-                    details.append(f"{field}: {candidate}")
-            elif isinstance(value, str) and value:
-                details.append(f"{field}: {value}")
-        event_url = str(event.get("html_url") or f"{repository_url}/issues/{number}")
-        results.append(
-            _make_event(
-                source_id,
-                f"timeline:{event_id}",
-                f"timeline_{event_name}",
-                f"{prefix} {_issue_title(issue)} · {event_name}",
-                "；".join(details),
-                event_url,
-                actor,
-                occurred_at,
-                parsed,
-            )
-        )
-    return results
-
-
-async def _collect_api_events(
-    client: httpx.AsyncClient,
-    headers: dict[str, str],
-    source_id: str,
-    owner: str,
-    repository: str,
-    cutoff: datetime,
-    now: datetime,
-) -> tuple[list[ActivityEvent], str]:
-    repository_path = f"repos/{owner}/{repository}"
-    repository_url = f"https://github.com/{owner}/{repository}"
-    repository_data = await _get_object(client, _api_url(repository_path), headers)
-    default_branch = str(repository_data.get("default_branch") or "").strip()
-    if not default_branch:
-        raise GitHubActivityError("GitHub 仓库没有可读取的默认分支。")
-
-    cutoff_iso = _iso_utc(cutoff)
-    issues = await _get_list(
-        client,
-        _api_url(f"{repository_path}/issues"),
-        headers,
-        {
-            "state": "all",
-            "sort": "updated",
-            "direction": "desc",
-            "since": cutoff_iso,
-            "per_page": 100,
-        },
-    )
     events: list[ActivityEvent] = []
-    changed_pull_requests: dict[int, dict[str, object]] = {}
-    recent_issue_numbers: dict[str, dict[str, object]] = {}
-
+    issues = rows if kind == "issues" else []
+    issue_comments = rows if kind == "comments" else []
+    review_comments = rows if kind == "review_comments" else []
+    commits = rows if kind == "commits" else []
     for issue in issues:
         updated_at = str(issue.get("updated_at") or "")
         if not _is_at_or_after(updated_at, cutoff):
@@ -365,28 +298,7 @@ async def _collect_api_events(
         )
         if number is not None:
             recent_issue_numbers[str(number)] = issue
-            if is_pull_request:
-                changed_pull_requests[number] = issue
-            events.extend(
-                await _fetch_timeline(
-                    client,
-                    headers,
-                    owner,
-                    repository,
-                    issue,
-                    source_id,
-                    repository_url,
-                    cutoff,
-                    now,
-                )
-            )
 
-    issue_comments = await _get_list(
-        client,
-        _api_url(f"{repository_path}/issues/comments"),
-        headers,
-        {"since": cutoff_iso, "per_page": 100},
-    )
     for comment in issue_comments:
         updated_at = str(comment.get("updated_at") or comment.get("created_at") or "")
         if not _is_at_or_after(updated_at, cutoff):
@@ -411,12 +323,6 @@ async def _collect_api_events(
             )
         )
 
-    review_comments = await _get_list(
-        client,
-        _api_url(f"{repository_path}/pulls/comments"),
-        headers,
-        {"since": cutoff_iso, "per_page": 100},
-    )
     for comment in review_comments:
         updated_at = str(comment.get("updated_at") or comment.get("created_at") or "")
         if not _is_at_or_after(updated_at, cutoff):
@@ -444,14 +350,9 @@ async def _collect_api_events(
             )
         )
 
-    for number, pull_request in changed_pull_requests.items():
-        reviews = await _get_list(
-            client,
-            _api_url(f"{repository_path}/pulls/{number}/reviews"),
-            headers,
-            {"per_page": 100},
-            allow_missing=True,
-        )
+    if kind == "reviews":
+        pull_request = parent_issue
+        reviews = rows
         for review in reviews:
             submitted_at = str(review.get("submitted_at") or "")
             if not submitted_at or not _is_at_or_after(submitted_at, cutoff):
@@ -472,12 +373,6 @@ async def _collect_api_events(
                 )
             )
 
-    commits = await _get_list(
-        client,
-        _api_url(f"{repository_path}/commits"),
-        headers,
-        {"sha": default_branch, "since": cutoff_iso, "per_page": 100},
-    )
     for commit in commits:
         details = _as_dict(commit.get("commit"))
         author = _as_dict(details.get("author"))
@@ -501,6 +396,112 @@ async def _collect_api_events(
                 now,
             )
         )
+    if kind == "timeline":
+        return _timeline_events(rows, parent_issue, source_id, repository_url, cutoff, now)
+    return events
+
+
+def _timeline_events(
+    timeline: list[dict[str, object]], issue: dict[str, object], source_id: str,
+    repository_url: str, cutoff: datetime, now: datetime,
+) -> list[ActivityEvent]:
+    number = issue["number"]
+    results: list[ActivityEvent] = []
+    pr = isinstance(issue.get("pull_request"), dict)
+    prefix = "PR" if pr else "Issue"
+    for event in timeline:
+        event_name = str(event.get("event") or "activity")
+        # PR 评审已从 reviews 接口采集，避免和 timeline 的 reviewed 事件重复。
+        if event_name in {"commented", "reviewed"}:
+            continue
+        occurred_at = str(event.get("created_at") or "")
+        parsed = _parse_timestamp(occurred_at, now)
+        if not _is_at_or_after(occurred_at, cutoff):
+            continue
+        event_id = str(event.get("id") or f"{number}:{event_name}:{occurred_at}")
+        actor = _actor(event.get("actor")) or _actor(event.get("user"))
+        details: list[str] = []
+        for field in ("label", "milestone", "assignee", "rename", "dismissed_review"):
+            value = event.get(field)
+            if isinstance(value, dict):
+                candidate = value.get("name") or value.get("login") or value.get("to")
+                if candidate:
+                    details.append(f"{field}: {candidate}")
+            elif isinstance(value, str) and value:
+                details.append(f"{field}: {value}")
+        event_url = str(event.get("html_url") or f"{repository_url}/issues/{number}")
+        results.append(
+            _make_event(
+                source_id,
+                f"timeline:{event_id}",
+                f"timeline_{event_name}",
+                f"{prefix} {_issue_title(issue)} · {event_name}",
+                "；".join(details),
+                event_url,
+                actor,
+                occurred_at,
+                parsed,
+            )
+        )
+    return results
+
+
+def _detail_jobs(repository_path: str, issues: dict[str, dict[str, object]]):
+    for number, issue in issues.items():
+        parent = {"number": int(number), "title": issue.get("title")}
+        is_pr = isinstance(issue.get("pull_request"), dict)
+        if is_pr:
+            parent["pull_request"] = {}
+        context = json.dumps(parent, ensure_ascii=False)
+        yield "timeline", _api_url(f"{repository_path}/issues/{number}/timeline") + "?per_page=100", context
+        if is_pr:
+            yield "reviews", _api_url(f"{repository_path}/pulls/{number}/reviews") + "?per_page=100", context
+
+
+async def _collect_api_events(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    source_id: str,
+    owner: str,
+    repository: str,
+    cutoff: datetime,
+    now: datetime,
+    *,
+    initial: bool = False,
+    pending: list[tuple[str, str, str]],
+) -> tuple[list[ActivityEvent], str]:
+    repository_path = f"repos/{owner}/{repository}"
+    repository_url = f"https://github.com/{owner}/{repository}"
+    repository_data = await _get_object(client, _api_url(repository_path), headers)
+    default_branch = str(repository_data.get("default_branch") or "").strip()
+    if not default_branch:
+        raise GitHubActivityError("GitHub 仓库没有可读取的默认分支。")
+
+    cutoff_iso = _iso_utc(cutoff)
+    recent: dict[str, dict[str, object]] = {}
+    events: list[ActivityEvent] = []
+    updated = {"since": cutoff_iso, "per_page": 100, "sort": "updated", "direction": "desc"}
+    for kind, path, params in [
+        ("issues", "issues", {**updated, "state": "all"}),
+        ("comments", "issues/comments", updated),
+        ("review_comments", "pulls/comments", updated),
+        ("commits", "commits", {"sha": default_branch, "since": cutoff_iso, "per_page": 100}),
+    ]:
+        rows = await _get_list(
+            client, _api_url(f"{repository_path}/{path}"), headers, params,
+            first_page_only=initial, continuation=(pending, kind, "{}"),
+        )
+        events.extend(_page_events(kind, rows, source_id, repository_url, cutoff, now, recent, {}))
+
+    for kind, url, context in _detail_jobs(repository_path, recent):
+        if len(recent) > 20:
+            pending.append((kind, url, context))
+            continue
+        rows = await _get_list(
+            client, url, headers, allow_missing=True, first_page_only=True,
+            continuation=(pending, kind, context),
+        )
+        events.extend(_page_events(kind, rows, source_id, repository_url, cutoff, now, recent, json.loads(context)))
     return events, default_branch
 
 
@@ -542,7 +543,7 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
     query_since = (
         cursor_at - timedelta(seconds=5)
         if history_loaded
-        else sync_started - timedelta(days=7)
+        else min(cursor_at, sync_started - timedelta(days=7))
     )
     try:
         token = await asyncio.to_thread(provider_credentials.get_provider_secret, "github")
@@ -550,6 +551,7 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
         logger.warning(f"读取 GitHub 凭据失败，改用公开 API source_id={source_id} error={type(error).__name__}")
         token = None
 
+    pending: list[tuple[str, str, str]] = []
     headers = _headers(token)
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=True) as client:
         events, default_branch = await _collect_api_events(
@@ -560,6 +562,8 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
             repository,
             query_since,
             sync_started,
+            initial=not history_loaded,
+            pending=pending,
         )
 
     if history_loaded:
@@ -595,12 +599,18 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
         False,
         True,
         subscribed_at or None,
+        pending=pending, since_at=_iso_utc(query_since),
     )
+    days = 0 if history_loaded else await _update_history(source_id, owner, repository, sync_started)
+    return inserted, days
+
+
+async def _update_history(source_id, owner, repository, sync_started, changed_days=None):
     historical_days = 0
-    if not history_loaded:
+    if changed_days is None or changed_days:
         generated_at = _iso_utc(_now_utc())
         before_day = (sync_started.astimezone().date() + timedelta(days=1)).isoformat()
-        days = await asyncio.to_thread(
+        days = changed_days or await asyncio.to_thread(
             db.list_github_historical_activity_days,
             source_id,
             before_day,
@@ -614,7 +624,7 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
             if (
                 not day_events
                 or any(not bool(event.get("is_historical")) for event in day_events)
-                or await asyncio.to_thread(
+                or _fingerprint(day_events) == await asyncio.to_thread(
                     db.get_github_activity_digest_fingerprint,
                     source_id,
                     local_day,
@@ -643,4 +653,69 @@ async def collect_github_activity_with_history(source_id: str, source_url: str) 
                 True,
             )
             historical_days += 1
-    return inserted, historical_days
+    return historical_days
+
+async def backfill_one(client: httpx.AsyncClient, headers: dict[str, str]) -> bool:
+    """Consume one persisted page. Return False when idle or throttled."""
+    now = _now_utc()
+    job = await asyncio.to_thread(db.next_github_backfill, int(now.timestamp()))
+    if not job:
+        return False
+    job_id = int(job["id"])
+    source_id = str(job["source_id"])
+    kind, url, context = (str(job[k]) for k in ("kind", "url", "context"))
+    try:
+        owner, repository = _repo_from_source_url(str(job["source_url"]))
+        cutoff = _parse_timestamp(str(job["since_at"]), now)
+        until = _parse_timestamp(str(job["until_at"]), now)
+        rows, response = await _get_json(client, url, headers, allow_missing=kind in {"timeline", "reviews"})
+        if not isinstance(rows, list):
+            raise GitHubActivityError("GitHub 返回的动态列表格式无效。")
+        recent = {}
+        events = _page_events(
+            kind, [r for r in rows if isinstance(r, dict)], source_id,
+            f"https://github.com/{owner}/{repository}", cutoff, until, recent, json.loads(context),
+        )
+        events = [e for e in events if _parse_timestamp(e["occurred_at"], now) <= until]
+        pending = []
+        link = response.links.get("next", {}).get("url")
+        if link:
+            if link == url:
+                raise GitHubActivityError("GitHub 返回重复的分页地址。")
+            pending.append((kind, link, context))
+        pending.extend(_detail_jobs(f"repos/{owner}/{repository}", recent))
+        await asyncio.to_thread(
+            db.save_github_activity_batch, source_id, events, str(job["until_at"]), "", _iso_utc(now),
+            historical_before=str(job["subscribed_at"]), completed_job=job_id,
+            pending=pending, since_at=str(job["since_at"]),
+        )
+        await _update_history(source_id, owner, repository, until, {e["local_day"] for e in events})
+        remaining = response.headers.get("X-RateLimit-Remaining", "")
+        if remaining.isdigit() and int(remaining) <= 10:
+            await asyncio.to_thread(db.delay_github_backfill, job_id, GitHubRateLimit(response).retry_at, True)
+            return False
+        return True
+    except GitHubRateLimit as error:
+        await asyncio.to_thread(db.delay_github_backfill, job_id, error.retry_at, True)
+        return False
+    except Exception as error:
+        delay = min(3600, 60 * 2 ** min(6, int(job["attempts"])))
+        await asyncio.to_thread(db.delay_github_backfill, job_id, int(now.timestamp()) + delay, False)
+        logger.warning(f"GitHub 历史同步稍后重试 job={job_id} error={type(error).__name__}")
+        return False
+
+
+async def run_backfill() -> None:
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if not await asyncio.to_thread(db.next_github_backfill, int(_now_utc().timestamp())):
+                continue
+            token = await asyncio.to_thread(provider_credentials.get_provider_secret, "github")
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=True) as client:
+                for _ in range(3):
+                    if not await backfill_one(client, _headers(token)):
+                        break
+                    await asyncio.sleep(1)
+        except Exception as error:
+            logger.warning(f"GitHub 历史任务等待重试 error={type(error).__name__}")

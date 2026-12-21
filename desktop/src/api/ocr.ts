@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core"
+import { Channel, invoke } from "@tauri-apps/api/core"
 
 import type {
   OcrConfig,
@@ -30,10 +30,6 @@ export async function setOcrConfig(config: OcrConfig): Promise<void> {
 
 export async function startOcrRecognize(payload: OcrRequest): Promise<OcrFlowResult> {
   return invoke<OcrFlowResult>("start_ocr_recognize", { payload })
-}
-
-export async function startOcrTranslate(payload: OcrRequest): Promise<OcrFlowResult> {
-  return invoke<OcrFlowResult>("start_ocr_translate", { payload })
 }
 
 export async function finishScreenSelection(selection: ScreenSelection): Promise<void> {
@@ -106,8 +102,15 @@ export async function runRegionOcr(): Promise<OcrFlowResult> {
   return invoke<OcrFlowResult>("run_region_ocr")
 }
 
-export async function runRegionTranslate(): Promise<OcrFlowResult> {
-  return invoke<OcrFlowResult>("run_region_translate")
+export function regionFrameKey(): Promise<string> {
+  return invoke<string>("region_frame_key")
+}
+
+export async function runRegionTranslate(manga = false, expected?: string, vision = false,
+  preview?: (page: OcrFlowResult) => void, context: [string, string][] = []): Promise<OcrFlowResult> {
+  const updates = new Channel<OcrFlowResult>()
+  if (preview) updates.onmessage = preview
+  return invoke<OcrFlowResult>("run_region_translate", { manga, expected, vision, updates, context })
 }
 
 export async function runRegionMonitorOcr(): Promise<OcrFlowResult> {

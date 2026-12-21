@@ -29,16 +29,22 @@ async def index_saved_note(req: SaveRequest, result: SaveResult) -> None:
         mode=req.mode or "link",
         include_frontmatter=True,
     )
+    # 同一笔记可追加多篇收藏。仅索引本次提交，保留旧条目及原笔记定位信息。
+    adapter = storage.get_note_adapter()
+    entry_key = None
+    if req.target_doc or (adapter and adapter.provider == "local"):
+        entry_key = db.sha1_text("\n".join([result.note_id or "", req.url, req.mode, req.content or ""]))
     try:
-        await index_document(
-            config=config,
+        from services.knowledge.background import enqueue_saved
+        import asyncio
+        await asyncio.to_thread(enqueue_saved, dict(
             source_type="tabkeep_note",
             title=req.title,
             content=content,
             url=req.url,
             note_id=result.note_id,
-        )
-        topics.rebuild_topics()
+            entry_key=entry_key,
+        ))
     except Exception as exc:
         logger.warning(f"知识库索引收藏失败: {type(exc).__name__}: {exc}")
 
@@ -117,7 +123,18 @@ async def index_document(
     url: str | None = None,
     path: str | None = None,
     note_id: str | None = None,
+    entry_key: str | None = None,
 ) -> tuple[db.IndexResult, str | None]:
+    result, chunks, graph_error = index_local(
+        source_type=source_type, title=title, content=content, url=url, path=path,
+        note_id=note_id, entry_key=entry_key)
+    return await index_vectors(config, result, chunks, graph_error)
+
+
+def index_local(*, source_type: str, title: str, content: str,
+                url: str | None = None, path: str | None = None,
+                note_id: str | None = None, entry_key: str | None = None
+                ) -> tuple[db.IndexResult, list[db.IndexedChunk], str | None]:
     normalized = normalize_text(content)
     result, chunks = db.upsert_document(
         source_type=source_type,
@@ -126,9 +143,10 @@ async def index_document(
         url=url,
         path=path,
         note_id=note_id,
+        entry_key=entry_key,
     )
     if not result.indexed and result.embedding_status == "ready":
-        return result, None
+        return result, [], None
 
     graph_error = None
     if result.indexed:
@@ -147,6 +165,12 @@ async def index_document(
             db.mark_document_error(result.document_id, graph_error)
             logger.warning(graph_error)
 
+    return result, chunks, graph_error
+
+
+async def index_vectors(config: KnowledgeConfig, result: db.IndexResult,
+                        chunks: list[db.IndexedChunk], graph_error: str | None
+                        ) -> tuple[db.IndexResult, str | None]:
     if not chunks or not embedding_config_ready(config.embedding):
         return result, graph_error
 

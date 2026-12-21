@@ -70,6 +70,12 @@ class TopicSearchTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(rows[0]["id"], "item-1")
 
+        storage._state.update(apiToken="local-search-test")
+        response = TestClient(app).post("/news/local-search", json={"q": "推荐算法"},
+                                        headers={"X-TabKeep-Token": "local-search-test"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["url"] for item in response.json()], ["https://example.test/post/1"])
+
         rows, total = db.search_items("100%", None, 20, 0)
         self.assertEqual(total, 1)
         self.assertEqual(rows[0]["id"], "item-2")
@@ -83,7 +89,7 @@ class TopicSearchTests(unittest.TestCase):
             "2026-10-29T08:00:00Z",
         )
 
-        async def anonymous_result(provider: str, _query: str, _page: int) -> topic_search.ProviderResult:
+        async def anonymous_result(provider: str, _query: str, _page: int, request_id: str | None = None) -> topic_search.ProviderResult:
             if provider == "tieba":
                 return topic_search.ProviderResult(
                     [{
@@ -115,15 +121,230 @@ class TopicSearchTests(unittest.TestCase):
         states = {state["provider"]: state for state in result["states"]}
         self.assertEqual(states["tieba"]["state"], "success")
         self.assertEqual(states["zhihu"]["state"], "timeout")
-        self.assertEqual(states["xiaoheihe"]["state"], "unsupported")
+        self.assertEqual(states["xiaoheihe"]["state"], "empty")
         self.assertEqual(states["weibo"]["state"], "empty")
 
     def test_auth_search_preference_defaults_off_and_is_persisted_separately(self) -> None:
-        self.assertEqual(storage.get_news_search_preferences(), {"zhihu": False, "weibo": False})
+        self.assertEqual(storage.get_news_search_preferences(), dict.fromkeys(("tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"), False))
         preferences = storage.set_news_search_preference("zhihu", True)
         self.assertTrue(preferences["zhihu"])
         self.assertFalse(preferences["weibo"])
         self.assertTrue(storage.CONFIG_FILE.is_file())
+
+    def test_only_saved_records_are_unverified_until_checked(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        for provider in topic_search.AUTH_PROVIDERS:
+            with self.subTest(provider=provider):
+                sessions._save_login(provider)
+                restarted = topic_search.TopicSearchBrowser()
+                state = asyncio.run(restarted.check_login(provider))
+                self.assertFalse(state["connected"])
+                self.assertEqual(state["state"], "unverified")
+                self.assertIsNone(restarted._playwright)
+
+    def test_qr_login_requires_working_local_browser_before_scanning(self) -> None:
+        for provider in ("tieba", "weibo"):
+            with self.subTest(provider=provider):
+                sessions = topic_search.TopicSearchBrowser()
+                sessions._save_login(provider)
+                with (
+                    patch.object(sessions, "_profile_page", side_effect=NotImplementedError()),
+                    patch.object(topic_search.qr_auth, "start") as start_qr,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "重启 TabKeep 后端"):
+                        asyncio.run(sessions.start_login(provider))
+                    start_qr.assert_not_called()
+                    status = asyncio.run(sessions.check_login(provider, reconnect=True))
+                self.assertEqual(status["state"], "unavailable")
+                self.assertIn("重启 TabKeep 后端", status["message"])
+                self.assertTrue(sessions._has_saved_login(provider))
+
+    def test_recheck_distinguishes_offline_from_signed_out(self) -> None:
+        provider = "zhihu"
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login(provider)
+        storage.set_news_search_preference(provider, True)
+        with patch.object(topic_search.topic_extension, "request", side_effect=RuntimeError("offline")):
+            result = asyncio.run(sessions.check_login(provider, reconnect=True))
+        self.assertEqual(result["state"], "unavailable")
+        self.assertFalse(result["connected"])
+        self.assertTrue(sessions._has_saved_login(provider))
+        with patch.object(topic_search.topic_extension, "request", side_effect=[
+            {"state": "connected"}, {"state": "signedOut"},
+        ]):
+            sessions._save_login(provider, "edge1")
+            self.assertTrue(asyncio.run(sessions.check_login(provider, reconnect=True))["connected"])
+            self.assertEqual(asyncio.run(sessions.check_login(provider, reconnect=True))["state"], "login_required")
+        self.assertFalse(sessions._has_saved_login(provider))
+        self.assertTrue(storage.get_news_search_preferences()[provider])
+        self.assertEqual(asyncio.run(sessions.disconnect(provider))["state"], "disconnected")
+        self.assertFalse(storage.get_news_search_preferences()[provider])
+
+    def test_video_session_is_limited_to_requested_platform(self) -> None:
+        rows = topic_search.topic_extension.items("bilibili", {"items": [
+            {"title": "测试", "url": "https://www.bilibili.com/video/BV123"},
+            {"title": "错误平台", "url": "https://www.douyin.com/video/123"},
+            {"title": "假域名", "url": "https://www.bilibili.com.example.org/video/BV123"},
+        ]})
+        self.assertEqual([row["providerId"] for row in rows], ["BV123"])
+
+    def test_extension_cancel_does_not_connect(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        with (
+            patch.object(topic_search.topic_extension, "select_client", return_value="edge1"),
+            patch.object(topic_search.topic_extension, "request", return_value={"state":"pending", "tabId":42}) as send,
+        ):
+            asyncio.run(sessions.start_login("zhihu", "edge"))
+            asyncio.run(sessions.cancel_login("zhihu"))
+            self.assertFalse(asyncio.run(sessions.complete_login("zhihu"))["connected"])
+            send.assert_awaited_once_with("edge1", "zhihu", "start")
+
+    def test_user_id_alone_or_expired_cookie_cannot_confirm_login(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        for provider, name in [("bilibili", "DedeUserID"), ("kuaishou", "userId"), ("weibo", "SSOLoginState")]:
+            with self.subTest(provider=provider):
+                context = AsyncMock()
+                domain = topic_search._LOGIN_COOKIE_DOMAINS[provider][0]
+                primary = next(iter(topic_search._LOGIN_COOKIE_NAMES[provider]))
+                context.cookies.return_value = [
+                    {"name": name, "domain": domain, "value": "fixture"},
+                    {"name": primary, "domain": domain, "value": "fixture", "expires": 1},
+                ]
+                with self.assertRaises(topic_search._LoginExpired):
+                    asyncio.run(sessions._checked_cookies(provider, context))
+
+    def test_video_login_required_expires_all_three_and_reports_anonymous_results(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        for provider in topic_search.VIDEO_PROVIDERS:
+            sessions._save_login(provider)
+            storage.set_news_search_preference(provider, True)
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request", return_value={"state": "signedOut"}),
+            patch.object(topic_search, "_anonymous_search", side_effect=lambda *args: topic_search.ProviderResult([], "empty")),
+        ):
+            response = asyncio.run(topic_search.search_topics("测试", sorted(topic_search.VIDEO_PROVIDERS), "all", None))
+        for state in response["states"]:
+            if state["provider"] in topic_search.VIDEO_PROVIDERS:
+                self.assertEqual(state["state"], "auth_expired_fallback")
+                self.assertFalse(state["connected"])
+                self.assertFalse(state["useAuthenticated"])
+                self.assertEqual(sessions.status(state["provider"])["state"], "login_required")
+
+    def test_browser_failure_preserves_anonymous_success_and_saved_login(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("zhihu")
+        storage.set_news_search_preference("zhihu", True)
+        fallback = topic_search.ProviderResult([{"providerId": "1", "title": "测试"}], "success")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(sessions, "authenticated_page", side_effect=RuntimeError("offline")),
+            patch.object(topic_search, "_anonymous_search", return_value=fallback),
+        ):
+            response = asyncio.run(topic_search.search_topics("测试", ["zhihu"], "all", None))
+        state = response["states"][0]
+        self.assertEqual(state["state"], "success")
+        self.assertEqual(len(response["items"]), 1)
+        self.assertFalse(state["useAuthenticated"])
+        self.assertFalse(state["connected"])
+        self.assertEqual(sessions.status("zhihu")["state"], "unavailable")
+        self.assertTrue(sessions._has_saved_login("zhihu"))
+
+    def test_video_search_keeps_query_parameters_only_for_navigation(self):
+        from urllib.parse import parse_qs, urlsplit
+        from services.news.video_topic_search import _search_target, _safe_search_url
+
+        for provider, params in (
+            ("bilibili", {"keyword": ["BLG & 比赛"], "page": ["2"]}),
+            ("kuaishou", {"searchKey": ["BLG & 比赛"]}),
+            ("douyin", {"type": ["video"]}),
+        ):
+            url = _search_target(provider, "BLG & 比赛", 2)
+            self.assertEqual(parse_qs(urlsplit(url).query), params)
+            self.assertNotIn("?", _safe_search_url(provider, url))
+
+    def test_bilibili_public_preview_ranks_root_comments_and_logs_scan_count(self):
+        from services.news import video_topic_search as video
+
+        page = AsyncMock()
+        page.url = "https://www.bilibili.com/video/BV11fG1zXEAh"
+        page.goto.return_value = SimpleNamespace(status=200)
+        context = AsyncMock()
+        context.new_page.return_value = page
+        replies = [{"rpid": i + 1, "content": {"message": str(i)}, "like": i} for i in range(13)]
+        replies[0]["replies"] = [{"rpid": 99, "like": 1000, "content": {"message": "nested"}}]
+        with (
+            patch.object(video, "_page_body", return_value=""),
+            patch.object(video, "_bilibili_api_json", side_effect=[
+                (200, {"data": {"aid": 123}}), (200, {"data": {"replies": replies}}),
+            ]),
+            patch.object(video, "log_topic_search_diagnostic") as log,
+        ):
+            rows = asyncio.run(video.collect_video_comments("bilibili", {"url": page.url}, context))
+            self.assertEqual([row["likeCount"] for row in rows], list(range(12, 2, -1)))
+            self.assertEqual(log.call_args.kwargs["scanned_comment_count"], 13)
+
+    def test_legacy_bilibili_extension_discards_navigation_and_uses_public_results(self):
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("bilibili", "edge1")
+        legacy = {"state": "connected", "items": [
+            {"title": "高级弹幕", "url": "https://www.bilibili.com/video/BV1Xx411c7cH/"},
+        ]}
+        public = topic_search.ProviderResult([{"title": "BLG"}], "success", "")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request", return_value=legacy),
+            patch.object(topic_search, "_anonymous_search", return_value=public) as search,
+        ):
+            result = asyncio.run(topic_search._search_provider("bilibili", "blg", 1, True))
+            search.assert_awaited_once_with("bilibili", "blg", 1, None)
+            self.assertEqual(result.items, [{"title": "BLG"}])
+            self.assertFalse(result.use_authenticated)
+            self.assertIn("扩展尚未更新", result.message)
+            self.assertTrue(sessions._has_saved_login("bilibili"))
+
+    def test_relogin_rechecks_new_session_before_account_search(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        storage.set_news_search_preference("bilibili", True)
+        asyncio.run(sessions.expire("bilibili"))
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "select_client", return_value="edge1"),
+            patch.object(topic_search.topic_extension, "request", side_effect=[
+                {"state":"pending", "tabId":42}, {"state":"connected"},
+                {"state":"connected", "videoCardsVersion":1, "items":[{"url":"https://www.bilibili.com/video/BV123", "title":"测试"}]},
+            ]) as send,
+        ):
+            self.assertEqual(asyncio.run(sessions.start_login("bilibili", "edge"))["state"], "connecting")
+            self.assertTrue(asyncio.run(sessions.complete_login("bilibili"))["connected"])
+            result = asyncio.run(topic_search._search_provider("bilibili", "测试", 1, True))
+            self.assertTrue(result.use_authenticated)
+            self.assertEqual(result.items[0]["providerId"], "BV123")
+            send.assert_awaited_with("edge1", "bilibili", "search", query="测试", page=1)
+            self.assertIsNone(sessions._playwright)
+
+    def test_platform_restriction_does_not_expire_login_or_retry_anonymously(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request", return_value={"state":"verify"}),
+            patch.object(topic_search, "_anonymous_search") as anonymous,
+        ):
+            result = asyncio.run(topic_search._search_provider("douyin", "测试", 1, True))
+        self.assertEqual(result.state, "error")
+        self.assertTrue(sessions._has_saved_login("douyin"))
+        anonymous.assert_not_called()
+
+    def test_explicit_recheck_requires_news_access_and_does_not_cache(self) -> None:
+        storage._state["apiToken"] = "topic-search-test-token"
+        path = "/news/topic-search/auth/weibo/check"
+        with TestClient(app) as client:
+            self.assertEqual(client.post(path).status_code, 401)
+            response = client.post(path, headers={"X-TabKeep-Token": "topic-search-test-token"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json()["state"], "disconnected")
 
     def test_unselected_authentication_never_opens_the_saved_browser_profile(self) -> None:
         anonymous = topic_search.ProviderResult([], "empty", "匿名搜索无结果")
@@ -136,7 +357,7 @@ class TopicSearchTests(unittest.TestCase):
 
         self.assertEqual(result.state, "empty")
         self.assertTrue(result.connected)
-        anonymous_search.assert_awaited_once_with("zhihu", "主题", 1)
+        anonymous_search.assert_awaited_once_with("zhihu", "主题", 1, None)
         authenticated_page.assert_not_awaited()
 
     def test_topic_search_api_requires_news_auth_and_marks_response_no_store(self) -> None:
@@ -266,7 +487,7 @@ class TopicSearchTests(unittest.TestCase):
     def test_load_more_advances_tieba_and_does_not_repeat_exhausted_providers(self) -> None:
         calls: list[tuple[str, int]] = []
 
-        async def page_result(provider: str, _query: str, page: int) -> topic_search.ProviderResult:
+        async def page_result(provider: str, _query: str, page: int, request_id: str | None = None) -> topic_search.ProviderResult:
             calls.append((provider, page))
             if provider == "tieba" and page == 1:
                 items = [{

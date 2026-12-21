@@ -9,7 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from main import app
-from services import tab_groups
+from services import storage, tab_groups
 from tests.helpers import IsolatedBackendState
 
 
@@ -18,10 +18,9 @@ class TabGroupsApiTestCase(unittest.TestCase):
         self.workspace = IsolatedBackendState(f"tab-groups-{self._testMethodName}")
         self.workspace.setup()
         self.client = TestClient(app)
-        self.token = "tab-groups-test-token"
+        storage.bootstrap_local_service()
+        self.token = storage.get_api_token()
         self.headers = {"X-TabKeep-Token": self.token}
-        configured = self.client.post("/config/sync", json={"apiToken": self.token})
-        self.assertEqual(configured.status_code, 200, configured.text)
 
     def tearDown(self) -> None:
         self.client.close()
@@ -172,8 +171,8 @@ class TabGroupsApiTestCase(unittest.TestCase):
         unsupported_group = self.group_snapshot(
             tabs=[
                 {
-                    "url": "chrome://settings",
-                    "title": "浏览器设置",
+                    "url": "chrome://extensions",
+                    "title": "扩展管理",
                     "index": 2,
                 }
             ]
@@ -190,7 +189,18 @@ class TabGroupsApiTestCase(unittest.TestCase):
         self.assertTrue(archive["isOpen"])
         self.assertEqual(archive["tabs"][0]["url"], "https://example.test/one")
 
-    def test_new_group_does_not_reuse_a_closed_archive_with_the_same_fingerprint(self) -> None:
+    def test_settings_and_same_name_local_file_remain_recoverable(self) -> None:
+        urls = ["chrome://settings", "file:///C:/test.pdf"]
+        groups = [self.group_snapshot(native_group_id=i, tabs=[{"url": url, "title": "测试", "index": i}])
+                  for i, url in enumerate(urls, 1)]
+        for batch in (groups, []):
+            self.client.post("/tab-groups/snapshot", json=self.snapshot_payload(groups=batch),
+                             headers=self.headers).raise_for_status()
+        items = self.client.get("/tab-groups", headers=self.headers).json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertCountEqual([g["tabs"][0]["url"] for g in [items[0], *items[0]["variants"]]], urls)
+
+    def test_new_group_reuses_a_closed_archive_with_the_same_fingerprint(self) -> None:
         first = self.client.post(
             "/tab-groups/snapshot",
             json=self.snapshot_payload(),
@@ -214,8 +224,8 @@ class TabGroupsApiTestCase(unittest.TestCase):
         )
         self.assertEqual(second.status_code, 200, second.text)
         second_archive_id = second.json()["assignments"][0]["archiveId"]
-        self.assertNotEqual(first_archive_id, second_archive_id)
-        self.assertEqual(len(self.client.get("/tab-groups", headers=self.headers).json()["items"]), 2)
+        self.assertEqual(first_archive_id, second_archive_id)
+        self.assertEqual(len(self.client.get("/tab-groups", headers=self.headers).json()["items"]), 1)
 
     def test_open_group_is_reassociated_after_browser_session_restart(self) -> None:
         first = self.client.post(
@@ -323,6 +333,42 @@ class TabGroupsApiTestCase(unittest.TestCase):
     def test_snapshot_endpoint_requires_local_api_token(self) -> None:
         response = self.client.post("/tab-groups/snapshot", json=self.snapshot_payload())
         self.assertEqual(response.status_code, 401)
+
+    def test_live_tabs_isolated_by_connection(self) -> None:
+        def connect(name: str) -> dict[str, str]:
+            return {"type": "authenticate", "token": self.token, "browserInstanceId": name,
+                    "browser": "chrome", "browserSessionId": "current"}
+
+        def push(name: str, titles: list[str], session: str = "current") -> int:
+            return self.client.post("/tabs/", headers=self.headers,
+                                    params={"instance": name, "session": session},
+                                    json=[{"id": i, "title": t, "url": "https://example.org/"}
+                                          for i, t in enumerate(titles)]).status_code
+
+        def titles() -> list[str]:
+            return [t["title"] for t in self.client.get("/tabs/", headers=self.headers).json()]
+
+        with self.client.websocket_connect("/tab-groups/bridge?browserInstanceId=profile-a") as a:
+            a.send_json(connect("profile-a"))
+            self.assertEqual(a.receive_json()["type"], "connected")
+            self.assertEqual(push("profile-a", ["A", "B"]), 200)
+            with self.client.websocket_connect("/tab-groups/bridge?browserInstanceId=profile-b") as b:
+                b.send_json(connect("profile-b"))
+                self.assertEqual(b.receive_json()["type"], "connected")
+                a.send_json({"type": "ready"})
+                b.send_json({"type": "ready"})
+                self.assertEqual(push("profile-b", ["C"]), 200)
+                self.assertEqual(titles(), ["A", "B", "C"])
+                opened = self.client.get("/tab-groups/open-tabs", headers=self.headers).json()
+                self.assertEqual([(t["client"], t["title"]) for t in opened],
+                                 [("profile-a", "A"), ("profile-a", "B"), ("profile-b", "C")])
+                self.assertEqual(push("profile-a", [], "old"), 409)
+                self.assertEqual(push("profile-a", ["D"]), 200)
+                self.assertEqual(titles(), ["D", "C"])
+            self.assertEqual(titles(), ["D"])
+            self.assertEqual(push("profile-b", ["E"]), 409)
+            self.assertEqual(push("profile-a", []), 200)
+            self.assertEqual(titles(), [])
 
     def test_empty_archive_list_reports_connected_browser_status(self) -> None:
         with self.client.websocket_connect("/tab-groups/bridge?browserInstanceId=chrome-profile-a") as ws:
@@ -776,7 +822,10 @@ class TabGroupsApiTestCase(unittest.TestCase):
         self.assertEqual(len(assignments), 2)
         self.assertTrue(all(not assignment["suppressed"] for assignment in assignments))
         self.assertNotEqual(assignments[0]["archiveId"], assignments[1]["archiveId"])
-        self.assertEqual(len(self.client.get("/tab-groups", headers=self.headers).json()["items"]), 2)
+        items = self.client.get("/tab-groups", headers=self.headers).json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items[0]["variants"]), 1)
+        self.assertEqual({items[0]["id"], items[0]["variants"][0]["id"]}, {a["archiveId"] for a in assignments})
 
 
 if __name__ == "__main__":
