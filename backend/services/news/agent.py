@@ -59,7 +59,10 @@ async def _process_item(task: dict[str, object], config: ModelConfig) -> dict[st
     content = str(payload.get("content") or "")
     url = str(payload.get("url") or "")
     content_for_prompt = content[:30000]
-    source_name = "GitHub Release" if source_type == "github" else "Civitai 模型版本更新"
+    source_name = {
+        "github": "GitHub Release", "civitai": "Civitai 模型版本更新",
+        "huggingface": "Hugging Face 仓库动态", "steam": "Steam 游戏公告与价格变化",
+    }.get(source_type, "订阅动态")
     messages = [
         {
             "role": "system",

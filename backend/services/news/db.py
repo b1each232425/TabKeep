@@ -14,6 +14,7 @@ from services import history_archive, storage
 from services.news.tieba import parse_forum_name
 from services.news.url_utils import canonicalize_url
 
+TRACKED_TYPES = ("github", "civitai", "huggingface", "steam")
 NEWS_AGENT_PIPELINE_VERSION = "news-enrichment-v1"
 
 
@@ -544,7 +545,7 @@ def init_db() -> None:
                 SELECT i.id, i.source_id, i.title, i.content, i.url, s.source_type
                 FROM news_items AS i
                 JOIN news_sources AS s ON s.id = i.source_id
-                WHERE s.source_type IN ('github', 'civitai')
+                WHERE s.source_type IN ('github', 'civitai', 'huggingface', 'steam')
                     AND i.dedupe_key NOT LIKE 'github-digest:%'
                 """
             ).fetchall()
@@ -1053,7 +1054,7 @@ def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
             FROM news_items AS i
             JOIN news_sources AS s ON s.id = i.source_id
             WHERE i.source_id IN ({placeholders})
-                AND s.source_type IN ('github', 'civitai')
+                AND s.source_type IN ('github', 'civitai', 'huggingface', 'steam')
                 AND i.is_historical = 0
                 AND i.dedupe_key NOT LIKE 'github-digest:%'
             """,
@@ -1817,10 +1818,10 @@ def list_due_source_ids(cutoff: str, daily_cutoff: str | None = None) -> list[st
                 SELECT id FROM news_sources
                 WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor'
                     AND (
-                        (source_type IN ('github', 'civitai')
+                        (source_type IN ('github', 'civitai', 'huggingface', 'steam')
                             AND (last_checked_at IS NULL OR last_checked_at <= ?))
                         OR
-                        (source_type NOT IN ('github', 'civitai')
+                        (source_type NOT IN ('github', 'civitai', 'huggingface', 'steam')
                             AND (last_checked_at IS NULL OR last_checked_at <= ?))
                     )
                 ORDER BY created_at
@@ -2132,7 +2133,7 @@ def list_items(
         )
         rows = connection.execute(
             f"""
-            SELECT i.*, s.title AS source_title, s.icon_asset AS source_icon_asset,
+            SELECT i.*, s.source_type, s.title AS source_title, s.icon_asset AS source_icon_asset,
                    t.translated_title, t.translated_content,
                    CASE WHEN i.dedupe_key = 'github-digest:repository' THEN 1 ELSE 0 END
                        AS github_activity_repository_digest,
@@ -2193,7 +2194,7 @@ def search_items(
         )
         rows = connection.execute(
             f"""
-            SELECT i.*, s.title AS source_title, s.icon_asset AS source_icon_asset,
+            SELECT i.*, s.source_type, s.title AS source_title, s.icon_asset AS source_icon_asset,
                    t.translated_title, t.translated_content
             FROM news_items AS i
             JOIN news_sources AS s ON s.id = i.source_id
@@ -2212,8 +2213,9 @@ def list_recommendation_candidates(
     source_types: list[str] | None = None,
 ) -> list[dict[str, object]]:
     """读取启用订阅源的资讯，供本地推荐排序使用。"""
-    where_sql = f"WHERE s.is_active = 1 AND s.source_type <> 'web_monitor' AND {_visible_item_predicate()}"
-    params: list[object] = []
+    params: list[object] = ["web_monitor", *TRACKED_TYPES]
+    excluded = ", ".join("?" for _ in params)
+    where_sql = f"WHERE s.is_active = 1 AND s.source_type NOT IN ({excluded}) AND {_visible_item_predicate()}"
     if source_id:
         where_sql += " AND i.source_id = ?"
         params.append(source_id)
@@ -2224,7 +2226,7 @@ def list_recommendation_candidates(
     with connect() as connection:
         rows = connection.execute(
             f"""
-            SELECT i.*, s.title AS source_title, s.icon_asset AS source_icon_asset,
+            SELECT i.*, s.source_type, s.title AS source_title, s.icon_asset AS source_icon_asset,
                    t.translated_title, t.translated_content,
                    CASE WHEN i.dedupe_key = 'github-digest:repository' THEN 1 ELSE 0 END
                        AS github_activity_repository_digest,
@@ -2423,7 +2425,7 @@ def list_reading_history(limit: int, offset: int) -> tuple[list[dict[str, object
         )
         rows = connection.execute(
             f"""
-            SELECT i.*, s.title AS source_title, s.icon_asset AS source_icon_asset,
+            SELECT i.*, s.source_type, s.title AS source_title, s.icon_asset AS source_icon_asset,
                    t.translated_title, t.translated_content,
                    CASE WHEN i.dedupe_key = 'github-digest:repository' THEN 1 ELSE 0 END
                        AS github_activity_repository_digest,

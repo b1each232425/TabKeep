@@ -154,7 +154,7 @@ class DailyTests(unittest.TestCase):
                 await finish.wait()
                 return '{"insights":[]}'
 
-            with patch.object(daily, "chat_completion", side_effect=wait_for_model) as model:
+            with patch.object(daily, "chat_completion", new_callable=AsyncMock, side_effect=wait_for_model) as model:
                 running = asyncio.create_task(daily_archive.publish(self.before, automatic=True))
                 await asyncio.wait_for(started.wait(), 10)
                 self.assertTrue(daily_archive.read(self.before).generating)

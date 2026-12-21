@@ -3,6 +3,19 @@
   "bundle": {
     "externalBin": [
       "binaries/tabkeep-backend"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "template": "installer/installer.nsi",
+        "languages": [
+          "SimpChinese"
+        ],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "uninstallerHeaderImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp"
+      }
+    }
   }
 }

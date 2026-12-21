@@ -1,7 +1,7 @@
 {
   "name": "extension",
   "displayName": "TabKeep",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "整理标签页、归档分组和稍后再看，连接 TabKeep 桌面端管理本机资料。",
   "author": "ywxx252324",
   "scripts": {

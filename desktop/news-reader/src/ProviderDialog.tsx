@@ -40,6 +40,7 @@ import {
 import type { NewsSource } from "../../src/types"
 
 interface ProviderDialogProps {
+  initialPlatform?: "github" | "civitai"
   open: boolean
   onClose: () => void
   onSubscribed: (sources: NewsSource[], newItems: number, notice: string) => void
@@ -49,7 +50,7 @@ function isPending(login: XiaoheiheLogin | null): boolean {
   return login?.state === "waiting_scan" || login?.state === "scanned_waiting_confirmation"
 }
 
-export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogProps) {
+export function ProviderDialog({ initialPlatform, open, onClose, onSubscribed }: ProviderDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const openRef = useRef(open)
   const viewRef = useRef<"providers" | "xiaoheihe" | "github" | "civitai">("providers")
@@ -87,7 +88,11 @@ export function ProviderDialog({ open, onClose, onSubscribed }: ProviderDialogPr
     openRef.current = open
     const dialog = dialogRef.current
     if (!dialog) return
-    if (open && !dialog.open) dialog.showModal()
+    if (open && !dialog.open) {
+      if (initialPlatform === "github") openGithub()
+      if (initialPlatform === "civitai") openCivitai()
+      dialog.showModal()
+    }
     if (!open && dialog.open) dialog.close()
   }, [open])
 

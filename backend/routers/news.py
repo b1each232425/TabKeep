@@ -80,7 +80,7 @@ from schemas.news import (
 )
 from services import storage
 from services.auth import is_auth_disabled, require_api_token
-from services.news import browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
+from services.news import tracking, browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
 from services.news.tieba import parse_forum_name
 from services.news.web_auth import NEWS_SESSION_COOKIE, is_valid_session_exchange_origin, require_news_access
 from services.news import automation, clusters, daily, daily_archive, monitors, web_sessions
@@ -1247,6 +1247,17 @@ def get_asset(file_name: str) -> FileResponse:
     )
 
 
+@router.get("/tracking/search", dependencies=[Depends(require_news_access)])
+async def search_tracking(platform: Literal["steam", "huggingface"],
+                          q: str = Query(min_length=1, max_length=100)):
+    if not q.strip():
+        raise HTTPException(422, "请输入搜索词。")
+    try:
+        return await tracking.search(platform, q.strip(), collector._read_response_content)
+    except Exception as exc:
+        raise HTTPException(502, "平台搜索暂时不可用，请稍后重试或直接粘贴链接。") from exc
+
+
 @router.post(
     "/sources",
     response_model=NewsSourceMutationResponse,
@@ -1256,6 +1267,7 @@ def get_asset(file_name: str) -> FileResponse:
 )
 async def create_source(request: NewsSourceCreateRequest) -> NewsSourceMutationResponse:
     try:
+        tracked = tracking.subscription(request.url)
         forum_name = parse_forum_name(request.url)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -1275,6 +1287,8 @@ async def create_source(request: NewsSourceCreateRequest) -> NewsSourceMutationR
             raise HTTPException(status_code=422, detail=str(error)) from error
     else:
         source_url = request.url
+    if tracked:
+        source_type, source_url, _ = tracked
     existing = await asyncio.to_thread(db.get_source_by_url, source_url)
     if existing and bool(existing["is_active"]) and not bool(existing.get("is_deleted")):
         raise HTTPException(status_code=409, detail="这个订阅地址已经添加")
@@ -1283,11 +1297,14 @@ async def create_source(request: NewsSourceCreateRequest) -> NewsSourceMutationR
         source_id = str(existing["id"])
         added_subscription = True
         await asyncio.to_thread(db.restore_source_subscription, source_id)
+        if tracked and existing["source_type"] != source_type:
+            await asyncio.to_thread(db.set_source_type, source_id, source_type)
     else:
         source_id = uuid.uuid4().hex
         added_subscription = True
         source_title = (
-            forum_name
+            (tracked[2] if tracked else None)
+            or forum_name
             or (
                 xiaoheihe.source_title(request.xiaoheiheSection, request.xiaoheihePlatform)
                 if source_type == "xiaoheihe"
@@ -1363,7 +1380,7 @@ async def refresh_source(source_id: str) -> NewsSourceMutationResponse:
     summary="立即刷新所有启用的订阅源",
 )
 async def refresh_all_sources(
-    source_types: list[Literal["github", "civitai"]] | None = Query(default=None, alias="sourceType"),
+    source_types: list[Literal["github", "civitai", "huggingface", "steam"]] | None = Query(default=None, alias="sourceType"),
 ) -> NewsRefreshAllResponse:
     sources = await asyncio.to_thread(db.list_sources)
     selected_types = set(source_types) if source_types is not None else None
@@ -1403,7 +1420,7 @@ def local_search(q: str = Body(embed=True, max_length=120)):
 )
 async def list_items(
     source_id: str | None = Query(default=None, alias="sourceId"),
-    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "web_monitor"]] | None = Query(
+    source_types: list[Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "huggingface", "steam", "web_monitor"]] | None = Query(
         default=None,
         alias="sourceType",
     ),
@@ -1431,6 +1448,7 @@ async def list_items(
         NewsItem(
             id=str(row["id"]),
             sourceId=str(row["source_id"]),
+            sourceType=row.get("source_type"),
             sourceTitle=str(row["source_title"]),
             title=str(row["title"]),
             translatedTitle=(
@@ -1515,6 +1533,7 @@ def list_reading_history(
         NewsReadingHistoryItem(
             id=str(row["id"]),
             sourceId=str(row["source_id"]),
+            sourceType=row.get("source_type"),
             sourceTitle=str(row["source_title"]),
             title=str(row["title"]),
             translatedTitle=(

@@ -597,3 +597,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+.tracking-search { overflow-y: auto; }
+.tracking-results { margin-top: 16px; }
+.tracking-results > div { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid #e7eef5; }
+.tracking-results img { width: min(22%, 116px); border-radius: 5px; }
+.tracking-results > div > div { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.tracking-results small { display: block; margin-top: 4px; color: #59718b; }
+.tracking-results button, .tracking-options button { min-height: 32px; font-size: 13px; }
+.tracking-options { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 22px 0; }
+.reader-empty .reader-button { margin-top: 16px; }
+.reader-provider-row .track-add { width: 21px; margin: 0; }

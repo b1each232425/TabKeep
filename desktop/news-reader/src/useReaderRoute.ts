@@ -1,15 +1,18 @@
+import { trackedTypes, isTracked } from "./tracking"
 import { useCallback, useEffect, useState } from "react"
 import type { NewsSource } from "../../src/types"
 
 export type NewsCollectionId = "all" | "frontier" | "forums" | "feeds" | NewsSource["sourceType"]
 export const NEWS_COLLECTION_SOURCE_TYPES: Record<NewsCollectionId, NewsSource["sourceType"][] | null> = {
   all: null,
-  frontier: ["github", "civitai"],
+  frontier: trackedTypes,
   forums: ["tieba", "xiaoheihe"],
   feeds: ["rss"],
   web_monitor: ["web_monitor"],
   github: ["github"],
   civitai: ["civitai"],
+  huggingface: ["huggingface"],
+  steam: ["steam"],
   tieba: ["tieba"],
   xiaoheihe: ["xiaoheihe"],
   rss: ["rss"],
@@ -22,6 +25,10 @@ type ReaderRoute = {
   source: string | null
   mode: FeedMode
   stopped?: boolean
+}
+
+export function supportsRecommendations(collection: NewsCollectionId) {
+  return collection !== "web_monitor" && collection !== "frontier" && !isTracked(collection)
 }
 
 function readRoute(): ReaderRoute {
@@ -42,7 +49,7 @@ function readRoute(): ReaderRoute {
     collection,
     source: params.get("source") || null,
     stopped: collection === "web_monitor" && !params.get("source") && params.get("monitorScope") === "stopped",
-    mode: collection === "web_monitor" ? previous : view === "recommended" ? "recommended" : "latest",
+    mode: !supportsRecommendations(collection) ? previous : view === "recommended" ? "recommended" : "latest",
   }
 }
 
@@ -57,7 +64,7 @@ function routeUrl(route: ReaderRoute): string {
     if (route.collection !== "all") params.set("collection", route.collection)
     if (route.collection === "web_monitor" && route.stopped) params.set("monitorScope", "stopped")
     if (route.source) params.set("source", route.source)
-    if (route.mode === "recommended" && route.collection !== "web_monitor") params.set("view", route.mode)
+    if (route.mode === "recommended" && supportsRecommendations(route.collection)) params.set("view", route.mode)
   }
   return window.location.pathname + (params.toString() ? "?" + params.toString() : "")
 }

@@ -54,7 +54,7 @@ def _story(entry: dict[str, Any]) -> DailyStory:
         section = "monitors"
         summary = re.split(r"\n+(?:判断依据|变化证据|原始变化)[：:]", str(row.get("content") or ""), maxsplit=1)[0]
         summary = _clean(summary)
-    elif kind in {"github", "civitai"}:
+    elif kind in db.TRACKED_TYPES:
         section = "projects"
         channel = "项目动态"
         source = source.removeprefix("Release notes from ")
@@ -105,13 +105,13 @@ def _materials(stories: list[DailyStory]) -> list[dict[str, object]]:
 
 def _select_day(day: date, stats: dict[str, int]) -> tuple[list[DailyStory], list[DailyStory]]:
     rows = db.daily_candidates(day.isoformat())
-    ranked = interest.rank_daily_items([row for row in rows if row["source_type"] != "web_monitor"])
-    focus, projects = [], []
+    projects = [{"row": row} for row in rows if row["source_type"] in db.TRACKED_TYPES]
+    articles = [row for row in rows if row["source_type"] not in (*db.TRACKED_TYPES, "web_monitor")]
+    ranked = interest.rank_daily_items(articles)
+    focus = []
     for entry in ranked:
         row = entry["row"]
-        if row["source_type"] in {"github", "civitai"}:
-            projects.append(entry)
-        elif not _POLL.match(str(row["title"]).strip()) and not daily_selection.noisy(str(row["title"]).strip()):
+        if not _POLL.match(str(row["title"]).strip()) and not daily_selection.noisy(str(row["title"]).strip()):
             focus.append(entry)
     candidates = [_story(e) for e in focus]
     pool = daily_selection.select(candidates, daily_selection.POOL)
@@ -125,8 +125,8 @@ def _select_day(day: date, stats: dict[str, int]) -> tuple[list[DailyStory], lis
                     break
     monitors = [{"row": row} for row in rows if row["source_type"] == "web_monitor"]
     stats.update(total=len(rows), monitors=len(monitors), projects=len(projects),
-                 mergedOrFiltered=len(rows) - len(monitors) - len(ranked),
-                 noise=len(ranked) - len(focus) - len(projects), eligible=len(focus),
+                 mergedOrFiltered=len(articles) - len(ranked),
+                 noise=len(ranked) - len(focus), eligible=len(focus),
                  noBody=sum(not (s.summary or s.evidence) for s in candidates),
                  shortlist=len(pool), sources=len({daily_selection.feed(s) for s in pool}))
     return pool, _select(projects, 4) + _select(monitors, 4)

@@ -61,6 +61,11 @@ export function describeUpdate(item: NewsItem, type: NewsSource["sourceType"] | 
       action: activity ? "在 GitHub 查看" : "查看发布页",
     } as const
   }
+  if (type === "huggingface" || type === "steam") {
+    const steam = type === "steam"
+    return { kind: "article", title, label: (steam ? "Steam" : "Hugging Face") + " · " + item.sourceTitle,
+      preview: preview || content, action: steam ? "在 Steam 查看" : "在 Hugging Face 查看" } as const
+  }
   if (type === "civitai") {
     const model = modelInfo(item.content)
     return {

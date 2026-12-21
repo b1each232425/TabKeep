@@ -1213,7 +1213,7 @@ export interface NewsSource {
   url: string
   title: string
   iconUrl?: string | null
-  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai" | "web_monitor"
+  sourceType: "rss" | "tieba" | "xiaoheihe" | "github" | "civitai" | "huggingface" | "steam" | "web_monitor"
   xiaoheiheSection?: "news" | "discount" | "topic" | null
   xiaoheihePlatform?: "pc" | "switch" | "psn" | "xbox" | null
   xiaoheiheTopicId?: string | null
@@ -1226,6 +1226,7 @@ export interface NewsSource {
 }
 
 export interface NewsItem {
+  sourceType?: NewsSource["sourceType"] | null
   id: string
   sourceId: string
   sourceTitle: string

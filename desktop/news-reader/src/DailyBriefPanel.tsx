@@ -121,14 +121,14 @@ function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: Feedback
   const headline = insight?.headline || primary.title
   const summary = insight?.text || primary.summary
   const multiple = sources.length > 1
-  const showFeedback = Boolean(insight) || primary.section === "focus"
+  const showFeedback = primary.section === "focus"
   return <article data-rec-id={primary.section === "focus" ? primary.id : undefined} data-rec-topic={primary.interestTopic || undefined}>
     <div className="daily-meta">
       {insight?.previous && <span>新进展</span>}
       <span>{multiple ? insight?.attribution || "多来源报道" : primary.source}</span>
       {!multiple && insight?.attribution && <span>{insight.attribution}</span>}
       {primary.otherSources.length > 0 && <span>另见 {primary.otherSources.join("、")}</span>}
-      {reason && <span>{reason}</span>}
+      {showFeedback && reason && <span>{reason}</span>}
     </div>
     <h3>{primary.url ? (
       <a href={primary.url} target="_blank" rel="noreferrer" title={primary.title} onClick={() => {
@@ -139,7 +139,7 @@ function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: Feedback
     {related && <a className="daily-related" href={related.url} target="_blank" rel="noreferrer">
       此前报道 · {related.day.slice(5).replace("-", "/")}　{related.title}<ArrowUpRight aria-hidden="true" />
     </a>}
-    {showFeedback && <footer className="daily-event-footer">
+    {(multiple || showFeedback) && <footer className="daily-event-footer">
       <div className="daily-sources">
         {multiple && sources.map((s, i) => s.url ? (
           <a key={s.id} href={s.url} title={s.title} target="_blank" rel="noreferrer"
@@ -149,7 +149,7 @@ function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: Feedback
           </a>
         ) : <span key={s.id}>{s.source} · {s.title}</span>)}
       </div>
-      <div className="daily-feedback" aria-live="polite">
+      {showFeedback && <div className="daily-feedback" aria-live="polite">
         {failed && <span role="alert">反馈未保存，请重试</span>}
         {feedback === "not_interested" ? <>
           已减少此类推荐
@@ -164,7 +164,7 @@ function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: Feedback
             <ThumbsDown aria-hidden="true" />不感兴趣
           </button>
         </>}
-      </div>
+      </div>}
     </footer>}
   </article>
 }
@@ -340,7 +340,7 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
         <div className={columns ? "daily-grid" : undefined}>
           <StoryList title={day === yesterday ? "昨日精选" : "当日精选"} items={focus} {...listProps} />
           {(projects.length > 0 || monitors.length > 0) && <aside>
-            <StoryList title="项目更新" items={projects} {...listProps} />
+            <StoryList title="动态追踪" items={projects} {...listProps} />
             <StoryList title="网页监控" items={monitors} {...listProps} />
           </aside>}
         </div>

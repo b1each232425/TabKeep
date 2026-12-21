@@ -45,7 +45,7 @@ class NewsSource(BaseModel):
     url: str
     title: str
     iconUrl: str | None = None
-    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "web_monitor"] = "rss"
+    sourceType: Literal["rss", "tieba", "xiaoheihe", "github", "civitai", "huggingface", "steam", "web_monitor"] = "rss"
     xiaoheiheSection: Literal["news", "discount", "topic"] | None = None
     xiaoheihePlatform: Literal["pc", "switch", "psn", "xbox"] | None = None
     xiaoheiheTopicId: str | None = None
@@ -250,6 +250,7 @@ class DailyEdition(DailySchedule):
 
 
 class NewsItem(BaseModel):
+    sourceType: str | None = None
     id: str
     sourceId: str
     sourceTitle: str

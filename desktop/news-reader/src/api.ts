@@ -1,3 +1,4 @@
+import { trackedTypes } from "./tracking"
 import type {
   NewsItemListResponse,
   NewsReadingHistoryResponse,
@@ -326,8 +327,7 @@ export function refreshAllNewsSources(): Promise<NewsRefreshAllResponse> {
 
 export function refreshTrackedAiNewsSources(): Promise<NewsRefreshAllResponse> {
   const params = new URLSearchParams()
-  params.append("sourceType", "github")
-  params.append("sourceType", "civitai")
+  for (const type of trackedTypes) params.append("sourceType", type)
   return request("POST", `/news/refresh?${params.toString()}`)
 }
 

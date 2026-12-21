@@ -1,3 +1,5 @@
+import { TrackingSearch, type Platform } from "./TrackingSearch"
+import { isTracked } from "./tracking"
 import { SearchBox, SegmentedControl, SelectMenu } from "../../src/components/controls"
 import tabkeepIcon from "../../src/assets/tabkeep-icon.png"
 import { SplitPane } from "../../src/components/interaction"
@@ -40,7 +42,7 @@ import {
 
 import type { GitHubActivityEvent, NewsItem, NewsItemListResponse, NewsSource } from "../../src/types"
 import { InterestManager } from "./InterestManager"
-import { NEWS_COLLECTION_SOURCE_TYPES, useReaderRoute, type NewsCollectionId, type FeedMode } from "./useReaderRoute"
+import { supportsRecommendations, NEWS_COLLECTION_SOURCE_TYPES, useReaderRoute, type NewsCollectionId, type FeedMode } from "./useReaderRoute"
 import { ProviderDialog } from "./ProviderDialog"
 import { TopicSearchPanel } from "./TopicSearchPanel"
 import {
@@ -64,12 +66,14 @@ const CONTENT_PREVIEW_CHARACTERS = 500
 
 const NEWS_COLLECTION_LABELS: Record<NewsCollectionId, string> = {
   all: "全部来源",
-  frontier: "前沿资讯",
+  frontier: "动态追踪",
   forums: "论坛资讯",
   feeds: "RSS / 博客",
   web_monitor: "网页监控",
   github: "GitHub 项目更新",
   civitai: "Civitai 模型版本",
+  huggingface: "Hugging Face 动态",
+  steam: "Steam 游戏动态",
   tieba: "百度贴吧",
   xiaoheihe: "小黑盒",
   rss: "RSS / 博客订阅",
@@ -83,11 +87,13 @@ const NEWS_COLLECTION_GROUPS: {
 }[] = [
   {
     id: "frontier",
-    title: "前沿资讯",
-    description: "版本发布与项目动态",
+    title: "动态追踪",
+    description: "项目、模型和游戏更新",
     providers: [
       { id: "github", title: "GitHub", description: "Releases · 项目动态" },
       { id: "civitai", title: "Civitai", description: "收藏模型 · 新版本" },
+      { id: "huggingface", title: "Hugging Face", description: "模型 · 数据集 · 作者" },
+      { id: "steam", title: "Steam", description: "游戏公告 · 国区价格" },
     ],
   },
   {
@@ -175,9 +181,9 @@ function SourceIcon({
         alt=""
         className="reader-source-icon-image"
         fallback={
-          sourceType === "xiaoheihe"
+          (sourceType === "xiaoheihe" || sourceType === "steam")
             ? <Gamepad2 />
-            : sourceType === "github"
+            : (sourceType === "github" || sourceType === "huggingface")
               ? <GitBranch />
               : sourceType === "civitai"
                 ? <Sparkles />
@@ -281,6 +287,12 @@ function formatTime(value: string | null | undefined): string {
 }
 
 function trackedSourceEmptyCopy(source: NewsSource): { title: string; description: string } {
+  if (source.sourceType === "steam") {
+    return { title: "暂无游戏动态", description: "游戏公告和国区价格变化会显示在这里。" }
+  }
+  if (source.sourceType === "huggingface") {
+    return { title: "暂无公开动态", description: "订阅模型或数据集可追踪提交，订阅作者可追踪新模型。" }
+  }
   if (source.sourceType === "github") {
     return {
       title: "还没有 Release 或近期动态",
@@ -458,7 +470,7 @@ export function NewsReader() {
   const topicSearchOpen = route.page === "search"
   const dailyOpen = route.page === "daily"
   const standalone = topicSearchOpen || dailyOpen
-  const showModes = route.page === "feed" && selectedCollectionId !== "web_monitor"
+  const showModes = route.page === "feed" && supportsRecommendations(selectedCollectionId)
   const monitorScope = route.page === "feed" && selectedCollectionId === "web_monitor" && !selectedSourceId
     ? route.stopped ? "stopped" : "current" : undefined
   const allSourcesSelected = route.page === "feed" && selectedCollectionId === "all" && !selectedSourceId
@@ -655,14 +667,14 @@ export function NewsReader() {
 
   const activeSourceCount = sources.filter((source) => source.isActive).length
   const trackedAiSourceCount = sources.filter(
-    (source) => source.isActive && (source.sourceType === "github" || source.sourceType === "civitai"),
+    (source) => source.isActive && isTracked(source.sourceType),
   ).length
   // 最新列表还可能包含停止订阅后保留的资讯，推荐结果数量则不能当作来源总数。
   const showingLatest = route.page === "feed" && selectedView === "latest" && sourcesReady && !loading && !pageError
   const itemCount = showingLatest && allSourcesSelected ? total : allItemCount
   const sourceById = new Map(sources.map(source => [source.id, source]))
   const selectedSource = selectedSourceId ? sourceById.get(selectedSourceId) : undefined
-  const frontier = route.page === "feed" && ["frontier", "github", "civitai"].includes(selectedCollectionId)
+  const frontier = route.page === "feed" && (selectedCollectionId === "frontier" || isTracked(selectedCollectionId))
   // 订阅前回溯的版本单独收起。各组沿用服务端排序，翻页仍以原列表为准。
   const term = query.trim().toLowerCase()
   const matches = term ? items.filter(item =>
@@ -675,13 +687,16 @@ export function NewsReader() {
   const selectedItem = visibleItems.find(item => item.id === selectedItemId) ?? (loading ? null : visibleItems[0] ?? null)
   function itemType(item: NewsItem) {
     const types = NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId]
-    return sourceById.get(item.sourceId)?.sourceType ?? (types?.length === 1 ? types[0] : undefined)
+    return item.sourceType ?? sourceById.get(item.sourceId)?.sourceType ?? (types?.length === 1 ? types[0] : undefined)
   }
-  const monitorItem = selectedItem && itemType(selectedItem) === "web_monitor"
+  const canRecommend = (item: NewsItem) => {
+    const type = itemType(item)
+    return !frontier && !!type && supportsRecommendations(type)
+  }
   useRecommendationViews(listPanel, "feed", selectedView === "recommended" && !standalone && !loading,
     visibleItems.map(item => item.id).join(","))
   const readingPanel = useArticleReading(
-    !loading && !monitorItem && !standalone && sessionState === "ready" && chosenItemId === selectedItem?.id
+    !loading && selectedItem && canRecommend(selectedItem) && !standalone && sessionState === "ready" && chosenItemId === selectedItem?.id
       ? chosenItemId : null,
     (selectedItem?.content ?? "").trim().length < 80,
   )
@@ -732,11 +747,27 @@ export function NewsReader() {
     setPageError(error instanceof Error ? error.message : String(error))
   }
 
+  const [trackingPlatform, setTrackingPlatform] = useState<Platform>()
+  const [accountPlatform, setAccountPlatform] = useState<"github" | "civitai">()
+  function startTracking(type: string) {
+    setAddSourceError("")
+    if (type === "github" || type === "civitai") {
+      setAccountPlatform(type)
+      setProviderDialogOpen(true)
+    } else if (type === "steam" || type === "huggingface") {
+      setTrackingPlatform(type)
+      setAddSourceDialogOpen(true)
+    }
+  }
+
   async function handleAddSource(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
-    const cleanUrl = feedUrl.trim()
+    await submitSource(feedUrl.trim())
+  }
+
+  async function submitSource(cleanUrl: string): Promise<void> {
     if (!cleanUrl) {
-      setAddSourceError("请先输入小黑盒主页、贴吧主页、RSSHub 路由或 RSS/Atom 地址。")
+      setAddSourceError("请先输入Hugging Face、Steam、贴吧、小黑盒或 RSS 链接。")
       return
     }
     setSubmitting(true)
@@ -753,7 +784,9 @@ export function NewsReader() {
       setNotice(
         result.source.lastError
           ? `订阅已保存，但首次采集失败：${result.source.lastError}`
-          : `已添加“${result.source.title}”，新增 ${result.newItems} 条资讯。`,
+          : result.historicalItems
+            ? `已添加“${result.source.title}”，收录 ${result.historicalItems} 条历史动态。`
+            : `已添加“${result.source.title}”，新增 ${result.newItems} 条资讯。`,
       )
       reloadFeeds()
     } catch (error) {
@@ -795,8 +828,8 @@ export function NewsReader() {
       const historicalNotice = result.historicalItems ? `，回顾 ${result.historicalItems} 条订阅前内容` : ""
       setNotice(
         failed > 0
-          ? `GitHub/Civitai 检查完成，新增 ${result.newItems} 条${historicalNotice}；${failed} 个订阅源采集失败。`
-          : `GitHub/Civitai 检查完成，新增 ${result.newItems} 条资讯${historicalNotice}。`,
+          ? `动态追踪检查完成，新增 ${result.newItems} 条${historicalNotice}；${failed} 个订阅源采集失败。`
+          : `动态追踪检查完成，新增 ${result.newItems} 条资讯${historicalNotice}。`,
       )
       reloadFeeds()
     } catch (error) {
@@ -922,7 +955,7 @@ export function NewsReader() {
     const rowSummary = previewContent(update.preview || "").text
     const itemTime = selectedView === "history" ? item.lastOpenedAt ?? item.fetchedAt : item.publishedAt ?? item.fetchedAt
     return (
-      <article data-rec-id={type !== "web_monitor" ? item.id : undefined} data-rec-topic={item.recommendationTopic ?? undefined}
+      <article data-rec-id={canRecommend(item) ? item.id : undefined} data-rec-topic={item.recommendationTopic ?? undefined}
         className={"reader-item-row " + (selectedItem?.id === item.id ? "is-selected" : "")} key={item.id}>
         <button type="button" className="reader-item-row-button" aria-pressed={selectedItem?.id === item.id} onClick={() => {
           if (selectedItem?.id !== item.id) cache.position().detail = 0
@@ -992,8 +1025,8 @@ export function NewsReader() {
           <button
             className="reader-button reader-button-secondary"
             type="button"
-            title="检查已订阅的 GitHub 项目和 Civitai 模型是否有更新"
-            aria-label={refreshingTrackedAi ? "正在检查订阅更新" : "检查订阅更新（GitHub 和 Civitai）"}
+            title="检查动态追踪中的所有订阅"
+            aria-label={refreshingTrackedAi ? "正在检查订阅更新" : "检查动态追踪订阅更新"}
             disabled={refreshingAll || refreshingTrackedAi || trackedAiSourceCount === 0}
             onClick={() => void handleRefreshTrackedAi()}>
             {refreshingTrackedAi ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Sparkles aria-hidden="true" />}
@@ -1105,6 +1138,9 @@ export function NewsReader() {
                                   </span>
                                   <span className="reader-source-count">{providerSources.length}</span>
                                 </button>
+                                {isTracked(provider.id) && <button type="button" className="reader-tree-expand track-add"
+                                  title={"添加 " + provider.title + " 追踪"} aria-label={"添加 " + provider.title + " 追踪"}
+                                  onClick={() => startTracking(provider.id)}><Plus aria-hidden="true" /></button>}
                                 <button type="button" className="reader-tree-expand" aria-label={(providerExpanded ? "收起" : "展开") + provider.title + "订阅源"} aria-expanded={providerExpanded} onClick={() => toggleProviderExpanded(provider.id)}>
                                   {providerExpanded ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
                                 </button>
@@ -1226,12 +1262,12 @@ export function NewsReader() {
                         : monitorScope === "stopped" ? "没有已停止监控的历史资讯"
                         : monitorScope === "current" ? "当前监控暂无提醒"
                         : selectedCollectionSources.length === 0
-                        ? "先添加一个订阅源"
+                        ? isTracked(selectedCollectionId) ? "尚未追踪任何内容" : "先添加一个订阅源"
                         : selectedView === "recommended" && recommendationState === "warming_up"
                           ? "还没有足够的兴趣信号"
                           : selectedView === "recommended"
                             ? "暂时没有匹配内容"
-                            : selectedSource && (selectedSource.sourceType === "github" || selectedSource.sourceType === "civitai")
+                            : selectedSource && isTracked(selectedSource.sourceType)
                               ? trackedSourceEmptyCopy(selectedSource).title
                               : selectedCollectionTitle + "暂时没有资讯"}
                     </h3>
@@ -1242,15 +1278,21 @@ export function NewsReader() {
                         : selectedCollectionId === "web_monitor"
                         ? "符合条件的变化会显示在这里。可在「管理网页监控」查看检查结果和已忽略的变化。"
                         : selectedCollectionSources.length === 0
-                        ? "添加 RSS、贴吧或小黑盒订阅源后，资讯会出现在这里。"
+                        ? selectedCollectionId === "steam" ? "搜索游戏，追踪公告和国区价格变化。"
+                          : selectedCollectionId === "huggingface" ? "搜索模型、数据集或作者，追踪提交和新模型。"
+                          : "点击「添加来源」，粘贴订阅链接或从账号导入。"
                         : selectedView === "recommended" && recommendationState === "warming_up"
                           ? "选择感兴趣的文章阅读或点赞，帮助 TabKeep 了解你的偏好。"
                           : selectedView === "recommended"
                             ? "可以调整兴趣，或切换到最新查看全部内容。"
-                            : selectedSource && (selectedSource.sourceType === "github" || selectedSource.sourceType === "civitai")
+                            : selectedSource && isTracked(selectedSource.sourceType)
                               ? trackedSourceEmptyCopy(selectedSource).description
                               : "新采集的内容会按时间排列，之后可以随时回来查看。"}
                     </p>
+                    {frontier && isTracked(selectedCollectionId) && !selectedCollectionSources.length &&
+                      <button type="button" className="reader-button reader-button-primary" onClick={() => startTracking(selectedCollectionId)}>
+                        <Plus aria-hidden="true" />开始追踪
+                      </button>}
                   </div>
                 ) : (
                   <div className="reader-item-list" aria-label="已收集的资讯" ref={listPanel}
@@ -1300,7 +1342,7 @@ export function NewsReader() {
                                 : "等待首次检查。"}</p>
                             {isSafeWebUrl(selectedSource.url) && <a className="reader-empty-source-link" href={selectedSource.url} target="_blank" rel="noreferrer">打开网页 <ArrowUpRight aria-hidden="true" /></a>}
                           </>
-                      : selectedSource && (selectedSource.sourceType === "github" || selectedSource.sourceType === "civitai")
+                      : selectedSource && isTracked(selectedSource.sourceType)
                         ? <>
                             <span><SourceIcon src={selectedSource.iconUrl} label={selectedSource.title} sourceType={selectedSource.sourceType} /></span>
                             <h2>{selectedSource.title}</h2>
@@ -1311,11 +1353,11 @@ export function NewsReader() {
                                 : `等待首次检查。${trackedSourceEmptyCopy(selectedSource).description}`}</p>
                             {isSafeWebUrl(trackedSourceExternalUrl(selectedSource)) && (
                               <a className="reader-empty-source-link" href={trackedSourceExternalUrl(selectedSource)} target="_blank" rel="noreferrer">
-                                {selectedSource.sourceType === "github" ? "打开 GitHub 仓库" : "打开 Civitai 模型"}<ArrowUpRight aria-hidden="true" />
+                                {selectedSource.sourceType === "github" ? "打开 GitHub 仓库" : selectedSource.sourceType === "steam" ? "打开 Steam 商店" : selectedSource.sourceType === "huggingface" ? "打开 Hugging Face" : "打开 Civitai 模型"}<ArrowUpRight aria-hidden="true" />
                               </a>
                             )}
                           </>
-                        : <><span><Newspaper aria-hidden="true" /></span><h2>选择一条资讯</h2><p>翻译、Agent 摘要和原文入口会在这里展示。</p></>}
+                        : <><span><Newspaper aria-hidden="true" /></span><h2>{frontier ? "选择一条动态" : monitorScope ? "选择一条提醒" : "选择一条资讯"}</h2><p>从左侧列表选择内容，查看详情和原文。</p></>}
                   </div>
                 ) : (() => {
                   const item = selectedItem
@@ -1327,7 +1369,7 @@ export function NewsReader() {
                   const displayContent = showOriginal ? item.content : item.translatedContent || item.content
                   const preview = previewContent(displayContent || "")
                   const expanded = expandedContentIds.has(item.id)
-                  const isMonitorItem = update.kind === "monitor"
+                  const showFeedback = canRecommend(item)
                   const itemTime = selectedView === "history" ? item.lastOpenedAt ?? item.fetchedAt : item.publishedAt ?? item.fetchedAt
                   return (
                     <article key={item.id} className="reader-detail-article">
@@ -1351,7 +1393,7 @@ export function NewsReader() {
                           {showOriginal ? "显示中文译文" : "显示原文"}
                         </button>
                       )}
-                      {selectedView === "recommended" && <div className="reader-reason-line">
+                      {showFeedback && selectedView === "recommended" && <div className="reader-reason-line">
                         {item.recommendationReason && <span>{item.recommendationReason}</span>}
                         <button type="button" onClick={() => setInterestContext({ item })}>调整推荐</button>
                         {item.relatedSources?.filter(s => isSafeWebUrl(s.url)).map(s =>
@@ -1402,7 +1444,7 @@ export function NewsReader() {
                         <GitHubActivityDetails sourceId={item.sourceId} day={item.githubActivityDay} eventCount={item.githubActivityEventCount ?? 0} />
                       )}
                       <div className="reader-item-actions">
-                        {!isMonitorItem && <div className="reader-feedback-actions" aria-label="资讯反馈">
+                        {showFeedback && <div className="reader-feedback-actions" aria-label="资讯反馈">
                           <button type="button" className={"reader-feedback-button " + (item.userFeedback === "like" ? "is-selected" : "")} aria-label={(item.userFeedback === "like" ? "取消赞 " : "赞 ") + displayTitle} aria-pressed={item.userFeedback === "like"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "like")}>
                             <ThumbsUp aria-hidden="true" /><span>{item.userFeedback === "like" ? "已赞" : "赞"}</span>
                           </button>
@@ -1447,19 +1489,25 @@ export function NewsReader() {
         className="reader-provider-dialog reader-add-source-dialog"
         ref={addSourceDialogRef}
         aria-labelledby="reader-add-source-title"
-        onClose={() => setAddSourceDialogOpen(false)}
-        onCancel={() => setAddSourceDialogOpen(false)}
+        onClose={() => { setAddSourceDialogOpen(false); setTrackingPlatform(undefined) }}
+        onCancel={e => submitting ? e.preventDefault() : setAddSourceDialogOpen(false)}
       >
         <div className="reader-provider-dialog-panel">
           <header className="reader-provider-dialog-header">
             <div>
-              <p className="reader-eyebrow">ADD SOURCE</p>
-              <h2 id="reader-add-source-title">添加来源</h2>
+              <h2 id="reader-add-source-title">{trackingPlatform === "steam" ? "追踪 Steam 游戏" : trackingPlatform ? "追踪 Hugging Face" : "添加来源"}</h2>
             </div>
-            <button type="button" className="reader-icon-button" aria-label="关闭" onClick={() => setAddSourceDialogOpen(false)}>
+            <button type="button" className="reader-icon-button" disabled={submitting} aria-label="关闭" onClick={() => setAddSourceDialogOpen(false)}>
               <X aria-hidden="true" />
             </button>
           </header>
+          {trackingPlatform ? <TrackingSearch platform={trackingPlatform} busy={submitting}
+            subscribed={new Set(sources.map(source => source.url))} add={submitSource}
+            error={addSourceError} clearError={() => setAddSourceError("")} /> : <>
+          <div className="tracking-options">
+            <button className="reader-button" onClick={() => startTracking("steam")}>搜索 Steam 游戏</button>
+            <button className="reader-button" onClick={() => startTracking("huggingface")}>搜索 Hugging Face</button>
+          </div>
           <form className="reader-add-source-form" onSubmit={(event) => void handleAddSource(event)}>
             <label htmlFor="reader-feed-url">订阅地址</label>
             <div className="reader-add-row">
@@ -1473,7 +1521,7 @@ export function NewsReader() {
                   autoFocus
                   value={feedUrl}
                   onChange={(event) => setFeedUrl(event.target.value)}
-                  placeholder="小黑盒主页、贴吧主页、RSSHub 路由或 RSS/Atom 地址"
+                  placeholder="Hugging Face、Steam、贴吧、小黑盒或 RSS 链接"
                   aria-describedby="reader-feed-help"
                 />
               </div>
@@ -1493,7 +1541,8 @@ export function NewsReader() {
               </div>
             )}
             <p id="reader-feed-help">
-              支持小黑盒游戏新闻与折扣、贴吧主页 URL、RSSHub 和 RSS/Atom。微博请填写 RSSHub 用户路由（/weibo/user/UID）。
+              粘贴 Hugging Face 模型或数据集链接追踪提交，粘贴作者主页追踪新模型。Steam 游戏商店链接可追踪公告和国区价格变化。
+              <br />也支持小黑盒、贴吧主页、RSSHub 和 RSS/Atom。微博请填写 RSSHub 用户路由（/weibo/user/UID）。
             </p>
             {addSourceError && <p className="reader-add-source-error" role="alert">{addSourceError}</p>}
           </form>
@@ -1509,6 +1558,7 @@ export function NewsReader() {
               选择账号来源 <ChevronRight aria-hidden="true" />
             </button>
           </div>
+          </>}
         </div>
       </dialog>
       {interestContext && <InterestManager item={interestContext.item} sources={sources} onClose={changed => {
@@ -1516,8 +1566,9 @@ export function NewsReader() {
         if (changed) reloadFeeds()
       }} />}
       <ProviderDialog
+        initialPlatform={accountPlatform}
         open={providerDialogOpen}
-        onClose={() => setProviderDialogOpen(false)}
+        onClose={() => { setProviderDialogOpen(false); setAccountPlatform(undefined) }}
         onSubscribed={(addedSources, _newItems, notice) => {
           const lastAdded = addedSources.at(-1)
           if (lastAdded) {

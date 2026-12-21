@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import feedparser
 import httpx
 
-from services.news import agent, civitai, db, github_activity
+from services.news import agent, civitai, db, github_activity, tracking
 from services.news import images
 from services.news import tieba, xiaoheihe, xiaoheihe_auth
 from logger import logger
@@ -798,6 +798,25 @@ async def _refresh_source(source_id: str) -> RefreshResult:
         initial_github_history = (
             source_type == "github" and not bool(source.get("initial_history_loaded"))
         )
+        if source_type in {"huggingface", "steam"}:
+            try:
+                timestamp = _now_iso()
+                async with _get_fetch_semaphore():
+                    title, entries, state = await tracking.fetch(
+                        source, timestamp, _read_response_content, _normalize_entries,
+                    )
+                history = {item["dedupe_key"] for item in entries} if not source.get("last_success_at") else set()
+                count = await asyncio.to_thread(
+                    db.complete_fetch, source_id, title, state, None, timestamp, entries,
+                    historical_dedupe_keys=history,
+                )
+                return {"sourceId": source_id, "sourceTitle": title, "newItems": count,
+                        "historicalItems": len(history), "notModified": not count and not history, "error": None}
+            except Exception as error:
+                message = _error_message(error, source_type)
+                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+                return {"sourceId": source_id, "sourceTitle": source_title, "newItems": 0,
+                        "notModified": False, "error": message}
         if source_type == "tieba":
             try:
                 async with _get_fetch_semaphore():
