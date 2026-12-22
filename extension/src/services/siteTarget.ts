@@ -12,6 +12,13 @@ export function siteTarget(page: URL) {
     }
     return null
   }
+  if (["bbs.nga.cn", "nga.178.com", "ngabbs.com"].includes(host)) {
+    if (!/^\/thread\.php\/?$/.test(path)) return null
+    const key = page.searchParams.get("fid") ? "fid" : "stid"
+    const id = page.searchParams.get(key)
+    if (!id || !/^-?[0-9]{1,12}$/.test(id)) return null
+    return source("NGA · " + id, `https://bbs.nga.cn/thread.php?${key}=${id}`)
+  }
   if (host === "github.com") {
     const match = path.match(/^\/([a-z0-9][a-z0-9_.-]{0,38})\/([\w.-]{1,100})(?:\/|$)/i)
     if (!match || /^(orgs|users|settings|marketplace|features|topics|collections|sponsors|search|login|apps|enterprise|organizations|notifications|issues|pulls|codespaces|security|account|explore|events|site|new|resources|contact|about|pricing)$/i.test(match[1])) return null
