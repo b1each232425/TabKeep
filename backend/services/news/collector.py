@@ -894,7 +894,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                     try:
                         downloaded = await _download_response(client, request_url, request_headers)
                     except httpx.HTTPStatusError as exc:
-                        if source_type != "steam_forum" or exc.response.status_code not in (401, 403):
+                        if not native_forum or exc.response.status_code not in (401, 403):
                             raise
                         downloaded = None
                     if downloaded is not None and downloaded["not_modified"]:
@@ -934,9 +934,22 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                     if native_forum:
                         try:
                             if downloaded is None:
+                                if source_type == "nga":
+                                    raise forums.NgaRestricted(forums.NGA_DENIED)
                                 raise forums.SteamRestricted()
                             title, entries = await asyncio.to_thread(forums.parse, source_type, str(source["url"]), downloaded["content"])
                             etag, modified = downloaded["etag"], downloaded["last_modified"]
+                        except forums.NgaRestricted:
+                            feed_url = forums.nga_feed_url(request_url)
+                            try:
+                                feed = await _download_response(client, feed_url, headers)
+                                title, _, _, entries = await asyncio.to_thread(
+                                    _parse_feed, feed["content"], feed["url"]
+                                )
+                                entries = forums.nga_feed_posts(entries)
+                            except (httpx.HTTPError, ValueError, TimeoutError) as error:
+                                raise ValueError("NGA 限制访客访问，备用订阅源暂时无法读取，请稍后刷新。") from error
+                            etag, modified = None, None
                         except forums.SteamRestricted as restricted:
                             if restricted.title:
                                 source_title = restricted.title

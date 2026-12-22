@@ -17,6 +17,35 @@ NGA_DENIED = "NGA 不允许访客读取此板块，请改用可访问的 NGA RSS
 STEAM_DENIED = "请在已配对的浏览器中打开讨论区，登录 Steam 或确认内容偏好后重试。"
 
 
+class NgaRestricted(ValueError):
+    pass
+
+
+def nga_feed_url(url: str) -> str:
+    params = parse_qs(urlsplit(url).query)
+    board = (params.get("fid") or params.get("stid") or [""])[0]
+    if not re.fullmatch(r"-?[0-9]{1,12}", board):
+        raise ValueError("无效的 NGA 板块编号")
+    return f"https://rsshub.rssforever.com/nga/forum/{board}"
+
+
+def nga_feed_posts(entries: list["NormalizedEntry"]) -> list["NormalizedEntry"]:
+    # 与直连共用帖子标识，避免切换来源后重复收录。
+    posts: dict[str, NormalizedEntry] = {}
+    for entry in entries:
+        link = urlsplit(entry["url"] or "")
+        if link.hostname not in NGA_HOSTS or link.path != "/read.php":
+            continue
+        tid = parse_qs(link.query).get("tid", [""])[0]
+        if re.fullmatch(r"[0-9]+", tid):
+            entry["dedupe_key"] = f"nga:{tid}"
+            entry["url"] = f"https://bbs.nga.cn/read.php?tid={tid}"
+            posts.setdefault(tid, entry)
+    if not posts:
+        raise ValueError("未找到 NGA 帖子")
+    return list(posts.values())
+
+
 class SteamRestricted(ValueError):
     def __init__(self, title: str = "") -> None:
         super().__init__(STEAM_DENIED)
@@ -132,7 +161,7 @@ def parse(kind: str, url: str, raw: bytes) -> tuple[str, list["NormalizedEntry"]
         if steam and re.search(r"agecheck|agegate|adult_content|contentcheck|login_form|CONTENT YOU HAVE ASKED NOT TO SEE|您要求不予显示", html, re.I):
             raise SteamRestricted(title)
         if not steam and re.search(r"访客不能直接访问|未登录|需要登录|权限不足", html):
-            raise ValueError(NGA_DENIED)
+            raise NgaRestricted(NGA_DENIED)
         raise ValueError("没有找到公开帖子，请检查板块地址和访问权限。")
     entries: list[NormalizedEntry] = []
     seen: set[str] = set()

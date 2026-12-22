@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import httpx
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,6 +65,35 @@ class ForumTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["newItems"], 1, result["error"])
             self.assertEqual(result["sourceTitle"], "赛博朋克 2077")
             self.assertEqual((await collector.refresh_source(source.id))["newItems"], 0)
+
+    async def test_nga_fallback_and_recovery(self) -> None:
+        nga = "https://bbs.nga.cn/thread.php?stid=489"
+        hub = "https://rsshub.rssforever.com/nga/forum/489"
+        self.assertEqual(forums.nga_feed_url("https://bbs.nga.cn/thread.php?fid=-7&page=2"),
+                         "https://rsshub.rssforever.com/nga/forum/-7")
+        calls = []
+        replies = iter([403, b"<rss><channel><title>NGA</title><item><title>Post</title>"
+                       b"<link>https://nga.178.com/read.php?tid=42</link></item></channel></rss>",
+                       "<title>未登录</title>".encode("gb18030"), 503,
+                       b'<table><tr class="topicrow"><td><a href="/read.php?tid=42">Post</a></td></tr></table>'])
+
+        async def download(client, url, headers):
+            calls.append(url)
+            payload = next(replies)
+            if isinstance(payload, int):
+                httpx.Response(payload, request=httpx.Request("GET", url)).raise_for_status()
+            return dict(content=payload, url=url, etag=None, last_modified=None, not_modified=False)
+
+        with patch.object(collector, "_download_response", download):
+            result = await news.create_source(NewsSourceCreateRequest(url=nga))
+            self.assertEqual(result.newItems, 1, result.source.lastError)
+            failed = await collector.refresh_source(result.source.id)
+            self.assertIn("备用订阅源", failed["error"])
+            recovered = await collector.refresh_source(result.source.id)
+            self.assertIsNone(recovered["error"])
+            self.assertEqual(recovered["newItems"], 0)
+            self.assertEqual(calls, [nga, hub, nga, hub, nga])
+            self.assertEqual(db.list_items(None, 10, 0, ["nga"])[1], 1)
 
     async def test_subscription_and_refresh(self) -> None:
         steam = "https://steamcommunity.com/app/620/discussions/1/"
