@@ -1,5 +1,5 @@
 import { siteTarget } from "./siteTarget"
-// 只在用户请求时读取本站公开页面。候选地址在用户选择前不会发给桌面端。
+// 用户点击订阅后只探测本站公开页面，有多个来源时等待选择。
 type Feed = { url: string; title: string }
 const limit = 2 * 1024 * 1024
 
@@ -111,12 +111,14 @@ export function bindRss(menu: HTMLElement, position: () => void) {
       : target ? [target] : []
     clearTimeout(timeout)
     if (run !== current) return
-    message.textContent = target ? "确认订阅当前页面对应的来源" : feeds.length ? "选择要订阅的来源" : run.signal.aborted
+    const direct = feeds.length === 1 && !run.signal.aborted
+    message.textContent = direct ? "" : feeds.length ? "选择要订阅的来源" : run.signal.aborted
       ? "查找超时，请稍后重试。" : "未找到可用的公开订阅源。"
     if (!feeds.length) {
       if (target === null) {
         const host = location.hostname
         const kind = host.includes("tieba.") ? "要订阅的贴吧首页" :
+          host.includes("nga") ? "要订阅的 NGA 板块首页" :
           host === "github.com" ? "具体仓库" :
           host === "store.steampowered.com" ? "游戏商店详情页" :
           host.includes("civitai.") ? "模型详情页" : "模型、数据集或作者主页"
@@ -142,9 +144,11 @@ export function bindRss(menu: HTMLElement, position: () => void) {
         ? document.title.trim().slice(0, 120) : feed.title
       url.textContent = feed.url
       action.textContent = "订阅"
-      button.append(title, url, action)
-      button.onclick = async click => {
-        if (!click.isTrusted || run !== current || button.disabled) return
+      button.append(title)
+      if (!direct) button.append(url)
+      button.append(action)
+      const subscribe = async () => {
+        if (run !== current || button.disabled) return
         if (location.href !== page) {
           message.textContent = "页面已变化，请返回重新查找。"
           return
@@ -164,7 +168,11 @@ export function bindRss(menu: HTMLElement, position: () => void) {
         }
         position()
       }
+      button.onclick = click => {
+        if (click.isTrusted) void subscribe()
+      }
       list.append(button)
+      if (direct) void subscribe()
     }
     position()
   }

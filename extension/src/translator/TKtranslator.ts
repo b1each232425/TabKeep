@@ -8,6 +8,7 @@ export interface TKtranslatorResponse {
   totalCount?: number
   translatedCount?: number
   failedCount?: number
+  paused?: boolean
   error?: string
 }
 
@@ -59,6 +60,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
   class TKtranslator {
     private status: TKtranslatorStatus = "stopped"
     private running = false
+    private paused = false
     private totalCount = 0
     private translatedCount = 0
     private failedCount = 0
@@ -173,6 +175,12 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     }
 
     retry(source?: HTMLElement) {
+      if (this.paused) {
+        this.paused = false
+        this.error = undefined
+        // 重新扫描当前页面，跳过已有译文，同时纳入暂停期间新增的内容。
+        this.dirty.add(document.body)
+      }
       for (const [element, node] of this.sources) {
         if ((!source || element === source) && node.dataset.failed) this.retries.add(element)
       }
@@ -180,7 +188,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     }
 
     private schedule() {
-      if (this.running || this.status === "stopped" || this.timer !== undefined ||
+      if (this.paused || this.running || this.status === "stopped" || this.timer !== undefined ||
           (!this.dirty.size && !this.retries.size)) return
       this.timer = window.setTimeout(() => {
         this.timer = undefined
@@ -306,6 +314,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     }
 
     stop(): TKtranslatorResponse {
+      this.paused = false
       this.running = false
       this.status = "stopped"
       chrome.runtime.onMessage.removeListener(this.onMessage)
@@ -342,6 +351,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         totalCount: this.totalCount,
         translatedCount: this.translatedCount,
         failedCount: this.failedCount,
+        paused: this.paused,
         error: this.error
       }
     }
@@ -538,6 +548,15 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
           }
         }
 
+        if (!this.running) return
+        if (!response.ok && /failed to fetch|networkerror|message port closed|receiving end does not exist|扩展后台没有返回翻译结果/i.test(response.error ?? "")) {
+          this.running = false
+          this.paused = true
+          this.status = "completed"
+          this.error = "翻译已暂停。请确认 TabKeep 桌面端已打开，再继续翻译。"
+          this.emitProgress()
+          return
+        }
         const results = new Map(
           (response.results ?? []).map((result) => [result.id, result])
         )

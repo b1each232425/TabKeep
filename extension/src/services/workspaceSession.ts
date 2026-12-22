@@ -3,7 +3,8 @@ import { captureWindows, restoreWindows, type WorkspaceWindow } from "./workspac
 import { safeToClose } from "./browserClose"
 
 type Version = { id: string; revision: number; name: string }
-type Session = Version & { windowIds: number[]; warning?: string }
+type Session = Version & { windowIds: number[]; warning?: string; conflicted?: boolean }
+class WorkspaceConflict extends Error {}
 export type WorkspaceCommand = {
   action: string
   workspaceId?: string
@@ -30,12 +31,9 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
   }).catch(() => {
     throw new Error("无法连接桌面端，保留原窗口，稍后重试。")
   })
-  if (!response.ok)
-    throw new Error(
-      response.status === 409
-        ? "快照已在其他位置更新。请另存当前窗口或停止自动保存后重新切换。"
-        : "无法读写工作空间，请刷新后重试。",
-    )
+  if (response.status === 409)
+    throw new WorkspaceConflict("快照已在其他位置更新。请另存当前窗口或停止自动保存后重新切换。")
+  if (!response.ok) throw new Error("无法读写工作空间，请刷新后重试。")
   return response.json()
 }
 
@@ -60,6 +58,7 @@ async function save(state: Session, manual = false, force = false) {
     }
     await session.set({ [key]: state })
   }
+  if (state.conflicted && !manual && !force) return
   const data = await captureWindows(live)
   if (!data.windows.length) {
     throw new Error("当前窗口没有可保存的普通网页，已保留上次快照。")
@@ -69,6 +68,7 @@ async function save(state: Session, manual = false, force = false) {
   if (!force && !manual && !state.warning && unchanged === signature) return data
   const result = await request<Version>("/" + state.id + "/" + state.revision + (manual ? "" : "/auto"), body)
   state.revision = result.revision
+  delete state.conflicted
   delete state.warning
   await session.set({ [key]: state })
   unchanged = signature
@@ -97,6 +97,7 @@ async function execute(cmd: WorkspaceCommand) {
         await save(active)
       } catch (error) {
         active.warning = error instanceof Error ? error.message : "自动保存失败"
+        if (error instanceof WorkspaceConflict) active.conflicted = true
         await session.set({ [key]: active })
       }
     }

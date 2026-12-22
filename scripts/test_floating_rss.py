@@ -63,6 +63,8 @@ def test():
         assert not p.evaluate("window.added")
         assert p.locator("#rss-list button").inner_text()=="监控网页变化"
         for page,expected in [
+            ("https://nga.178.com/thread.php?fid=123&page=2","https://bbs.nga.cn/thread.php?fid=123"),
+            ("https://bbs.nga.cn/thread.php?stid=789","https://bbs.nga.cn/thread.php?stid=789"),
             ("https://tieba.baidu.com/f?kw=测试&pn=50","https://tieba.baidu.com/f?kw=%E6%B5%8B%E8%AF%95"),
             ("https://github.com/org/project/issues/4","https://github.com/org/project"),
             ("https://civitai.com/models/4201/test?modelVersionId=8","https://civitai.com/models/4201"),
@@ -73,12 +75,13 @@ def test():
         ]:
             seen.clear()
             load(p,page)
-            assert len(seen)==1 and not p.evaluate("window.added")
-            rows.first.click()
+            p.get_by_text("已订阅",exact=True).wait_for()
+            assert len(seen)==1 and rows.first.is_disabled()
             assert p.evaluate("window.added")==[expected]
         for page in ["https://github.com/settings/profile","https://huggingface.co/spaces/test/app",
                      "https://tieba.baidu.com/p/123","https://civitai.com/models"]:
             load(p,page)
+            assert not p.evaluate("window.added")
             assert rows.count()==0 and p.locator("#rss-list button").is_visible()
         b.close()
         print("RSS panel tests passed")

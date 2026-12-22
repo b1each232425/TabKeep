@@ -105,7 +105,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 # ─────────────────────────────────────────────────────────────
 # FastAPI 实例
 # ─────────────────────────────────────────────────────────────
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 38471
 

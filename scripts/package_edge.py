@@ -29,7 +29,20 @@ def package() -> Path:
         required.update(group["js"] + group.get("css", []))
     for group in manifest["web_accessible_resources"]:
         required.update(group["resources"])
+    # Localize only the Edge store package, keeping the desktop build unchanged.
+    descriptions = {
+        "zh_CN": manifest["description"],
+        "en_US": "Find open tabs, organize groups and save pages for later with the TabKeep desktop app for Windows.",
+    }
+    manifest.update(default_locale="zh_CN", name="__MSG_extensionName__",
+                    description="__MSG_extensionDescription__")
     files = {"manifest.json": json.dumps(manifest, ensure_ascii=False, indent=2).encode()}
+    for locale, description in descriptions.items():
+        messages = {
+            "extensionName": {"message": "TabKeep"},
+            "extensionDescription": {"message": description},
+        }
+        files[f"_locales/{locale}/messages.json"] = json.dumps(messages, ensure_ascii=False, indent=2).encode()
     for path in sorted(SOURCE.rglob("*")):
         if not path.is_file() or path.name == "manifest.json":
             continue
