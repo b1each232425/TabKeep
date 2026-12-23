@@ -116,6 +116,25 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(loaded.json()["embedding"]["baseURL"], DEFAULT_EMBEDDING_BASE_URL)
         self.assertEqual(loaded.json()["embedding"]["model"], DEFAULT_EMBEDDING_MODEL)
 
+    def test_custom_embedding_key_is_bound_to_endpoint(self) -> None:
+        from services.knowledge.embeddings import embedding_config_ready
+        from services.knowledge.rerank import rerank_config_from_embedding
+
+        self.initialize_config({})
+        def save(url: str, key: str) -> int:
+            return self.client.post("/config/sync", headers=self.headers, json={"embedding": {
+                "enabled": True, "customEndpoint": True, "baseURL": url, "model": "example", "apiKey": key,
+            }}).status_code
+
+        self.assertEqual(save("https://first.test/v1", "secret"), 200)
+        self.assertEqual(save("https://second.test/v1", config_vault.MASK), 400)
+        self.assertEqual(save("http://localhost:11434/v1", ""), 200)
+        storage.init()
+        config = storage.get_knowledge_config().embedding
+        self.assertTrue(embedding_config_ready(config))
+        self.assertEqual(config.baseURL, "http://localhost:11434/v1")
+        self.assertFalse(rerank_config_from_embedding(config).enabled)
+
     def test_credential_migration_and_masked_updates(self) -> None:
         data = {
             "apiToken": self.token,

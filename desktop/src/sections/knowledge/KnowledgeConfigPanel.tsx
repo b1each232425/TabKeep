@@ -78,7 +78,7 @@ export function KnowledgeConfigPanel({
               <h3 className="text-sm font-semibold text-slate-950">向量检索</h3>
               <p className="mt-1 text-xs text-muted-foreground">语义召回与重排</p>
             </div>
-            <p className="text-sm text-muted-foreground">语义检索与重排使用硅基流动，在设置中统一管理。</p>
+        <p className="text-sm text-muted-foreground">默认使用本地关键词检索，可在「模型与服务」中启用向量服务。</p>
             <Button variant="secondary" onClick={onSettings}>模型与服务设置</Button>
             {stats?.vectorMessage && <div className="tk-muted-box">{stats.vectorMessage}</div>}
           </section>

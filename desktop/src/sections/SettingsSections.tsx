@@ -307,6 +307,10 @@ function ModelApiConfigPanel({
   }
 
   const [needsKey, setNeedsKey] = useState(false)
+  const localEmbedding = embedding.customEndpoint && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(embedding.baseURL.trim())
+  const embeddingIncomplete = ready && embedding.enabled && (
+    !embedding.baseURL.trim() || !embedding.model.trim() || (!localEmbedding && !embedding.apiKey.trim())
+  )
 
   useEffect(() => {
     setNeedsKey(false)
@@ -317,8 +321,10 @@ function ModelApiConfigPanel({
     setSaving(true)
     setStatus(null)
     try {
-      await syncConfigToBackend({ modelConfig: draft, ...(ready ? { embedding } : {}) })
-      if (ready) setEmbedding({ ...embedding, apiKey: embedding.apiKey.trim() ? "••••••••" : "" })
+      const savedEmbedding = !embedding.enabled && embedding.customEndpoint && (!embedding.baseURL.trim() || !embedding.model.trim())
+        ? DEFAULT_KNOWLEDGE_CONFIG.embedding : embedding
+      await syncConfigToBackend({ modelConfig: draft, ...(ready ? { embedding: savedEmbedding } : {}) })
+      if (ready) setEmbedding({ ...savedEmbedding, apiKey: savedEmbedding.apiKey.trim() ? "••••••••" : "" })
       setConfig({ ...draft, apiKey: draft.apiKey.trim() ? "••••••••" : "" })
       setStatus(ready ? "模型设置已保存" : "已保存主模型，语义检索设置未更改")
     } catch (err) {
@@ -423,24 +429,36 @@ function ModelApiConfigPanel({
         </FormRow>
         </div>}
         {ready && <div className="mt-1 grid min-w-0 gap-3 border-t border-slate-200 pt-4">
-          <Switch label="启用语义检索" checked={embedding.enabled} disabled={saving}
-            description="检索、重排和资讯推荐共用。已收录的笔记、收藏和指定目录内容会发往硅基流动，可能产生费用。"
+          <Switch label="启用语义检索（可选）" checked={embedding.enabled} disabled={saving}
+            description="关闭后仍可使用关键词检索、资讯推荐和智能日报。开启后，笔记、收藏和资讯内容会发送给向量服务，可能产生费用。"
             onChange={(enabled) => setEmbedding({ ...embedding, enabled })} />
-          {embedding.enabled && <TextField
-            label={embedding.apiKey === "••••••••" ? "硅基流动 API Key（已保存）" : "硅基流动 API Key"}
+          {embedding.enabled && <>
+            <Switch label="使用自定义向量服务" checked={!!embedding.customEndpoint}
+              description="支持兼容 OpenAI 的向量接口。自定义服务不调用硅基流动重排。"
+              onChange={customEndpoint => setEmbedding(customEndpoint
+                ? { enabled: true, customEndpoint, baseURL: "", model: "", apiKey: "" }
+                : { ...DEFAULT_KNOWLEDGE_CONFIG.embedding, enabled: true, apiKey: "" })} />
+            {embedding.customEndpoint && <>
+              <TextField label="向量服务地址" value={embedding.baseURL} placeholder="http://localhost:11434/v1"
+                onChange={baseURL => setEmbedding({ ...embedding, baseURL, apiKey: "" })} />
+              <TextField label="向量模型名称" value={embedding.model}
+                onChange={model => setEmbedding({ ...embedding, model })} />
+            </>}
+            <TextField
+            label={(embedding.customEndpoint ? "向量服务" : "硅基流动") + " API Key" + (embedding.apiKey === "••••••••" ? "（已保存）" : "")}
             type="password" value={embedding.apiKey}
             onChange={(apiKey) => setEmbedding({ ...embedding, apiKey: apiKey.replace(/•/g, "") })}
-            placeholder="向量检索与重排共用"
-          />}
+            placeholder={localEmbedding ? "本机服务无需认证时可留空" : "请输入密钥"}
+          /></>}
         </div>}
-        {embedding.enabled && draft.enabled !== false && (
+        {draft.enabled !== false && (
           <p className="text-xs leading-5 text-muted-foreground">
             资讯整理和日报可能将兴趣词、资讯节选及监控变化发给服务商并产生费用，可在资讯工作台暂停。
           </p>
         )}
       </div>
       <div className="tk-command-bar">
-        <Button onClick={save} disabled={saving || (plan ? (blocked || !connected || !models.some(m => m.id === draft.chatgptModel)) : (needsKey && !draft.apiKey.trim())) || (ready && embedding.enabled && !embedding.apiKey.trim())}>
+        <Button onClick={save} disabled={saving || (plan ? (blocked || !connected || !models.some(m => m.id === draft.chatgptModel)) : (needsKey && !draft.apiKey.trim())) || embeddingIncomplete}>
           {saving ? "保存中..." : "保存模型设置"}
         </Button>
         <Button

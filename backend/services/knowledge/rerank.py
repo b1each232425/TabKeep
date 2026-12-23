@@ -20,7 +20,7 @@ class RerankResult:
 
 def rerank_config_from_embedding(config: EmbeddingConfig) -> RerankConfig:
     return RerankConfig(
-        enabled=bool(config.enabled and config.baseURL.strip() and config.apiKey.strip()),
+        enabled=bool(config.enabled and not config.customEndpoint and config.baseURL.strip() and config.apiKey.strip()),
         baseURL=config.baseURL,
         apiKey=config.apiKey,
         model=DEFAULT_RERANK_MODEL,
