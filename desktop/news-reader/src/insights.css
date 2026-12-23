@@ -1,0 +1,44 @@
+.reader-layout .reader-search-panel { border-radius:14px; container-type:inline-size }
+.reader-search-panel .topic-search-panel { padding:0 clamp(14px,2.2cqw,32px) 24px; border:0 }
+.reader-search-panel .topic-search-heading { min-height:70px; border:0 }
+.reader-search-panel .topic-search-form { padding:0 0 20px }
+.reader-search-panel .topic-search-query-row select { font-size:14px; background:white }
+.reader-search-panel .topic-search-provider-list { gap:8px; align-items:center; min-width:0 }
+.topic-search-provider-list > button { order:1; margin-left:6px }
+.reader-search-panel .topic-search-provider-option { padding:5px 12px; border:1px solid var(--reader-border); border-radius:20px; background:white; font-size:14px }
+.reader-search-panel .topic-search-provider-option:has(:checked) { background:#edf6ff; color:#145f9a; border-color:#bfdbef }
+.topic-search-provider-option input { margin:0 }
+.topic-intro { display:grid; justify-items:center; gap:10px; text-align:center; padding:60px 10px; font-size:14px; color:#526c85 }
+.topic-intro strong { font-size:17px; color:#233e57 }
+.topic-intro svg { color:#2077b9; margin-bottom:5px }
+.reader-search-panel .topic-search-results-summary h3 { font-size:18px }
+.reader-search-panel .topic-search-result-meta { display:flex; gap:12px; align-items:center; flex-wrap:wrap }
+.topic-analysis { margin:14px 0 }
+.topic-analysis > summary { display:flex; align-items:center; gap:8px; padding:12px 14px; background:#edf6ff; border-radius:9px; color:#145f9a; font-size:15px; font-weight:600; cursor:pointer; list-style:none }
+.topic-analysis > summary::-webkit-details-marker { display:none }
+.topic-analysis > summary svg:last-child { margin-left:auto }
+.topic-analysis[open] > summary svg:last-child { transform:rotate(180deg) }
+.topic-insights { display:grid; grid-template-columns:1fr 1.25fr; gap:16px; margin:18px 0 24px; color:#233e57 }
+.topic-insights section { min-width:0; padding:20px; border:1px solid var(--reader-border); border-radius:12px }
+.topic-insights h3 { display:flex; align-items:center; gap:8px; font-size:16px; margin:0 0 16px }
+.topic-insights h3 svg { color:var(--reader-blue) }
+.topic-insights p { font-size:14px; line-height:1.7; color:#536a80 }
+.topic-insights [role=alert] { color:#a54419 }
+.sample-chart { display:grid; grid-template-columns:auto 1fr 1fr; align-items:center; gap:14px; font-size:14px; font-variant-numeric:tabular-nums }
+.sample-chart > span { color:#536a80 }
+.sample-line { display:contents }
+.sample-line span { display:grid; align-items:center; grid-template-columns:1fr auto; gap:6px }
+.sample-line i { height:8px; background:#3181c8; border-radius:4px }
+.sample-line span:last-child i { background:#16877b }
+.topic-finding { font-size:15px; line-height:1.75; overflow-wrap:anywhere; margin-bottom:14px }
+.topic-finding summary { color:#1767a8; cursor:pointer; font-size:14px }
+.topic-finding blockquote { margin:6px 0; padding:10px; background:#f4f8fc; font-size:14px }
+@container (max-width:780px) {
+  .topic-insights { grid-template-columns:1fr }
+  .reader-search-panel .topic-search-query-row { grid-template-columns:minmax(0,1fr) auto }
+  .reader-search-panel .reader-input-wrap { grid-column:1/-1 }
+  .reader-search-panel .topic-search-range-label { position:absolute; clip-path:inset(50%) }
+  .reader-search-panel .topic-search-query-row select,.reader-search-panel .topic-search-query-row > button { grid-column:auto }
+  .sample-chart { gap:9px; font-size:13px }
+  .topic-insights section { padding:12px }
+}
