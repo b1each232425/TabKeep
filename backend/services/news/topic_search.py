@@ -4,7 +4,6 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import os
 import json
 import re
 import secrets
@@ -30,6 +29,7 @@ from services.news.video_comment_jobs import VideoCommentCollectionError, video_
 
 VIDEO_PROVIDERS = {"douyin", "bilibili", "kuaishou"}
 CURRENT_BROWSER_PROVIDERS = {"zhihu", *VIDEO_PROVIDERS}
+LOGIN_CHECK_TTL = timedelta(hours=72)
 AUTH_PROVIDERS = {"tieba", "zhihu", "weibo", *VIDEO_PROVIDERS}
 PROVIDER_TITLES = {
     "local": "本地资讯",
@@ -107,7 +107,7 @@ _LOGIN_WALL_TEXT = (
 )
 _CHALLENGE_TEXT = ("安全验证", "访问过于频繁", "操作频繁", "验证码")
 _TIEBA_ORIGIN = "https://tieba.baidu.com"
-_TIEBA_PC_SIGN_SECRET = os.getenv("TABKEEP_TIEBA_PC_SIGN_SECRET", "").strip()
+_TIEBA_PC_SIGN_SECRET = "36770b1f34c9bbf2e7d1a99d2b82fa9e"
 
 
 @dataclass
@@ -247,12 +247,33 @@ class TopicSearchBrowser:
         except (OSError, ValueError):
             return False
 
+    def _remember_verified(self, provider: str) -> None:
+        if not self._has_saved_login(provider):
+            return
+        path = self._marker_path(provider)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["verifiedAt"] = _now_iso()
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            temp.replace(path)
+        except (OSError, ValueError):
+            logger.warning("topic_search_login provider={} stage=save_verification", provider)
+        self._session_states[provider] = "connected"
+        self._session_errors.pop(provider, None)
+
     def _is_connected(self, provider: str) -> bool:
-        if self._session_states.get(provider) != "connected" or not self._has_saved_login(provider):
+        if self._session_states.get(provider) == "unavailable" or not self._has_saved_login(provider):
             return False
-        if provider in CURRENT_BROWSER_PROVIDERS:
-            return bool(self._extension_client(provider))
-        return provider in self._authenticated_contexts
+        try:
+            data = json.loads(self._marker_path(provider).read_text(encoding="utf-8"))
+            stamp = datetime.fromisoformat(data.get("verifiedAt", data["connectedAt"]).replace("Z", "+00:00"))
+            age = datetime.now(timezone.utc) - stamp
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return False
+        return timedelta(0) <= age < LOGIN_CHECK_TTL and (
+            provider not in CURRENT_BROWSER_PROVIDERS or bool(data.get("extensionId"))
+        )
 
     async def _platform_cookies(self, provider: str, context: BrowserContext) -> list[Any]:
         cookies = await context.cookies(_SESSION_ORIGINS[provider])
@@ -272,7 +293,7 @@ class TopicSearchBrowser:
         cookies = await self._platform_cookies(provider, context)
         if not any(cookie["name"] in _LOGIN_COOKIE_NAMES[provider] for cookie in cookies):
             raise _LoginExpired
-        self._session_states[provider] = "connected"
+        self._remember_verified(provider)
         return cookies
 
     async def check_login(self, provider: str, *, reconnect: bool = False) -> dict[str, Any]:
@@ -288,7 +309,7 @@ class TopicSearchBrowser:
             try:
                 result = await topic_extension.request(self._extension_client(provider), provider, "check")
                 if result["state"] == "connected":
-                    self._session_states[provider] = "connected"
+                    self._remember_verified(provider)
                 elif result["state"] == "signedOut":
                     await self.expire(provider)
                 else:
@@ -299,6 +320,8 @@ class TopicSearchBrowser:
             return self.status(provider)
         context = self._authenticated_contexts.get(provider)
         try:
+            if not reconnect and self._is_connected(provider):
+                return self.status(provider)
             if reconnect:
                 context, _ = await self._profile_page(provider)
             if context is not None:
@@ -329,7 +352,7 @@ class TopicSearchBrowser:
         if connected:
             state = "connected"
         elif self._has_saved_login(provider):
-            state = "unavailable" if state in {"connected", "unavailable"} else "unverified"
+            state = "unavailable" if state == "unavailable" else "unverified"
         else:
             state = "login_required" if state == "login_required" or preferences.get(provider) else "disconnected"
         messages = {
@@ -401,6 +424,8 @@ class TopicSearchBrowser:
                 "message": str(exc),
             }
         state = str(result.get("state") or "missing")
+        if state == "missing":
+            return self.status(provider)
         if state == "connecting":
             return {
                 "provider": provider,
@@ -911,8 +936,6 @@ def _extract_tieba_api_items(payload: Any) -> list[dict[str, Any]]:
 
 
 async def _fetch_tieba_search_response(page: Any, query: str, page_number: int) -> tuple[int, str]:
-    if not _TIEBA_PC_SIGN_SECRET:
-        raise _TiebaApiResponseError("configuration", "TIEBA_SIGN_NOT_CONFIGURED")
     page_host = (urlsplit(page.url).hostname or "").lower()
     if page_host != "tieba.baidu.com":
         response = await page.goto(
@@ -1145,6 +1168,9 @@ async def _search_provider(
     request_id: str | None = None,
 ) -> ProviderResult:
     connected = browser_sessions._is_connected(provider) if provider in AUTH_PROVIDERS else False
+    if provider == "douyin" and not (use_authenticated and browser_sessions._has_saved_login(provider)):
+        return ProviderResult([], "login_required", "请在「管理平台账号」中连接抖音并启用「使用账号搜索」。",
+                              diagnostic_stage="douyin_account_required")
     if use_authenticated and provider in AUTH_PROVIDERS and (connected or browser_sessions._has_saved_login(provider)):
         async def expired_search(status: int | None) -> ProviderResult:
             await browser_sessions.expire(provider)
@@ -1164,9 +1190,72 @@ async def _search_provider(
         try:
             if provider in CURRENT_BROWSER_PROVIDERS:
                 response = await video_topic_search.timed_search_step(provider, request_id, "extension_lookup", topic_extension.request(
-                    browser_sessions._extension_client(provider), provider, "searchExisting", query=query, page=page_number,
+                    browser_sessions._extension_client(provider), provider,
+                    "searchBackground" if provider == "douyin" else "searchExisting", query=query, page=page_number,
                 ))
+                if provider == "douyin" and response["state"] != "connected":
+                    reason = {"closed": "outdated", "signedOut": "login", "verify": "restricted"}.get(
+                        response["state"], response.get("failure"))
+                    if response["state"] == "verify":
+                        if response.get("httpStatus") == 429:
+                            reason = "rate_limit"
+                        elif response.get("failure") in ("risk", "verification", "rate_limit"):
+                            reason = response["failure"]
+                    messages = {
+                        "outdated": "请更新并重新加载 TabKeep 扩展后再搜索。",
+                        "login": "请在「管理平台账号」中重新连接抖音。",
+                        "restricted": "平台限制了后台搜索，请稍后重试。",
+                        "risk": "本次后台搜索被抖音风控拦截，请稍后重试。",
+                        "verification": "抖音要求安全验证，请先在抖音完成验证。",
+                        "rate_limit": "请求过于频繁，请稍后重试。",
+                        "platform": "抖音暂时无法完成搜索，请稍后重试。",
+                        "timeout": "抖音响应超时，请稍后重试。",
+                        "extension_timeout": "扩展响应超时，请检查浏览器连接。",
+                        "offline": "请连接浏览器扩展后再搜索。",
+                        "network": "无法连接抖音，请检查网络和扩展权限。",
+                        "empty_body": "平台返回了空响应，请稍后重试。",
+                        "http": "暂时无法访问抖音，请稍后重试。",
+                        "format": "暂时无法识别抖音返回的搜索结果。",
+                    }
+                    if reason not in messages:
+                        reason = "format"
+                    state = "login_required" if reason == "login" else (
+                        "timeout" if reason in {"timeout", "extension_timeout"} else "error")
+                    if reason == "login":
+                        await browser_sessions.expire(provider)
+                    code = response.get("code")
+                    diagnostic = reason.upper()
+                    if type(code) is int and 0 <= code <= 999999:
+                        diagnostic += f"_{code}"
+                    return ProviderResult([], state, messages[reason], connected=connected and reason != "login",
+                                          use_authenticated=reason != "login", request_mode="authenticated",
+                                          diagnostic_stage="douyin_background", error_code=diagnostic,
+                                          http_status=response.get("httpStatus"))
                 if response["state"] in {"closed", "unknown", "error"}:
+                    if provider == "zhihu":
+                        status = response.get("httpStatus")
+                        failure = response.get("failure")
+                        reason = "unknown"
+                        if response["state"] == "closed":
+                            reason = "extension_outdated"
+                            message = "请重新加载或更新 TabKeep 扩展后再搜索。"
+                        elif failure == "timeout":
+                            reason = "timeout"
+                            message = "搜索超时，请稍后重试。"
+                        elif failure == "format":
+                            reason = "format"
+                            message = "未能识别搜索结果，请在知乎确认登录状态。"
+                        elif failure == "network":
+                            reason = "network"
+                            message = "无法连接搜索服务，请检查网络和扩展的网站访问权限。"
+                        elif status in (403, 429):
+                            reason = "restricted"
+                            message = f"账号搜索暂时受限（HTTP {status}），请稍后重试。"
+                        else:
+                            message = "知乎账号搜索暂时不可用，请检查浏览器连接后重试。"
+                        return ProviderResult([], "error", message, connected=connected,
+                                              use_authenticated=True, request_mode="authenticated",
+                                              diagnostic_stage="zhihu_background", http_status=status, error_code=reason)
                     fallback = await _anonymous_search(provider, query, page_number, request_id)
                     fallback.connected = connected
                     fallback.use_authenticated = False
@@ -1180,7 +1269,7 @@ async def _search_provider(
                     browser_sessions._session_states[provider] = "unavailable"
                     return ProviderResult([], "error", "请在平台页面确认登录或完成验证，再重新检测。",
                                           diagnostic_stage="extension_check", request_mode="authenticated")
-                browser_sessions._session_states[provider] = "connected"
+                browser_sessions._remember_verified(provider)
                 if provider == "bilibili" and not response.get("videoCardsVersion"):
                     # 旧版会把导航区的视频当作搜索结果，且没有一级评论接口。
                     fallback = await _anonymous_search(provider, query, page_number, request_id)
@@ -1195,9 +1284,12 @@ async def _search_provider(
                 items = topic_extension.items(provider, response)
                 for item in items:
                     item["publishedAt"] = _normalize_page_time(str(item["publishedAt"] or ""))
+                has_more = len(items) >= SEARCH_LIMIT and provider not in {"douyin", "kuaishou"}
+                if provider in {"zhihu", "douyin"} and isinstance(response.get("hasMore"), bool):
+                    has_more = response["hasMore"]
                 return ProviderResult(items, "success" if items else "empty",
-                                      "" if items else "未在浏览器页面识别到匹配结果。",
-                                      len(items) >= SEARCH_LIMIT and provider not in {"douyin", "kuaishou"},
+                                      "" if items else "未找到匹配结果。",
+                                      has_more,
                                       connected=True, use_authenticated=True, request_mode="authenticated")
             _context, page = await browser_sessions.authenticated_page(provider)
             if provider == "weibo":
@@ -1334,6 +1426,10 @@ async def _search_provider(
                 request_mode="authenticated_api",
             )
         except Exception as exc:
+            if provider == "douyin":
+                return ProviderResult([], "error", "浏览器搜索未完成，请检查扩展连接后重试。",
+                                      diagnostic_stage="douyin_browser_error", request_mode="browser",
+                                      error_type=type(exc).__name__)
             timed_out = isinstance(exc, PlaywrightTimeoutError)
             if auth_stage == "context_start":
                 await browser_sessions.mark_unavailable(provider, exc)
@@ -1571,11 +1667,22 @@ async def search_topics(
             raise
 
     async def read_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
+        if provider == "tieba":
+            from services.news.tieba import thread_comments
+            return await thread_comments(video_item.get("url") or "")
         use_authenticated = (
             any(source == provider and result.use_authenticated for source, result in results)
             and storage.get_news_search_preferences().get(provider, False)
             and browser_sessions._is_connected(provider)
         )
+        if provider == "douyin":
+            if not use_authenticated:
+                raise VideoCommentCollectionError("login_required", "请连接抖音并启用账号搜索。", True)
+            return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
+        if provider == "zhihu":
+            if not use_authenticated:
+                raise VideoCommentCollectionError("login_required", "请连接知乎并启用账号搜索。", True)
+            return await topic_extension.zhihu_comments(browser_sessions._extension_client(provider), video_item)
         if use_authenticated:
             if provider == "weibo":
                 try:

@@ -125,6 +125,53 @@ def _normalize_threads(
     return entries
 
 
+async def thread_comments(url: str) -> list[dict]:
+    """读取公开首屏回复，排除主楼，交替取不同楼层和楼中楼。"""
+    import re
+    from services.news.video_comment_jobs import MAX_COMMENTS_PER_VIDEO, VideoCommentCollectionError
+
+    match = re.fullmatch(r"https://(?:www\.)?tieba\.baidu\.com/p/([1-9][0-9]{0,18})/?", url)
+    if not match:
+        raise VideoCommentCollectionError("failed", "无法识别贴吧帖子地址。")
+    tid = int(match[1])
+
+    async def fetch():
+        async with importlib.import_module("aiotieba").Client() as client:
+            return await client.get_posts(tid, pn=1, rn=20, with_comments=True)
+
+    try:
+        result = await asyncio.wait_for(fetch(), 12)
+    except Exception as exc:
+        raise VideoCommentCollectionError("failed", "贴吧回复加载失败，请稍后重试。") from exc
+    if result.err is not None:
+        raise VideoCommentCollectionError("failed", "贴吧暂未返回帖子回复。")
+    return _thread_replies(result.objs, tid, MAX_COMMENTS_PER_VIDEO)
+
+
+def _thread_replies(posts, tid: int, limit: int) -> list[dict]:
+    rows = {}
+    threads = [[p, *(getattr(p, "comments", None) or [])] for p in posts if p.floor > 1]
+    roots = [thread[0] for thread in threads]
+    nested = [reply for thread in threads for reply in thread[1:]]
+    reserve = min(3, len(nested), limit // 2)
+    for batch in (roots[:limit-reserve], nested[:reserve], roots[limit-reserve:], nested[reserve:]):
+        for post in batch:
+            text = _read_text(post)
+            pid = getattr(post, "pid", None)
+            if not text or not pid:
+                continue
+            rows[pid] = {
+                "key": f"tieba:{tid}:{pid}", "content": text[:2000],
+                "author": _display_name(getattr(post, "user", None)),
+                "publishedAt": _to_iso_timestamp(getattr(post, "create_time", None)),
+                "likeCount": getattr(post, "agree", None),
+                "url": f"https://tieba.baidu.com/p/{tid}",
+            }
+            if len(rows) == limit:
+                return list(rows.values())
+    return list(rows.values())
+
+
 async def fetch_forum(forum_name: str) -> list[NormalizedEntry]:
     """匿名抓取贴吧热门主题帖及每帖首屏回复。"""
     aiotieba = importlib.import_module("aiotieba")

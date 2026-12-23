@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from services import storage
+from services.knowledge.embeddings import embedding_config_ready
 from services.llm import chat_completion
 from services.news import personalization, interest_lexicon, agent, automation, db, semantic
 
@@ -245,7 +246,8 @@ async def _analyze(samples: list[Row], policy: str, prior: Row, old: Row) -> Row
     model = storage.get_model_config()
     if not model:
         raise ValueError("未启用主模型")
-    signature = _digest([_VERSION, semantic.model_signature(config), model.model, model.baseURL])
+    use_vectors = embedding_config_ready(config)
+    signature = _digest([_VERSION, semantic.model_signature(config) if use_vectors else "keywords", model.model, model.baseURL])
     facets: dict[str, Row] = {}
 
     for state in (prior, old):
@@ -269,7 +271,20 @@ async def _analyze(samples: list[Row], policy: str, prior: Row, old: Row) -> Row
         texts.extend(e["name"] for e in by_kind["activity"])
         texts.extend(s["text"] for s in samples)
     names = list(dict.fromkeys(texts))
-    if names and _allowed(policy):
+    if not use_vectors:
+        # 主模型提取的标签已经过本地词库归一化，只合并同类同名且有多篇证据的标签。
+        for kind, items in by_kind.items():
+            buckets: dict[str, list[Row]] = {}
+            for item in items:
+                buckets.setdefault(interest_lexicon.key(item["name"]), []).append(item)
+            for label, members in buckets.items():
+                if label and len(members) >= _MIN_SIZE:
+                    candidates.append({
+                        "label": members[0]["name"], "kind": kind, "confidence": 1.0,
+                        "members": [item["hash"] for item in members],
+                        "keywords": list(dict.fromkeys(item["quote"].casefold() for item in members)),
+                    })
+    elif names and _allowed(policy):
         vectors = dict(zip(names, await semantic.embed_cached(config, names), strict=True))
         candidates.extend(_article_groups(samples, axes_by_hash, vectors))
         for kind, items in by_kind.items():

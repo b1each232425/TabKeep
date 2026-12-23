@@ -131,15 +131,24 @@ class TopicSearchTests(unittest.TestCase):
         self.assertFalse(preferences["weibo"])
         self.assertTrue(storage.CONFIG_FILE.is_file())
 
-    def test_only_saved_records_are_unverified_until_checked(self) -> None:
+    def test_saved_login_reused_for_72_hours_across_restart(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
         for provider in topic_search.AUTH_PROVIDERS:
             with self.subTest(provider=provider):
-                sessions._save_login(provider)
+                now = topic_search.datetime.now(topic_search.timezone.utc)
+                with patch.object(topic_search, "_now_iso", return_value=(now - topic_search.timedelta(hours=71)).isoformat()):
+                    sessions._save_login(provider, "edge1")
                 restarted = topic_search.TopicSearchBrowser()
+                with patch.object(topic_search.topic_extension, "online", return_value=True):
+                    self.assertTrue(asyncio.run(restarted.check_login(provider))["connected"])
+                self.assertIsNone(restarted._playwright)
+                with patch.object(topic_search, "_now_iso", return_value=(now - topic_search.timedelta(hours=72)).isoformat()):
+                    sessions._save_login(provider, "edge1")
                 state = asyncio.run(restarted.check_login(provider))
                 self.assertFalse(state["connected"])
                 self.assertEqual(state["state"], "unverified")
+                restarted._remember_verified(provider)
+                self.assertTrue(topic_search.TopicSearchBrowser().status(provider)["connected"])
                 self.assertIsNone(restarted._playwright)
 
     def test_qr_login_requires_working_local_browser_before_scanning(self) -> None:
@@ -213,7 +222,7 @@ class TopicSearchTests(unittest.TestCase):
                 with self.assertRaises(topic_search._LoginExpired):
                     asyncio.run(sessions._checked_cookies(provider, context))
 
-    def test_video_login_required_expires_all_three_and_reports_anonymous_results(self) -> None:
+    def test_expired_video_logins_only_allow_anonymous_fallback_outside_douyin(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
         for provider in topic_search.VIDEO_PROVIDERS:
             sessions._save_login(provider)
@@ -226,7 +235,7 @@ class TopicSearchTests(unittest.TestCase):
             response = asyncio.run(topic_search.search_topics("测试", sorted(topic_search.VIDEO_PROVIDERS), "all", None))
         for state in response["states"]:
             if state["provider"] in topic_search.VIDEO_PROVIDERS:
-                self.assertEqual(state["state"], "auth_expired_fallback")
+                self.assertEqual(state["state"], "login_required" if state["provider"] == "douyin" else "auth_expired_fallback")
                 self.assertFalse(state["connected"])
                 self.assertFalse(state["useAuthenticated"])
                 self.assertEqual(sessions.status(state["provider"])["state"], "login_required")
@@ -404,6 +413,47 @@ class TopicSearchTests(unittest.TestCase):
                 self.assertIn(expected, line)
                 self.assertNotIn("private", line)
 
+    def test_zhihu_comment_task_uses_connected_search_account(self):
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("zhihu", "edge1")
+        storage.set_news_search_preference("zhihu", True)
+        url = "https://www.zhihu.com/question/123/answer/456"
+        result = topic_search.ProviderResult([dict(title="测试", url=url, providerId="456")],
+                                            "success", use_authenticated=True)
+        async def run():
+            from services.news.video_comment_jobs import VideoCommentJobManager
+            jobs = VideoCommentJobManager()
+            try:
+                with patch.object(topic_search, "video_comment_jobs", jobs):
+                    response = await topic_search.search_topics("测试", ["zhihu"], "all", None)
+                    for _ in range(40):
+                        task = jobs.get(response["commentTaskId"])
+                        if task["state"] not in ("queued", "running"):
+                            break
+                        await asyncio.sleep(.02)
+                    self.assertEqual(task["items"][0]["comments"][0]["content"], "评论")
+            finally:
+                await jobs.close()
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search, "_search_provider", return_value=result),
+            patch.object(topic_search.topic_extension, "request", return_value={
+                "state":"connected", "comments":[{"id":"123", "content":"评论"}]}) as call,
+        ):
+            asyncio.run(run())
+            call.assert_awaited_once_with("edge1", "zhihu", "comments", videoId="answers_456")
+
+    def test_tieba_thread_replies(self):
+        from types import SimpleNamespace
+        from services.news.tieba import _thread_replies
+        nested = SimpleNamespace(pid=42, text="楼中楼")
+        posts = [SimpleNamespace(pid=i, floor=i, text=str(i), comments=[nested] if i==2 else [])
+                 for i in range(1, 20)]
+        rows = _thread_replies(posts, 123, 10)
+        self.assertEqual(len(rows), 10)
+        self.assertNotIn("1", [row["content"] for row in rows])
+        self.assertIn("楼中楼", [row["content"] for row in rows])
+
     def test_bilibili_limited_comments_pause_between_searches(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
         sessions._save_login("bilibili", "edge1")
@@ -435,6 +485,42 @@ class TopicSearchTests(unittest.TestCase):
             public.assert_awaited_once()
             self.assertFalse(result.use_authenticated)
             self.assertTrue(sessions._has_saved_login("bilibili"))
+
+    def test_douyin_account_search_background_only(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge1")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request") as send,
+            patch.object(topic_search, "_anonymous_search") as public,
+        ):
+            self.assertEqual(asyncio.run(topic_search._search_provider("douyin", "blg", 1, False)).state,
+                             "login_required")
+            send.assert_not_called()
+            send.return_value = {"state": "connected", "hasMore": True, "items": [
+                {"title":"blg","url":"https://www.douyin.com/video/123"}]}
+            result = asyncio.run(topic_search._search_provider("douyin", "blg", 1, True))
+            send.assert_awaited_once_with("edge1", "douyin", "searchBackground", query="blg", page=1)
+            self.assertEqual(result.items[0]["title"], "blg")
+            self.assertTrue(result.use_authenticated and result.has_more)
+            for response, state in [
+                ({"state":"connected","items":[]}, "empty"),
+                ({"state":"unknown","failure":"empty_body"}, "error"),
+                ({"state":"unknown","failure":"timeout"}, "timeout"),
+                ({"state":"unknown","failure":"extension_timeout"}, "timeout"),
+                ({"state":"verify","failure":"risk","httpStatus":200,"code":0}, "error"),
+                ({"state":"verify","httpStatus":429}, "error"),
+                ({"state":"verify","failure":"verification"}, "error"),
+                ({"state":"closed"}, "error"), ({"state":"signedOut"}, "login_required"),
+            ]:
+                send.return_value = response
+                result = asyncio.run(topic_search._search_provider("douyin", "blg", 1, True))
+                self.assertEqual(result.state, state)
+                if response["state"] == "verify":
+                    self.assertTrue(sessions._has_saved_login("douyin"))
+                    self.assertEqual(result.error_code, {"risk":"RISK_0", "verification":"VERIFICATION",
+                                                        None:"RATE_LIMIT"}[response.get("failure")])
+            public.assert_not_called()
 
     def test_platform_restriction_does_not_expire_login_or_retry_anonymously(self) -> None:
         sessions = topic_search.TopicSearchBrowser()

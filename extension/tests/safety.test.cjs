@@ -6,6 +6,50 @@ const fs = require("node:fs")
 const path = require("node:path")
 const scripts = new Map()
 
+test("抖音后台搜索和评论使用登录态，不访问任何标签页", async t => {
+  const calls = []
+  const {topicTool} = service("topicTool",new Proxy({}, {get(_,key){calls.push(key);throw Error()}}))
+  const cmd = {mode:"searchBackground",provider:"douyin",query:"blg",page:2}
+  const f = t.mock.method(globalThis,"fetch",async () => new Response(
+    '{"data":[{"aweme_info":{"aweme_id":7123456789123456789,"desc":"blg","create_time":1700000000}}],"has_more":1}'))
+  const result = await topicTool(cmd)
+  const [url,options] = f.mock.calls[0].arguments
+  assert.equal(options.credentials,"include")
+  assert.equal(new URL(url).searchParams.get("keyword"),"blg")
+  assert.equal(new URL(url).searchParams.get("offset"),"10")
+  assert.equal(result.items[0].url,"https://www.douyin.com/video/7123456789123456789")
+  assert.equal(result.hasMore,true)
+  for (const [body,state,failure] of [['{"data":[]}',"connected"],['',"unknown","empty_body"],
+      ['{}',"unknown","format"],['{"status_code":8}',"verify","restricted"],
+      ['{"status_code":0,"status_msg":"risk control"}',"verify","risk"],
+      ['{"status_msg":"访问过于频繁"}',"verify","rate_limit"],
+      ['{"verify_url":"https://example.org/"}',"verify","verification"],
+      ['{"status_msg":"请登录"}',"signedOut"]]) {
+    f.mock.mockImplementation(async()=>new Response(body))
+    const r = await topicTool(cmd)
+    assert.equal(r.state,state)
+    assert.equal(r.failure,failure)
+  }
+  f.mock.mockImplementation(async()=>new Response('{"comments":[{"cid":91,"text":"回复"}]}'))
+  const reply = await topicTool({mode:"comments",provider:"douyin",videoId:"123"})
+  assert.equal(reply.comments[0].content,"回复")
+  assert.deepEqual(calls,[])
+})
+
+test("抖音只复用同站同关键词搜索页，允许附加参数并在注入时核对完整网址", async () => {
+  const url = "https://www.douyin.com/search/blg?type=general#top"
+  const tabs = [{id:1,url:"https://example.org/search/blg"}, {id:2,url:url.replace("blg","blg2")},
+    {id:3,url,incognito:true}, {id:4,url,discarded:true}]
+  const {topicTool} = service("topicTool", {
+    tabs:{query:async()=>tabs},
+    scripting:{executeScript:async({target,args})=>[{result:{state:"connected",id:target.tabId,url:args[3]}}]}
+  })
+  const cmd = {mode:"searchExisting",provider:"douyin",query:"blg"}
+  assert.equal((await topicTool(cmd)).state,"closed")
+  tabs.push({id:5,url})
+  assert.deepEqual(await topicTool(cmd),{state:"connected",id:5,url})
+})
+
 test("抖音登录识别区分本人主页、普通页面、登录入口和安全验证", async () => {
   const location = {protocol:"https:", hostname:"www.douyin.com", pathname:"/user/self"}
   let label = "编辑资料"
@@ -32,6 +76,25 @@ test("抖音登录识别区分本人主页、普通页面、登录入口和安�
   assert.equal(await poll(),"signedOut")
   document.title = "安全验证"
   assert.equal(await poll(),"verify")
+})
+
+test("知乎评论仅请求对应原文，不创建或操作标签页", async t => {
+  const {topicTool} = service("topicTool", {})
+  const cmd = {mode:"comments", provider:"zhihu"}
+  const fetchMock = t.mock.method(globalThis,"fetch",async (url,options)=>{
+    assert.equal(options.credentials,"include")
+    return new Response('{"data":[{"id":1234567890123456789,"content":"<p>反馈</p>","like_count":2}]}')
+  })
+  for (const kind of ["articles","answers","questions"]) {
+    const r = await topicTool({...cmd,videoId:kind+"_123"})
+    assert.equal(r.comments[0].content,"反馈")
+    assert.equal(r.comments[0].id,"1234567890123456789")
+    assert.ok(fetchMock.mock.calls.at(-1).arguments[0].includes("/"+kind+"/123/root_comment?"))
+  }
+  assert.equal((await topicTool({...cmd,videoId:"answers_123/other"})).state,"error")
+  assert.equal(fetchMock.mock.callCount(),3)
+  fetchMock.mock.mockImplementation(async()=>new Response("",{status:403}))
+  assert.equal((await topicTool({...cmd,videoId:"answers_123"})).state,"verify")
 })
 
 function service(name, chrome, imports = {}) {
@@ -240,6 +303,45 @@ test("本机通信不可用时保留配对码，服务离线时不假报成功",
   assert.deepEqual(await pair.connectDesktop(), { connected: false, code: "000001" })
   online = false
   await assert.rejects(pair.connectDesktop())
+})
+
+test("自动保存遇到版本冲突后停止重复提交，保留窗口和原版本", async () => {
+  const session = store()
+  await session.set({ "tk.workspace.active": { id: "w", revision: 12, name: "测试", windowIds: [1] } })
+  let requests = 0
+  const { workspaceCommand } = service("workspaceSession", {
+    storage: { session, local: store() }, windows: { getAll: async () => [{ id: 1 }] }
+  }, {
+    "../config/api": { apiFetch: async () => { requests++; return { ok: false, status: 409 } } },
+    "./workspaces": { captureWindows: async () => ({ windows: [win(1)] }) },
+    "./browserClose": {}
+  })
+  await workspaceCommand({ action: "workspace-sync" })
+  await workspaceCommand({ action: "workspace-sync" })
+  const { active } = await workspaceCommand({ action: "workspace-status" })
+  assert.equal(requests, 1)
+  assert.equal(active.revision, 12)
+  assert.deepEqual(active.windowIds, [1])
+  assert.match(active.warning, /另存/)
+})
+
+test("悬浮球订阅 NGA 只提交板块地址，跳过帖子页和无效编号", () => {
+  const { siteTarget } = service("siteTarget", {})
+  for (const [host, query, expected] of [
+    ["bbs.nga.cn", "fid=-7&page=2", "fid=-7"],
+    ["nga.178.com", "stid=123&order_by=postdatedesc", "stid=123"],
+    ["ngabbs.com", "fid=489&stid=42", "fid=489"],
+  ]) {
+    const target = siteTarget(new URL(`https://${host}/thread.php?${query}#list`))
+    const url = "https://bbs.nga.cn/thread.php?" + expected
+    assert.equal(target.endpoint, "/news/sources")
+    assert.equal(target.url, url)
+    assert.deepEqual(target.body, { url })
+  }
+  for (const page of ["read.php?tid=42&fid=7", "thread.php", "thread.php?fid=abc", "thread.php?stid=1234567890123"]) {
+    assert.equal(siteTarget(new URL("https://bbs.nga.cn/" + page)), null)
+  }
+  assert.equal(siteTarget(new URL("https://bbs.nga.cn.example.org/thread.php?fid=7")), undefined)
 })
 
 function store() {

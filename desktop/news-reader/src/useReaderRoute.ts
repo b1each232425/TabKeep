@@ -3,11 +3,12 @@ import { useCallback, useEffect, useState } from "react"
 import type { NewsSource } from "../../src/types"
 
 export type NewsCollectionId = "all" | "frontier" | "forums" | "subscriptions" | NewsSource["sourceType"]
+const subscriptionTypes: NewsSource["sourceType"][] = ["xiaoheihe", "tieba", "nga", "steam_forum", "coolapk", "rss"]
 export const NEWS_COLLECTION_SOURCE_TYPES: Record<NewsCollectionId, NewsSource["sourceType"][] | null> = {
-  all: null,
+  all: [...trackedTypes, ...subscriptionTypes],
   frontier: trackedTypes,
   forums: ["tieba", "xiaoheihe"],
-  subscriptions: ["xiaoheihe", "tieba", "nga", "steam_forum", "coolapk", "rss"],
+  subscriptions: subscriptionTypes,
   coolapk: ["coolapk"],
   nga: ["nga"],
   steam_forum: ["steam_forum"],
@@ -23,7 +24,7 @@ export const NEWS_COLLECTION_SOURCE_TYPES: Record<NewsCollectionId, NewsSource["
 
 export type FeedMode = "latest" | "recommended"
 type ReaderRoute = {
-  page: "feed" | "history" | "search" | "daily"
+  page: "feed" | "history" | "search" | "daily" | "board" | "market" | "later" | "favorites"
   collection: NewsCollectionId
   source: string | null
   mode: FeedMode
@@ -36,7 +37,7 @@ export function supportsRecommendations(collection: NewsCollectionId) {
 
 function readRoute(): ReaderRoute {
   const params = new URLSearchParams(window.location.search)
-  const view = params.get("view")
+  const view = params.get("view") === "analysis" ? "search" : params.get("view")
   const monitor = params.get("monitor")
   const legacy = params.get("collection") ?? "all"
   const requested = legacy === "feeds" ? "rss" : legacy
@@ -45,7 +46,8 @@ function readRoute(): ReaderRoute {
   // 独立页面不使用推荐排序，返回订阅时恢复当前历史条目记住的阅读方式。
   const previous = window.history.state?.feedMode === "recommended" ? "recommended" : "latest"
   if (monitor) return { page: "feed", collection: "web_monitor", source: monitor, mode: previous }
-  if (view === "history" || view === "search" || view === "daily") {
+  if (view === "history" || view === "search" || view === "daily" || view === "board" ||
+      view === "market" || view === "later" || view === "favorites") {
     return { page: view, collection: "all", source: null, mode: previous }
   }
   return {

@@ -220,6 +220,7 @@ export interface StickyShortcutConfig {
 // -----------------------------------------------------------------------------
 
 export interface EmbeddingConfig {
+  customEndpoint?: boolean
   enabled: boolean
   baseURL: string
   apiKey: string

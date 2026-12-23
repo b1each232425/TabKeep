@@ -24,6 +24,8 @@ COMPLETED_TASK_TTL_SECONDS = 30 * 60
 EXPIRED_TOMBSTONE_SECONDS = 5 * 60
 JANITOR_INTERVAL_SECONDS = 30
 COMMENT_PROVIDER_DOMAINS = {
+    "tieba": ("tieba.baidu.com",),
+    "zhihu": ("www.zhihu.com", "zhuanlan.zhihu.com"),
     "weibo": ("weibo.com",),
     "xiaoheihe": ("www.xiaoheihe.cn",),
     "douyin": ("douyin.com",),
@@ -231,7 +233,7 @@ class VideoCommentJobManager:
                 mark_provider_paused(video, provider, video_hash)
                 return
 
-            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe", "bilibili"} else MAX_PROVIDER_CONCURRENCY))
+            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe", "bilibili", "tieba", "zhihu"} else MAX_PROVIDER_CONCURRENCY))
             pacing_lock = self._provider_pacing_locks.setdefault(provider, asyncio.Lock())
             async with semaphore:
                 # 等待并发名额期间，平台上的其他视频可能已经触发了限流或登录墙。

@@ -83,9 +83,15 @@ from services.auth import is_auth_disabled, require_api_token
 from services.news import forums, tracking, browser_history, civitai as civitai_watch, collector, db, github as github_star, images, interest, provider_credentials, topic_search, xiaoheihe, xiaoheihe_auth
 from services.news.tieba import parse_forum_name
 from services.news.web_auth import NEWS_SESSION_COOKIE, is_valid_session_exchange_origin, require_news_access
-from services.news import automation, clusters, daily, daily_archive, monitors, web_sessions
+from services.news import automation, clusters, daily, daily_archive, monitors, web_sessions, hot_board
+from services.news import board_store, topic_insights
 
 router = APIRouter(prefix="/news", tags=["资讯"])
+
+
+@router.post("/topic-analysis", dependencies=[Depends(require_news_access)])
+async def analyze_topic(body: topic_insights.TopicRequest) -> topic_insights.Report:
+    return await topic_insights.analyze(body)
 
 
 def _edition_day(day: date | None) -> date:
@@ -1050,9 +1056,12 @@ def update_interest_preferences(payload: InterestPreference, request: Request, r
         value = value.casefold()
         if payload.action == "reduce" or len(value) > 64 or not any(c.isalnum() for c in value):
             raise HTTPException(status_code=422, detail="请填写有效话题，最多 64 个字符")
-    elif payload.action not in {"reduce", "reset"} or not value:
+    elif payload.kind == "author":
+        if payload.action not in {"block", "reset"} or not value:
+            raise HTTPException(422, "请填写作者名")
+    elif payload.action not in {"reduce", "block", "reset"} or not value:
         raise HTTPException(status_code=422, detail="无效的来源偏好")
-    elif payload.action == "reduce" and not db.get_source(value):
+    elif payload.action != "reset" and not db.get_source(value):
         raise HTTPException(status_code=404, detail="来源已移除")
     db.set_interest_preference(payload.kind, value, payload.action)
     return get_interest_preferences(request, response)
@@ -1065,7 +1074,7 @@ async def analyze_interests(request: Request, response: Response) -> InterestPre
     ):
         raise HTTPException(403, "请从桌面端打开资讯工作台后分析。")
     if not automation.models_ready() or db.background_policy() == "off":
-        raise HTTPException(409, "请启用主模型和语义检索，并恢复资讯后台处理。")
+        raise HTTPException(409, "请启用主模型并恢复资讯后台处理。")
     try:
         await asyncio.wait_for(clusters.refresh(manual=True), timeout=120)
     except Exception as exc:
@@ -1410,6 +1419,41 @@ def local_search(q: str = Body(embed=True, max_length=120)):
     rows, _ = db.search_items(q, None, 20, 0)
     return [{"title": row["title"], "url": row["url"], "source": row["source_title"]}
             for row in rows if row.get("url")]
+
+
+@router.get("/charts", dependencies=[Depends(require_news_access)])
+def list_charts():
+    return [{"id": key, "title": config[0]} for key, config in hot_board.PLATFORMS.items()]
+
+
+@router.get("/charts/{platform}", dependencies=[Depends(require_news_access)])
+async def get_chart(platform: str, refresh: bool = False, day: date | None = None):
+    if platform not in hot_board.PLATFORMS:
+        raise HTTPException(404, "没有此榜单")
+    chart = (await asyncio.to_thread(board_store.snapshot, platform, day.isoformat())
+             if day else await hot_board.chart(platform, refresh))
+    return await asyncio.to_thread(board_store.present, platform, chart)
+
+
+@router.post("/charts/{platform}/{item_id}/read-later", dependencies=[Depends(require_news_access)])
+def save_chart_item(platform: str, item_id: str):
+    return board_store.save("later", hot_board.lookup(platform, item_id))
+
+
+@router.get("/shelf/{kind}", dependencies=[Depends(require_news_access)])
+def news_shelf(kind: Literal["later", "favorites"]):
+    return board_store.shelf(kind)
+
+
+@router.post("/shelf/{kind}", dependencies=[Depends(require_news_access)])
+def save_to_news_shelf(kind: Literal["later", "favorites"], item_id: str = Body(embed=True),
+                       platform: str | None = Body(None, embed=True)):
+    return board_store.save(kind, hot_board.lookup(platform, item_id) if platform else db.get_item(item_id))
+
+
+@router.delete("/shelf/{kind}", dependencies=[Depends(require_news_access)])
+def remove_from_news_shelf(kind: Literal["later", "favorites"], url: str = Body(embed=True)):
+    return board_store.remove(kind, url)
 
 
 @router.get(

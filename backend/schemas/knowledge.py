@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -8,15 +10,28 @@ DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
 class EmbeddingConfig(BaseModel):
     enabled: bool = False
+    customEndpoint: bool = False
     baseURL: str = DEFAULT_EMBEDDING_BASE_URL
     apiKey: str = ""
     model: str = DEFAULT_EMBEDDING_MODEL
 
     @model_validator(mode="after")
     def fill_default_provider(self) -> "EmbeddingConfig":
+        if self.customEndpoint:
+            self.baseURL = self.baseURL.strip().rstrip("/")
+            self.model = self.model.strip()
+            url = urlsplit(self.baseURL)
+            if (not url.hostname or url.username is not None or url.query or url.fragment
+                    or not self.model or not (url.scheme == "https" or (self.local and url.scheme == "http"))):
+                raise ValueError("请填写 HTTPS 向量服务地址和模型名，本机服务也可使用 HTTP")
+            return self
         self.baseURL = DEFAULT_EMBEDDING_BASE_URL
         self.model = DEFAULT_EMBEDDING_MODEL
         return self
+
+    @property
+    def local(self) -> bool:
+        return urlsplit(self.baseURL).hostname in {"localhost", "127.0.0.1", "::1"}
 
 
 class RerankConfig(BaseModel):

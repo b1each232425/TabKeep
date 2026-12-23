@@ -6,6 +6,9 @@ import { SplitPane } from "../../src/components/interaction"
 import { Skeleton } from "../../src/components/data"
 import { ReaderDialog } from "./ReaderDialog"
 import { DailyBriefPanel } from "./DailyBriefPanel"
+import { NewsBoard } from "./NewsBoard"
+import { Market, SaveNews, Shelf } from "./NewsLibrary"
+import { Store, Star, Clock3, ListFilter } from "lucide-react"
 import { DeleteMonitorDialog, MonitorManager } from "./MonitorManager"
 import { useNewsBackground } from "./NewsBackground"
 import { MonitorDetail, ProjectDetail } from "./UpdateDetail"
@@ -18,10 +21,13 @@ import {
   AlertCircle,
   ArrowUpRight,
   CalendarDays,
+  LayoutDashboard,
   Check,
   ChevronDown,
   ChevronRight,
   Gamepad2,
+  MessageSquare,
+  Boxes,
   GitBranch,
   History as HistoryIcon,
   ImageOff,
@@ -468,7 +474,8 @@ export function NewsReader() {
   const { collection: selectedCollectionId, source: selectedSourceId } = route
   const topicSearchOpen = route.page === "search"
   const dailyOpen = route.page === "daily"
-  const standalone = topicSearchOpen || dailyOpen
+  const boardOpen = route.page === "board"
+  const standalone = route.page !== "feed" && route.page !== "history"
   const showModes = route.page === "feed" && supportsRecommendations(selectedCollectionId)
   const monitorScope = route.page === "feed" && selectedCollectionId === "web_monitor" && !selectedSourceId
     ? route.stopped ? "stopped" : "current" : undefined
@@ -1003,6 +1010,29 @@ export function NewsReader() {
     )
   }
 
+  function renderLatest(rows: NewsItem[]) {
+    if (selectedSourceId || selectedView !== "latest") return rows.map(renderRow)
+    const groups = new Map<string, NewsItem[]>()
+    for (const row of rows) {
+      // 仅折叠不同来源指向相同原文的条目，保留网页监控和项目更新的时间线。
+      const type = itemType(row)
+      const key = type && !isTracked(type) && type !== "web_monitor" && isSafeWebUrl(row.url)
+        ? row.url : row.id
+      const group = groups.get(key)
+      if (group && !group.some(item => item.sourceId === row.sourceId)) group.push(row)
+      else groups.set(group ? row.id : key, [row])
+    }
+    return Array.from(groups.values(), ([first,...copies]) => copies.length ? (
+      <div key={first.id}>
+        {renderRow(first)}
+        <details className="reader-reprints" open={copies.some(copy=>copy.id===selectedItem?.id) || undefined}>
+          <summary>其他来源（{copies.length}）</summary>
+          {copies.map(renderRow)}
+        </details>
+      </div>
+    ) : renderRow(first))
+  }
+
   return (
     <div className="reader-shell">
       <header className="reader-topbar">
@@ -1012,9 +1042,9 @@ export function NewsReader() {
             <span className="reader-brand-name">Tab<span>Keep</span></span>
             <span className="reader-brand-section">资讯</span>
           </a>
-          {sourcesReady && <span className="reader-local-state">{sources.length} 个订阅源</span>}
+          {!boardOpen && sourcesReady && <span className="reader-local-state">{sources.length} 个订阅源</span>}
         </div>
-        <div className="reader-topbar-actions">
+        {!boardOpen && <div className="reader-topbar-actions">
           {background.trigger}
           <button
             className="reader-button reader-button-secondary"
@@ -1043,7 +1073,7 @@ export function NewsReader() {
             <Plus aria-hidden="true" />
             <span>添加来源</span>
           </button>
-        </div>
+        </div>}
       </header>
 
       <main className="reader-content">
@@ -1082,23 +1112,36 @@ export function NewsReader() {
               </div>
             </div>
             <nav className="reader-view-list" aria-label="资讯视图">
+              <button type="button" className={"reader-source-row " + (boardOpen ? "is-selected" : "")}
+                aria-pressed={boardOpen} onClick={() => navigate({ page: "board", collection: "all", source: null, mode: route.mode })}>
+                <LayoutDashboard aria-hidden="true" /><span className="reader-source-name">资讯看板</span>
+              </button>
               <button type="button" className={"reader-source-row " + (dailyOpen ? "is-selected" : "")}
                 aria-pressed={dailyOpen} onClick={() => navigate({ page: "daily", collection: "all", source: null, mode: route.mode })}>
                 <CalendarDays aria-hidden="true" /><span className="reader-source-name">智能日报</span>
-              </button>
-              <button type="button" className={"reader-source-row " + (route.page === "history" ? "is-selected" : "")}
-                aria-pressed={route.page === "history"} onClick={() => navigate({ page: "history", collection: "all", source: null, mode: route.mode })}>
-                <HistoryIcon aria-hidden="true" /><span className="reader-source-name">浏览记录</span>
-                <span className="reader-source-count">{route.page === "history" ? total : ""}</span>
               </button>
               <button type="button" className={"reader-source-row " + (topicSearchOpen ? "is-selected" : "")}
                 aria-pressed={topicSearchOpen} onClick={() => navigate({ page: "search", collection: "all", source: null, mode: route.mode })}>
                 <Search aria-hidden="true" /><span className="reader-source-name">话题搜索</span>
               </button>
               <MonitorManager changed={handleMonitorChange} background={background.monitor} />
+              <button type="button" className="reader-source-row" onClick={() => setInterestContext({item:null})}>
+                <ListFilter aria-hidden="true"/><span className="reader-source-name">兴趣与屏蔽</span>
+              </button>
+              <div className="reader-sidebar-section-label">我的阅读</div>
+              {([["later","稍后再看",Clock3],["favorites","我的收藏",Star],["history","浏览记录",HistoryIcon]] as const).map(([page,label,Icon]) =>
+                <button key={page} type="button" className={"reader-source-row " + (route.page === page ? "is-selected" : "")}
+                  aria-pressed={route.page===page} onClick={()=>navigate({page,collection:"all",source:null,mode:route.mode})}>
+                  <Icon aria-hidden="true"/><span className="reader-source-name">{label}</span>
+                  {page==="history" && route.page===page && <span className="reader-source-count">{total}</span>}
+                </button>)}
             </nav>
             <SourceSearch sources={sources} selectedId={selectedSourceId} onSelect={selectSource}>
             <div className="reader-source-tree">
+              <button type="button" className={"reader-tree-all " + (route.page==="market"?"is-selected":"")}
+                aria-pressed={route.page==="market"} onClick={()=>navigate({page:"market",collection:"all",source:null,mode:route.mode})}>
+                <span className="reader-source-icon"><Store size={16}/></span><span className="reader-source-name">订阅源市场</span>
+              </button>
               <button
                 type="button"
                 className={"reader-tree-all " + (allSourcesSelected ? "is-selected" : "")}
@@ -1202,7 +1245,13 @@ export function NewsReader() {
             </SourceSearch>
           </aside>
 
-          {dailyOpen ? (
+          {route.page === "market" ? (
+            <Market sources={sources} changed={reloadFeeds}/>
+          ) : route.page==="favorites" || route.page==="later" ? (
+            <Shelf key={route.page} kind={route.page}/>
+          ) : boardOpen ? (
+            <NewsBoard key={reloadVersion} onError={handleApiError} />
+          ) : dailyOpen ? (
             <DailyBriefPanel onManageInterests={() => setInterestContext({ item: null })} reloadVersion={reloadVersion}
               onFeedback={() => cache.invalidate()} onUnauthorized={handleApiError} />
           ) : topicSearchOpen ? (
@@ -1317,7 +1366,7 @@ export function NewsReader() {
                 ) : (
                   <div className="reader-item-list" aria-label="已收集的资讯" ref={listPanel}
                     onScroll={event => { cache.position().list = event.currentTarget.scrollTop }}>
-                    {primary.map(renderRow)}
+                    {renderLatest(primary)}
                     {archive.length > 0 && (
                       <button type="button" className="reader-archive-toggle" aria-expanded={historyExpanded}
                         onClick={() => {
@@ -1464,6 +1513,9 @@ export function NewsReader() {
                         <GitHubActivityDetails sourceId={item.sourceId} day={item.githubActivityDay} eventCount={item.githubActivityEventCount ?? 0} />
                       )}
                       <div className="reader-item-actions">
+                        {isSafeWebUrl(item.url) && <span key={item.id} className="news-save-actions">
+                          <SaveNews id={item.id} kind="later"/><SaveNews id={item.id} kind="favorites"/>
+                        </span>}
                         {showFeedback && <div className="reader-feedback-actions" aria-label="资讯反馈">
                           <button type="button" className={"reader-feedback-button " + (item.userFeedback === "like" ? "is-selected" : "")} aria-label={(item.userFeedback === "like" ? "取消赞 " : "赞 ") + displayTitle} aria-pressed={item.userFeedback === "like"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "like")}>
                             <ThumbsUp aria-hidden="true" /><span>{item.userFeedback === "like" ? "已赞" : "赞"}</span>
@@ -1524,11 +1576,6 @@ export function NewsReader() {
             games={sources.filter(source => source.isActive && source.sourceType === "steam")}
             subscribed={new Set(sources.map(source => source.url))} add={submitSource}
             error={addSourceError} clearError={() => setAddSourceError("")} /> : <>
-          <div className="tracking-options">
-            <button className="reader-button" onClick={() => startTracking("steam")}>Steam 公告与价格</button>
-            <button className="reader-button" onClick={() => startTracking("steam_forum")}>Steam 讨论区</button>
-            <button className="reader-button" onClick={() => startTracking("huggingface")}>搜索 Hugging Face</button>
-          </div>
           <form className="reader-add-source-form" onSubmit={(event) => void handleAddSource(event)}>
             <label htmlFor="reader-feed-url">订阅地址</label>
             <div className="reader-add-row">
@@ -1561,13 +1608,32 @@ export function NewsReader() {
                 )}
               </div>
             )}
-            <p id="reader-feed-help">
-              Steam 讨论区链接订阅帖子，商店链接追踪公告和价格。
-              <br />NGA 支持公开板块或 RSSHub 订阅链接。也支持贴吧主页、小黑盒和 RSS/Atom。
-              <br />Hugging Face 支持模型、数据集和作者主页。微博请使用 RSSHub 用户路由（/weibo/user/UID）。
-            </p>
+            <details className="source-link-help">
+              <summary><ChevronRight aria-hidden="true" />支持哪些链接？</summary>
+              <dl id="reader-feed-help">
+                <dt>订阅源</dt><dd>RSS、Atom 或 RSSHub 链接</dd>
+                <dt>论坛与社区</dt><dd>NGA 公开板块、贴吧主页、小黑盒链接</dd>
+                <dt>Steam</dt><dd>商店页追踪公告与价格，讨论区链接订阅帖子</dd>
+                <dt>Hugging Face</dt><dd>模型、数据集或作者主页</dd>
+                <dt>微博</dt><dd>RSSHub 用户路由（/weibo/user/UID）</dd>
+              </dl>
+            </details>
             {addSourceError && <p className="reader-add-source-error" role="alert">{addSourceError}</p>}
           </form>
+          <section className="source-search">
+            <h3>按名称搜索</h3>
+            <div className="tracking-options">
+              <button type="button" disabled={submitting} onClick={() => startTracking("steam")}>
+                <Gamepad2 aria-hidden="true" /><span>Steam 游戏<small>公告与价格</small></span>
+              </button>
+              <button type="button" disabled={submitting} onClick={() => startTracking("steam_forum")}>
+                <MessageSquare aria-hidden="true" /><span>Steam 讨论区<small>游戏社区帖子</small></span>
+              </button>
+              <button type="button" disabled={submitting} onClick={() => startTracking("huggingface")}>
+                <Boxes aria-hidden="true" /><span>Hugging Face<small>模型与数据集</small></span>
+              </button>
+            </div>
+          </section>
           <div className="reader-add-source-footer">
             <div>
               <strong>从账号导入订阅</strong>

@@ -1796,10 +1796,12 @@ def list_sources() -> list[dict[str, object]]:
 
 
 def count_items() -> int:
-    """统计全部历史资讯，包含已移除订阅源的文章。"""
+    """统计全部来源的历史资讯，保留已移除订阅的文章，排除当前和已停止的网页监控。"""
     with connect() as connection:
         row = connection.execute(
-            f"SELECT COUNT(*) FROM news_items AS i WHERE {_visible_item_predicate()}"
+            f"""SELECT COUNT(*) FROM news_items AS i
+                JOIN news_sources AS s ON s.id = i.source_id
+                WHERE s.source_type <> 'web_monitor' AND {_visible_item_predicate()}"""
         ).fetchone()
     return int(row[0]) if row else 0
 
@@ -2066,7 +2068,7 @@ def daily_candidates(day: str) -> list[dict[str, object]]:
     with connect() as connection:
         rows = connection.execute(
             f"""
-            SELECT i.id, i.source_id, i.title, i.dedupe_key, i.url, i.content,
+            SELECT i.id, i.source_id, i.title, i.dedupe_key, i.url, i.content, i.author,
                    i.published_at, {seen} AS fetched_at, s.source_type, s.title AS source_title,
                    t.translated_title, t.translated_content, {_ITEM_FEEDBACK_SQL} AS user_feedback,
                    (SELECT a.result_json FROM news_agent_tasks a
@@ -2102,6 +2104,8 @@ def daily_candidates(day: str) -> list[dict[str, object]]:
             lines.append(event["event_title"])
     for key, project in projects.items():
         items.append({**project, "content": " · ".join(titles[key])})
+    from .personalization import apply_preferences
+    items = apply_preferences(items, [p for p in interest_preferences() if p["action"] == "block"])
     return sorted((item for item in items if item["user_feedback"] != "not_interested"),
                   key=lambda item: str(item["fetched_at"]), reverse=True)
 
@@ -2130,8 +2134,13 @@ def list_items(
         placeholders = ", ".join("?" for _ in source_types)
         conditions.append(f"s.source_type IN ({placeholders})")
         params.extend(source_types)
-    where_sql = "WHERE " + " AND ".join(conditions) if conditions else ""
     with connect() as connection:
+        blocks = connection.execute("SELECT kind,value,action FROM interest_preferences WHERE action='block'").fetchall()
+        if blocks:
+            from .personalization import block_filter
+            connection.create_function("news_allowed", 4, block_filter([dict(row) for row in blocks]), deterministic=True)
+            conditions.append("news_allowed(i.source_id,i.author,i.title,i.content)")
+        where_sql = "WHERE " + " AND ".join(conditions)
         total = int(
             connection.execute(
                 f"""

@@ -93,7 +93,7 @@ export function useNewsBackground(ready: boolean) {
           onClick={() => void save()}>{saving ? "保存中…" : "保存设置"}</button>}
       </>}>
       {policy && <>
-        <p className="background-explanation">主模型与语义检索都启用后，默认仅处理新内容。资讯、兴趣词和监控变化可能发送给模型或翻译服务并产生费用。当前有 {policy.queued} 项待处理。</p>
+      <p className="background-explanation">启用主模型后默认仅处理新内容。未配置向量模型时，按关键词和阅读偏好推荐。资讯、兴趣词和监控变化可能发送给模型或翻译服务并产生费用。当前有 {policy.queued} 项待处理。</p>
         <fieldset className="background-options" aria-label="处理范围" disabled={!policy.canManage || saving}>
           {(Object.keys(modes) as Mode[]).map(mode => <label key={mode}>
             <input type="radio" name="background" value={mode} checked={(choice ?? policy.mode) === mode}

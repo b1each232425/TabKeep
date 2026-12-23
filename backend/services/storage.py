@@ -87,7 +87,7 @@ def init() -> None:
         knowledge = _state["knowledgeConfig"]
         if knowledge:
             emb = knowledge.get("embedding") or {}
-            if (emb.get("baseURL") or DEFAULT_EMBEDDING_BASE_URL).rstrip("/") != DEFAULT_EMBEDDING_BASE_URL:
+            if not emb.get("customEndpoint") and (emb.get("baseURL") or DEFAULT_EMBEDDING_BASE_URL).rstrip("/") != DEFAULT_EMBEDDING_BASE_URL:
                 # 旧供应商的密钥和资料都不能自动发送到新地址。
                 if emb.get("apiKey"):
                     _state["legacyEmbeddingKey"] = emb["apiKey"]
@@ -150,7 +150,9 @@ def model_settings() -> dict:
 
 def _knowledge_data(config: KnowledgeConfig) -> dict:
     data = config.model_dump()
-    data["embedding"]["apiKey"] = _resolve(config.embedding.apiKey, get_knowledge_config().embedding.apiKey)
+    previous = get_knowledge_config().embedding
+    data["embedding"]["apiKey"] = _resolve(config.embedding.apiKey, previous.apiKey,
+                                           config.embedding.baseURL == previous.baseURL)
     return data
 
 
