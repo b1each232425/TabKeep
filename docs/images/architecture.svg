@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="636" viewBox="0 0 1080 636" role="img" aria-labelledby="title description">
+  <title id="title">TabKeep 项目架构</title>
+  <desc id="description">TabKeep 由后端、软件前端和浏览器扩展组成。各列按模块列出主要服务和功能。</desc>
+  <style>
+    text { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #16324c; }
+    .brand { font-size: 30px; font-weight: 700; }
+    .heading { font-size: 22px; font-weight: 700; }
+    .stack { font-size: 16px; fill: #405671; }
+    .service { font-size: 20px; font-weight: 600; }
+    .detail { font-size: 17px; fill: #486078; }
+    .icon { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <g id="branches" fill="none" stroke="currentColor">
+      <path d="M30 84V428M30 124h18M30 200h18M30 276h18M30 352h18M30 428h18" stroke-width="2" stroke-opacity=".36"/>
+      <g fill="currentColor" stroke="white" stroke-width="2">
+        <circle cx="30" cy="124" r="5"/><circle cx="30" cy="200" r="5"/>
+        <circle cx="30" cy="276" r="5"/><circle cx="30" cy="352" r="5"/>
+        <circle cx="30" cy="428" r="5"/>
+      </g>
+    </g>
+  </defs>
+
+  <rect width="1080" height="636" rx="18" fill="#f4f7fb"/>
+  <path d="M540 90v46M194 136v-13q0-10 10-10h672q10 0 10 10v13" fill="none" stroke="#819bb7" stroke-width="2.5"/>
+  <g transform="translate(426 22)">
+    <rect width="228" height="68" rx="15" fill="white" stroke="#c2d4e7" stroke-width="1.5"/>
+    <g transform="translate(31 14)">
+      <path fill="#116abb" d="M0 4Q0 0 4 1L14 4V39L3 36Q0 35 0 32Z"/>
+      <path fill="#65baf9" d="M16 11L26 1H38Q41 1 39 4L16 27ZM16 30L23 23L38 38Q40 40 37 40H26Z"/>
+      <g fill="white"><circle cx="4" cy="6" r="1.4"/><circle cx="9" cy="7.5" r="1.4"/><circle cx="29" cy="5" r="1.4"/><circle cx="33" cy="5" r="1.4"/></g>
+    </g>
+    <text class="brand" x="83" y="44">TabKeep</text>
+  </g>
+  <g transform="translate(30 136)" color="#1268b5">
+    <rect width="328" height="474" rx="15" fill="white" stroke="#d9e3ee"/>
+    <path d="M0 84V15Q0 0 15 0H313Q328 0 328 15V84Z" fill="#e4f1ff"/>
+    <g class="icon" transform="translate(18 26)"><rect x="1" y="3" width="30" height="11" rx="3"/><rect x="1" y="19" width="30" height="11" rx="3"/><path d="M7 8.5h2M7 24.5h2"/></g>
+    <text class="heading" x="66" y="36">后端 Backend</text>
+    <text class="stack" x="66" y="62">Python · FastAPI</text>
+    <use href="#branches"/>
+    <text class="service" x="58" y="120">标签与工作空间</text>
+    <text class="detail" x="58" y="146">分组归档、会话同步、稍后再看</text>
+    <text class="service" x="58" y="196">资讯处理</text>
+    <text class="detail" x="58" y="222">订阅采集、个性化推荐、日报生成</text>
+    <text class="service" x="58" y="272">笔记与知识库</text>
+    <text class="detail" x="58" y="298">笔记写入、内容索引、知识检索</text>
+    <text class="service" x="58" y="348">模型服务</text>
+    <text class="detail" x="58" y="374">智能分类、网页摘要、漫画识别</text>
+    <text class="service" x="58" y="424">本地存储</text>
+    <text class="detail" x="58" y="450">SQLite、文件、向量索引</text>
+  </g>
+  <g transform="translate(376 136)" color="#5848aa">
+    <rect width="328" height="474" rx="15" fill="white" stroke="#d9e3ee"/>
+    <path d="M0 84V15Q0 0 15 0H313Q328 0 328 15V84Z" fill="#eeebff"/>
+    <g class="icon" transform="translate(18 26)"><rect x="1" y="3" width="30" height="21" rx="3"/><path d="M16 24v6M9 30h14M2 10h28"/></g>
+    <text class="heading" x="66" y="36">软件前端 Desktop</text>
+    <text class="stack" x="66" y="62">React · Tauri 2 · Rust</text>
+    <use href="#branches"/>
+    <text class="service" x="58" y="120">桌面主界面</text>
+    <text class="detail" x="58" y="146">概览、标签管理、工作空间切换</text>
+    <text class="service" x="58" y="196">资讯阅读器</text>
+    <text class="detail" x="58" y="222">资讯看板、话题搜索、订阅管理</text>
+    <text class="service" x="58" y="272">桌面便签</text>
+    <text class="detail" x="58" y="298">独立窗口、Markdown 编辑、提醒</text>
+    <text class="service" x="58" y="348">翻译工具</text>
+    <text class="detail" x="58" y="374">划词翻译、截图识字、区域翻译</text>
+    <text class="service" x="58" y="424">系统集成</text>
+    <text class="detail" x="58" y="450">全局快捷键、托盘、应用更新</text>
+  </g>
+  <g transform="translate(722 136)" color="#08766a">
+    <rect width="328" height="474" rx="15" fill="white" stroke="#d9e3ee"/>
+    <path d="M0 84V15Q0 0 15 0H313Q328 0 328 15V84Z" fill="#def5ef"/>
+    <g class="icon" transform="translate(18 26)"><path d="M3 5h8a5 5 0 0 1 10 0h6v7a5 5 0 0 1 0 10v8h-8a5 5 0 0 0-10 0H3v-8a5 5 0 0 0 0-10Z"/></g>
+    <text class="heading" x="66" y="36">浏览器扩展 Extension</text>
+    <text class="stack" x="66" y="62">Plasmo · React · TypeScript</text>
+    <use href="#branches"/>
+    <text class="service" x="58" y="120">标签操作</text>
+    <text class="detail" x="58" y="146">浏览器分组、批量整理、延迟加载</text>
+    <text class="service" x="58" y="196">网页收藏</text>
+    <text class="detail" x="58" y="222">正文提取、摘要预览、链接保存</text>
+    <text class="service" x="58" y="272">页面翻译</text>
+    <text class="detail" x="58" y="298">网页双语对照、视频字幕翻译</text>
+    <text class="service" x="58" y="348">网页监控</text>
+    <text class="detail" x="58" y="374">选取监控区域、采集页面内容</text>
+    <text class="service" x="58" y="424">浏览器连接</text>
+    <text class="detail" x="58" y="450">桌面配对、历史同步、账号搜索</text>
+  </g>
+</svg>
