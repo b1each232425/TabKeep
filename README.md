@@ -4,6 +4,7 @@
   <p>在 Chrome 和 Edge 中整理标签页、保存工作空间，把分散在各个平台的文章收进自己的笔记库。</p>
   <p>
     <a href="https://github.com/b1each232425/TabKeep/releases"><strong>下载 Windows 版</strong></a> ·
+    <a href="https://microsoftedge.microsoft.com/addons/detail/fenaegemljekolljlbldjflpnmafmijh"><strong>安装 Edge 扩展</strong></a> ·
     <a href="#核心功能概览">功能概览</a> ·
     <a href="#系统兼容性">系统要求</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -46,9 +47,10 @@
 ## 快速开始
 
 1. **安装桌面端。** 从 [Releases](https://github.com/b1each232425/TabKeep/releases) 下载 Windows 安装包，安装并启动 TabKeep，然后打开 Chrome 或 Edge。
-2. **找到扩展目录。** 打开 TabKeep 安装目录，找到 `browser-extension` 文件夹。
-3. **加载扩展。** 在浏览器的扩展管理页开启「开发者模式」，点击「加载已解压的扩展程序」，选择 `browser-extension` 文件夹并确认。
-4. **连接桌面端。** 从浏览器工具栏打开 TabKeep 扩展，点击「连接桌面端」。
+2. **安装浏览器扩展。** 每个浏览器配置只启用一份 TabKeep。切换到商店版前，先停用手动加载的版本。
+   - **Edge** 直接从 Microsoft Edge 加载项商店[安装 TabKeep 扩展](https://microsoftedge.microsoft.com/addons/detail/fenaegemljekolljlbldjflpnmafmijh)，无需开启开发者模式。
+   - **Chrome 或无法访问商店的 Edge** 打开 `chrome://extensions/` 或 `edge://extensions/`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择安装目录下的 `browser-extension` 文件夹。
+3. **连接桌面端。** 从浏览器工具栏打开 TabKeep，点击「连接桌面端」。若出现六位配对码，在桌面端「概览」核对后点击「允许连接」。
 
 连接后，可以先试试保存工作空间或按域名整理标签页。需要智能分组、生成摘要或翻译网页时，再[配置相应服务](#模型与翻译服务)。
 
