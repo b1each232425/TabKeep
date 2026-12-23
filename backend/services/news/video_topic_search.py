@@ -837,7 +837,7 @@ _Result = TypeVar("_Result")
 
 async def timed_search_step(provider: str, request_id: str | None, stage: str, operation: Awaitable[_Result]) -> _Result:
     """记录单步耗时，包括外层超时取消时正在等待的步骤。"""
-    if provider != "bilibili":
+    if provider not in {"bilibili", "douyin"}:
         return await operation
     started = time.perf_counter()
     state = "completed"
@@ -1631,8 +1631,6 @@ async def collect_video_comments(
     if video_id_match is None:
         raise VideoCommentCollectionError("failed", "视频链接格式无法识别。")
     if provider == "douyin":
-        if not DOUYIN_SIGNER_PATH.is_file():
-            raise VideoCommentCollectionError("failed", "当前版本未包含抖音评论组件。", error_code="COMPONENT_UNAVAILABLE")
         return await _collect_douyin_api_comments(video_id_match.group(1), target_url, context)
     if provider == "bilibili":
         api_video_id = str(video_item.get("apiVideoId") or "").strip() or None

@@ -60,6 +60,7 @@ class _PendingLogin:
     payload: dict[str, str]
     login_image: str
     poll_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    poll_task: asyncio.Task | None = None
 
 
 class TopicSearchQrAuth:
@@ -146,12 +147,19 @@ class TopicSearchQrAuth:
                 await self._finish(provider, login)
                 return {"state": "expired", "message": "二维码已过期，请重新生成。", "cookies": []}
             try:
-                if provider == "tieba":
-                    state, message = await self._poll_tieba(login)
-                elif provider == "zhihu":
-                    state, message = await self._poll_zhihu(login)
-                else:
-                    state, message = await self._poll_weibo(login)
+                poller = {"tieba": self._poll_tieba, "zhihu": self._poll_zhihu, "weibo": self._poll_weibo}[provider]
+                # 单独取消平台长轮询，保留调用方的 HTTP 请求以正常返回。
+                login.poll_task = asyncio.create_task(poller(login))
+                try:
+                    state, message = await login.poll_task
+                except asyncio.CancelledError:
+                    if self._pending.get(provider) is login:
+                        raise
+                    return {"state": "missing", "message": "扫码登录已取消。", "cookies": []}
+                finally:
+                    login.poll_task = None
+                if self._pending.get(provider) is not login:
+                    return {"state": "missing", "message": "扫码登录已取消。", "cookies": []}
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 await self._finish(provider, login)
@@ -197,13 +205,13 @@ class TopicSearchQrAuth:
             return {"state": "connected", "message": "扫码确认成功。", "cookies": cookies}
 
     async def cancel(self, provider: str) -> None:
-        login = self._pending.get(provider)
+        login = self._pending.pop(provider, None)
         if login is None:
             return
+        if login.poll_task is not None:
+            login.poll_task.cancel()
         async with login.poll_lock:
-            if self._pending.get(provider) is login:
-                self._pending.pop(provider, None)
-                await login.client.aclose()
+            await login.client.aclose()
 
     async def close(self) -> None:
         for provider in list(self._pending):

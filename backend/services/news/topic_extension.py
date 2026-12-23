@@ -42,11 +42,14 @@ async def request(client: str, provider: str, mode: str, **args: Any) -> dict[st
     try:
         result = await asyncio.wait_for(tab_tool(client, {
             "action": "topic", "provider": provider, "mode": mode, **args,
-        }), 20 if mode in {"check", "search", "comments"} else 8)
+        }), 11 if mode == "searchBackground" else 20 if mode in {"check", "search", "comments"} else 8)
     except (HTTPException, asyncio.TimeoutError) as exc:
+        if mode == "searchBackground":
+            return {"state": "unknown", "failure": "extension_timeout" if isinstance(exc, asyncio.TimeoutError)
+                    or exc.status_code == 504 else "offline"}
         raise RuntimeError(OFFLINE) from exc
     # 旧扩展不认识只读搜索指令，禁止重试会新建标签的旧指令。
-    if mode == "searchExisting" and isinstance(result, dict) and result.get("state") == "error":
+    if mode in {"searchExisting", "searchBackground"} and isinstance(result, dict) and result.get("state") == "error":
         return {"state": "closed"}
     if not isinstance(result, dict) or result.get("state") not in {
         "pending", "connected", "verify", "unknown", "signedOut", "closed",
@@ -70,11 +73,58 @@ def items(provider: str, response: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+async def zhihu_comments(client: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+    from services.news.video_topic_search import _api_like_count, _api_timestamp
+
+    url = item.get("url") or ""
+    if not re.fullmatch(PATTERNS["zhihu"], url):
+        raise VideoCommentCollectionError("failed", "无法识别知乎原文地址。")
+    path = url.rstrip("/").split("/")
+    kind = {"p": "articles", "answer": "answers", "question": "questions"}[path[-2]]
+    try:
+        result = await request(client, "zhihu", "comments", videoId=f"{kind}_{path[-1]}")
+    except RuntimeError as exc:
+        raise VideoCommentCollectionError("failed", OFFLINE, True, "EXTENSION_UNAVAILABLE") from exc
+    if result["state"] == "signedOut":
+        raise VideoCommentCollectionError("login_required", "请重新登录知乎。", True)
+    if result["state"] == "verify":
+        raise VideoCommentCollectionError("limited", "知乎要求验证或限制了评论访问。", True)
+    if result["state"] != "connected" or not isinstance(result.get("comments"), list):
+        raise VideoCommentCollectionError("failed", "未能读取知乎评论，请检查扩展版本和登录状态。")
+    rows = {}
+    for row in result["comments"][:30]:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("id") or "")
+        content = str(row.get("content") or "").strip()
+        if key.isdecimal() and content:
+            rows[key] = {"key": "zhihu:" + key, "content": content[:2000], "url": url,
+                         "author": str(row.get("author") or "")[:100] or None,
+                         "publishedAt": _api_timestamp(row.get("time")),
+                         "likeCount": _api_like_count(row.get("likeCount"))}
+    if result["comments"] and not rows:
+        raise VideoCommentCollectionError("failed", "无法识别知乎评论格式。")
+    return list(rows.values())[:10]
+
+
 async def comments(client: str, provider: str, video: dict[str, Any]) -> list[dict[str, Any]]:
     try:
         result = await request(client, provider, "comments", videoId=video["url"].rstrip("/").split("/")[-1])
     except RuntimeError as exc:
         raise VideoCommentCollectionError("failed", OFFLINE, True, "EXTENSION_UNAVAILABLE") from exc
+    if provider == "douyin":
+        from services.news.video_topic_search import _api_like_count, _api_timestamp
+
+        if result["state"] == "signedOut":
+            raise VideoCommentCollectionError("login_required", "请重新连接抖音。", True)
+        if result["state"] == "verify":
+            raise VideoCommentCollectionError("limited", "抖音要求验证或暂时限制评论访问。", True)
+        if result["state"] != "connected" or not isinstance(result.get("comments"), list):
+            raise VideoCommentCollectionError("failed", "暂时无法读取抖音评论。", True)
+        return [{"key": f"douyin:{row['id']}", "content": str(row["content"])[:2000],
+                 "url": video["url"], "author": str(row.get("author") or "")[:100] or None,
+                 "publishedAt": _api_timestamp(row.get("time")), "likeCount": _api_like_count(row.get("likeCount"))}
+                for row in result["comments"][:10] if isinstance(row, dict) and row.get("id") and row.get("content")]
     if provider == "bilibili":
         from services.news.video_topic_search import _api_like_count, _api_timestamp, _top_liked_comments
 

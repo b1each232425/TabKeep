@@ -17,6 +17,31 @@ from services.news.topic_search_auth import _normalize_tieba_qr_image_url, _read
 
 
 class TopicSearchQrAuthTests(unittest.TestCase):
+    def test_cancel_interrupts_tieba_long_poll(self):
+        async def run():
+            auth = topic_search_auth.TopicSearchQrAuth()
+            started = asyncio.Event()
+            client = AsyncMock()
+            login = topic_search_auth._PendingLogin("tieba", client, topic_search_auth.time.monotonic(), {}, "")
+            auth._pending["tieba"] = login
+
+            async def waiting(_login):
+                started.set()
+                await asyncio.sleep(32)
+                return "pending", ""
+
+            with patch.object(auth, "_poll_tieba", waiting):
+                poll = asyncio.create_task(auth.poll("tieba"))
+                await asyncio.wait_for(started.wait(), 1)
+                queued = asyncio.create_task(auth.poll("tieba"))
+                await asyncio.wait_for(auth.cancel("tieba"), 1)
+                self.assertEqual((await poll)["state"], "missing")
+                self.assertEqual((await queued)["state"], "missing")
+                client.aclose.assert_awaited_once()
+                self.assertNotIn("tieba", auth._pending)
+
+        asyncio.run(run())
+
     def test_baidu_qr_image_url_accepts_host_without_scheme(self) -> None:
         self.assertEqual(
             _normalize_tieba_qr_image_url("passport.baidu.com/v2/api/qrcode?sign=test"),
