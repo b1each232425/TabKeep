@@ -120,14 +120,26 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
 
     private applyDisplay(source: HTMLElement, node: HTMLElement, fontSize?: string) {
       this.restoreSource(source)
+      const inline = node.tagName === "SPAN" && !node.dataset.stacked
       node.style.setProperty("display", this.mode === "original" ? "none" :
-        node.tagName === "SPAN" ? "inline" : "block", "important")
-      if (node.parentElement === source) node.style.setProperty("font-size", "inherit")
-      if (this.mode !== "translated" || node.dataset.failed) return
-      // Keep embedded controls, links, code and media usable in mixed paragraphs.
-      if (source.querySelector("a,button,input,select,textarea,img,video,svg,code,[tabindex],[role=button]")) return
+        inline ? "inline" : "block", "important")
       const inside = node.parentElement === source
-      if (inside && Array.from(source.children).some(child => child !== node)) return
+      const heading = source.matches("h1,h2,h3,h4,h5,h6,[role=heading]")
+      const failed = !!node.dataset.failed
+      const replace = this.mode === "translated" && !failed &&
+        !source.querySelector("a,button,input,select,textarea,img,video,svg,code,[tabindex],[role=button]") &&
+        (!inside || !Array.from(source.children).some(child => child !== node))
+      const accent = !replace && !inline && !heading && !inside
+      node.style.margin = replace ? (inside ? "0" : "var(--tk-source-margin)") :
+        inline ? "0" : inside ? ".18em 0 .3em" : "var(--tk-gap) 0 .9em"
+      if (inline) node.style.marginInlineStart = replace ? "0" : ".4em"
+      node.style.padding = failed ? ".2em .5em" : accent ? "0 .7em" : "0"
+      node.style.borderInlineStartWidth = accent ? "2px" : "0"
+      node.style.lineHeight = inline ? "inherit" : replace && !inside ? "var(--tk-source-line)" : heading ? "1.4" : "1.7"
+      node.style.fontSize = inside ? "inherit" : heading && !replace
+        ? "max(1em, calc(var(--tk-source-size) * .78))" : "var(--tk-source-size)"
+      node.style.setProperty("color", failed ? "var(--tk-error)" : replace || inline ? "inherit" : "var(--tk-secondary)", "important")
+      if (!replace) return
       const property = inside ? "font-size" : "display"
       const applied = inside ? "0px" : "none"
       if (inside) node.style.setProperty("font-size", fontSize ?? getComputedStyle(source).fontSize, "important")
@@ -248,13 +260,13 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
 
     private paint(node: HTMLElement, dark: boolean) {
       const failed = node.dataset.failed === "true"
-      const ink = failed ? (dark ? "#ffcf80" : "#864600") : (dark ? "#98d3ff" : "#176db0")
-      const surface = failed ? (dark ? "#372b1c" : "#fff6e6") : (dark ? "#142c41" : "#eff7ff")
-      node.style.setProperty("color", ink, "important")
-      node.style.setProperty("-webkit-text-fill-color", ink, "important")
+      const surface = failed ? (dark ? "#372b1c" : "#fff6e6") : "transparent"
+      node.style.setProperty("--tk-secondary", dark ? "#bfd3e6" : "#405a72")
+      node.style.setProperty("--tk-error", dark ? "#ffcf80" : "#864600")
+      node.style.setProperty("-webkit-text-fill-color", "currentColor", "important")
       node.style.setProperty("background", surface, "important")
       node.style.setProperty("text-shadow", "none", "important")
-      node.style.setProperty("border-inline-start-color", failed ? "#e5a93d" : dark ? "#69bcff" : "#1771b1", "important")
+      node.style.setProperty("border-inline-start-color", failed ? "#e5a93d" : dark ? "#47627b" : "#bed3e5", "important")
     }
 
     private readonly onMessage = (
@@ -356,6 +368,8 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       }
     }
 
+    private readonly unchanged = new WeakMap<HTMLElement, string>()
+
     private collectCandidates(root: HTMLElement): PageCandidate[] {
       const query = (selector: string) => [
         ...(root.matches(selector) ? [root] : []),
@@ -377,6 +391,25 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
             Boolean(node.textContent?.trim())
         )
 
+      // Keep independent links in compact cards separate from counters and bylines.
+      const titles = new Set<HTMLElement>()
+      const cards = new Set<HTMLElement>()
+      const cardSelector = "li,article,[role=listitem]"
+      const containers = query(cardSelector)
+      const enclosing = root.parentElement?.closest<HTMLElement>(cardSelector)
+      if (enclosing) containers.push(enclosing)
+      for (const card of containers) {
+        if (card.querySelector("p,li,article,blockquote,h1,h2,h3,h4,h5,h6,[role=heading]")) continue
+        const links = Array.from(card.querySelectorAll<HTMLElement>("a[href]"))
+          .filter(link => link.textContent?.trim() && !link.matches("[rel~=author],[rel~=tag]") &&
+            !link.querySelector("img,picture,button"))
+        if (card.querySelectorAll("a[href]").length < 2) continue
+        const clipped = links.filter(link => getComputedStyle(link).textOverflow === "ellipsis")
+        if (clipped.length) {
+          cards.add(card)
+          for (const link of clipped) if (root.contains(link)) titles.add(link)
+        }
+      }
       const textBlocks = query(textBlockSelector).filter((element) => {
         const nestedBlock = element.querySelector(textBlockSelector)
         return !nestedBlock
@@ -419,9 +452,13 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         }
       )
 
-      return elements
+      return Array.from(new Set([...titles, ...elements]))
         .filter(element => {
           if (this.sources.has(element) || element.closest(excludedSelector)) return false
+          if (element.closest("a[rel~=author],a[rel~=tag]")) return false
+          const card = element.closest<HTMLElement>(cardSelector)
+          if (card && cards.has(card) && !titles.has(element)) return false
+          if (element.matches("li,div,section") && element.querySelector("button,[role=button]")) return false
           const closed = element.closest("details:not([open])")
           return !closed || Boolean(closed.querySelector(":scope > summary")?.contains(element))
         })
@@ -436,6 +473,9 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
             element.matches("span, strong, em, b, i, small")
         }))
         .filter(({ element, text, inline }) => {
+          if (!/\p{L}/u.test(text) || this.unchanged.get(element) === text) return false
+          if (text.length < 24 && element.closest("nav,button,[role=button],[role=tab],[role=menuitem]") &&
+              /^([\p{Script=Han}\p{N}\p{P}\s]+)$/u.test(text)) return false
           const isHeading = /^H[1-6]$/.test(element.tagName)
           const isShortLabel = element.matches(
             "div, span, dt, dd, th, td, figcaption, legend, [role='heading']"
@@ -571,12 +611,16 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
             const text = result?.translatedText?.trim()
             const error = text ? undefined : result?.error || response.error || "翻译服务没有返回译文"
             const element = this.findCurrentElement(candidate)
-            const inside = candidate.inline || element?.tagName === "LI"
-            const dark = this.isDark(inside ? element : element?.parentElement ?? null)
-            return { candidate, element, dark, text, error }
+            const layout = element && this.translationLayout(element, candidate.inline)
+            return { candidate, element, layout, text, error }
           })
-          for (const { candidate, element, dark, text, error } of prepared) {
-            const inserted = element && this.renderTranslation(candidate, text ?? "", error, element, dark)
+          for (const { candidate, element, layout, text, error } of prepared) {
+            if (element && text && text.normalize("NFKC").replace(/\s+/g, "") ===
+                candidate.text.normalize("NFKC").replace(/\s+/g, "")) {
+              this.unchanged.set(element, candidate.text)
+              continue
+            }
+            const inserted = element && this.renderTranslation(candidate, text ?? "", error, element, layout)
             if (inserted && text) this.translatedCount += 1
             else this.failedCount += 1
           }
@@ -594,26 +638,50 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       this.schedule()
     }
 
+    private translationLayout(element: HTMLElement, inline: boolean) {
+      const style = getComputedStyle(element)
+      const stacked = (inline && element.matches("a") && style.textOverflow === "ellipsis" &&
+        style.display === "block") ||
+        (!inline && element.parentElement && /flex|grid/.test(getComputedStyle(element.parentElement).display) &&
+          !/flex|grid/.test(style.display))
+      const inside = stacked || inline || element.matches("li,td,th,dt,dd,figcaption,legend")
+      return { inside, stacked, dark: this.isDark(inside ? element : element.parentElement),
+        size: style.fontSize, weight: style.fontWeight, family: style.fontFamily,
+        line: style.lineHeight, margin: style.margin || "0", align: style.textAlign,
+        bottom: element.matches("p,h1,h2,h3,h4,h5,h6") ? parseFloat(style.marginBottom) || 0 : 0 }
+    }
+
     private renderTranslation(
       candidate: PageCandidate,
       text: string,
       error?: string,
       element = this.findCurrentElement(candidate),
-      dark?: boolean
+      layout = element ? this.translationLayout(element, candidate.inline) : null
     ): HTMLElement | null {
-      if (!element || this.sources.has(element)) return null
+      if (!element || !layout || this.sources.has(element)) return null
 
       const translated = document.createElement(
-        candidate.inline ? "span" : "div"
+        candidate.inline || layout.stacked ? "span" : "div"
       )
       translated.dataset.tktranslatorTranslation = "true"
       translated.setAttribute("lang", "zh-Hans")
       translated.setAttribute("dir", "auto")
-      translated.style.cssText = candidate.inline
-        ? "display:inline;margin-inline-start:.35em;padding:0 .18em;border-radius:3px;font:inherit;white-space:normal;box-decoration-break:clone;"
-        : "display:block;margin:.45em 0 .15em;padding:.35em .6em;" +
-          "border-inline-start:2px solid;border-radius:4px;overflow-wrap:anywhere;" +
-          "font:inherit;line-height:1.65;white-space:pre-wrap;"
+      translated.style.cssText = "box-sizing:border-box;max-width:100%;min-width:0;overflow-wrap:anywhere;" +
+        "border:0;border-inline-start-style:solid;font:inherit;letter-spacing:normal;text-transform:none;" +
+        (candidate.inline ? "white-space:normal;" : "white-space:pre-wrap;")
+      translated.style.setProperty("--tk-source-size", layout.size)
+      translated.style.setProperty("--tk-source-line", layout.line)
+      translated.style.setProperty("--tk-source-margin", layout.margin)
+      // 原文通常自带段后距，双语模式下让译文靠近对应原文。
+      translated.style.setProperty("--tk-gap", `calc(.35em - ${Math.max(0, layout.bottom)}px)`)
+      translated.style.fontWeight = layout.weight
+      translated.style.fontFamily = layout.family
+      translated.style.textAlign = layout.stacked ? "start" : layout.align
+      if (layout.stacked) translated.dataset.stacked = "true"
+      if (layout.stacked && candidate.inline && !error) {
+        translated.title = text
+        translated.style.cssText += "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:400;"
+      }
       if (error) {
         translated.dataset.failed = "true"
         translated.textContent = `翻译失败：${error} `
@@ -630,9 +698,8 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       } else {
         translated.textContent = text
       }
-      const inside = candidate.inline || element.tagName === "LI"
-      this.paint(translated, dark ?? this.isDark(inside ? element : element.parentElement))
-      if (inside) {
+      this.paint(translated, layout.dark)
+      if (layout.inside) {
         element.append(translated)
       } else {
         element.insertAdjacentElement("afterend", translated)
@@ -646,7 +713,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       }
       this.rendered.add(translated)
       this.sources.set(element, translated)
-      if (this.mode !== "bilingual") this.applyDisplay(element, translated)
+      this.applyDisplay(element, translated, layout.size)
       return translated
     }
 

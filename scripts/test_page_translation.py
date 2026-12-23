@@ -59,6 +59,7 @@ with sync_playwright() as pw:
         }
       }
       const exports = {}
+      const bindRss = () => () => {}
     """ + translator + menu)
     page.goto("https://example.test/")
     page.locator("#toggle").click()
