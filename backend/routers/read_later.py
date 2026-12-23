@@ -63,6 +63,12 @@ def save_pages(pages: list[Page]):
     return {"saved": len(pages)}
 
 
+def remove_pending_url(url: str) -> None:
+    with _connection() as conn:
+        init_table(conn)
+        conn.execute("DELETE FROM read_later WHERE url=? AND opened IS NULL", (url,))
+
+
 @router.post("/change")
 def change_pages(change: Change):
     with _connection() as conn:

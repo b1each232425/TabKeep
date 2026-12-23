@@ -15,6 +15,48 @@ from tests.helpers import IsolatedBackendState
 
 
 class NewsPreferencesTests(unittest.TestCase):
+    def test_shared_pending_pages(self):
+        from routers.read_later import Page, Change, save_pages, pending_pages, change_pages
+        from services.news import board_store
+        page = Page(url="https://example.org/manual", title="desktop", source="manual")
+        save_pages([page])
+        change_pages(Change(ids=[pending_pages()[0]["id"]], action="pin"))
+        item = {"url": "https://example.org/article", "title": "news"}
+        board_store.save("later", item)
+        board_store.save("favorites", item)
+        self.assertEqual(board_store.shelf("later"), [{"url": page.url, "title": page.title}, item])
+        board_store.remove("later", page.url)
+        self.assertEqual([p["url"] for p in pending_pages()], [item["url"]])
+        change_pages(Change(ids=[pending_pages()[0]["id"]], action="opened"))
+        self.assertEqual(board_store.shelf("later"), [])
+        self.assertEqual(board_store.shelf("favorites"), [item])
+
+    def test_chart_history_and_filter_before_pagination(self):
+        from services.news import board_store
+        self.add("a", ["first", "hidden", "third"])
+        self.add("b", ["fourth"])
+        with db.connect() as conn:
+            conn.execute("UPDATE news_items SET author='Tester' WHERE title='first'")
+        db.set_interest_preference("source", "b", "block")
+        db.set_interest_preference("author", "tester", "block")
+        db.set_interest_preference("topic", "hidden", "block")
+        rows, total = db.list_items(None, 1, 0)
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["title"], "third")
+        now = int(self.now.timestamp())
+        old = [{"id":"1","title":"hidden"},{"id":"2","title":"test"}]
+        new = [old[1],old[0],{"id":"3","title":"other"}]
+        board_store.record("test", {"updated":now-86400,"items":old})
+        board_store.record("test", {"updated":now,"items":new})
+        snapshot = board_store.snapshot("test", datetime.fromtimestamp(now-86400).date().isoformat())
+        self.assertEqual(snapshot["items"], old)
+        chart = board_store.present("test", board_store.snapshot("test"))
+        self.assertEqual([(r["rank"],r["previous"]) for r in chart["items"]], [(1,2),(3,0)])
+        board_store.save("favorites", rows[0])
+        self.assertEqual(board_store.shelf("favorites")[0]["title"], "third")
+        board_store.remove("favorites", rows[0]["url"])
+        self.assertEqual(board_store.shelf("favorites"), [])
+
     def setUp(self) -> None:
         self.workspace = IsolatedBackendState(f"news-pref-{self._testMethodName}")
         self.workspace.setup()
@@ -144,8 +186,9 @@ class NewsPreferencesTests(unittest.TestCase):
             self.assertEqual(update("reduce", "AI"), 422)
             self.assertEqual(update("block", " AI "), 200)
             self.assertEqual(ids(), {"one-1"})
-            self.assertEqual(client.get("/news/items", headers=self.headers).json()["total"], 3)
+            self.assertEqual(client.get("/news/items", headers=self.headers).json()["total"], 1)
             self.assertEqual(update("follow", "ai"), 200)
+            self.assertEqual(client.get("/news/items", headers=self.headers).json()["total"], 3)
             self.assertEqual(ids(), {"one-0", "one-2"})
             self.assertEqual(update("block", "入门"), 200)
             self.assertEqual(ids(), {"one-2"})

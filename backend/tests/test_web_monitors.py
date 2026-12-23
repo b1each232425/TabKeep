@@ -91,12 +91,14 @@ class WebMonitorTests(unittest.TestCase):
         self.assertEqual((task["detected"], task["notified"], task["ignored"]), (3, 2, 1))
         items, count = db.list_items(None, 50, 0, ["web_monitor"], monitor_scope="current")
         self.assertEqual(count, 1)
+        self.assertEqual(db.count_items(), 0)
         self.assertIn("1,200 → 1,201", items[0]["content"])
         self.assertNotIn("收藏数", items[0]["content"])
         self.assertEqual(len(monitors.poll("edge")["notices"]), 1)
         monitors.control(self.id, "delete")
         self.assertEqual(db.list_items(None, 10, 0, ["web_monitor"], monitor_scope="current")[1], 0)
         self.assertEqual(db.list_items(None, 10, 0, ["web_monitor"], monitor_scope="stopped")[1], 1)
+        self.assertEqual(db.count_items(), 0)
 
     def test_recheck_ignored_metrics_is_scoped_and_idempotent(self) -> None:
         self.create(mode="list", intelligent=True, intent="任一作品浏览量改变就通知我")

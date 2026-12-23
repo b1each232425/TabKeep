@@ -68,30 +68,43 @@ def term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
+def block_filter(preferences):
+    blocked = [p for p in preferences if p["action"] == "block"]
+    sources = {p["value"] for p in blocked if p.get("kind") == "source"}
+    authors = {p["value"].casefold() for p in blocked if p.get("kind") == "author"}
+    terms = [term_pattern(p["value"].casefold()) for p in blocked if p.get("kind", "topic") == "topic"]
+
+    def allowed(source_id, author, title, content):
+        if source_id in sources or str(author or "").strip().casefold() in authors:
+            return False
+        if not terms:
+            return True
+        text = f"{readable_text(title)}\n{readable_text(content)}".casefold()
+        return not any(pattern.search(text) for pattern in terms)
+
+    return allowed
+
+
 def apply_preferences(
     rows: list[Entry], preferences: list[dict[str, str]],
 ) -> list[Entry]:
     """显式偏好只做本地字面匹配。英文词边界避免 AI 命中 mail。"""
+    has_blocks = any(p["action"] == "block" for p in preferences)
+    if has_blocks:
+        allowed = block_filter(preferences)
+        rows = [r for r in rows if allowed(r.get("source_id"), r.get("author"), r.get("title"), r.get("content"))]
     patterns = []
     for pref in preferences:
-        if pref["action"] not in {"follow", "block"}:
+        if pref["action"] != "follow":
             continue
         term = pref["value"]
-        patterns.append((pref["action"], term, term_pattern(term.casefold())))
+        patterns.append((term, term_pattern(term.casefold())))
     if not patterns:
-        return rows
+        return [{**row, "_followed": []} for row in rows] if has_blocks else rows
     visible = []
     for row in rows:
         text = f"{readable_text(row.get('title'))}\n{readable_text(row.get('content'))}".casefold()
-        followed = []
-        for action, term, pattern in patterns:
-            if not pattern.search(text):
-                continue
-            if action == "block":
-                break
-            followed.append(term)
-        else:
-            visible.append({**row, "_followed": followed})
+        visible.append({**row, "_followed": [term for term, pattern in patterns if pattern.search(text)]})
     return visible
 
 

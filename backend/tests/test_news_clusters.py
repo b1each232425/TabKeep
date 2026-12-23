@@ -56,6 +56,14 @@ class ClusterTests(unittest.TestCase):
         self.add("history", "浏览历史", "history_visit")
         self.add("impression", "仅曝光", "reader_impression")
 
+    def test_main_model_only_interest_topics(self) -> None:
+        storage._state["knowledgeConfig"] = {}
+        self.seed()
+        asyncio.run(clusters.refresh())
+        self.model.assert_awaited()
+        self.embed.assert_not_awaited()
+        self.assertTrue(clusters.topics())
+
     def test_manual_authorization_evidence_and_cache(self) -> None:
         self.seed()
         db.set_background_policy("new")

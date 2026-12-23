@@ -170,7 +170,7 @@ export type TopicSearchComment = {
 }
 export type TopicSearchVideoComments = {
   key: string
-  provider: VideoTopicSearchProviderId | "xiaoheihe" | "weibo"
+  provider: Exclude<TopicSearchProviderId, "local">
   providerTitle: string
   title: string
   url: string | null
@@ -179,7 +179,7 @@ export type TopicSearchVideoComments = {
   comments: TopicSearchComment[]
 }
 export type TopicSearchCommentProviderState = {
-  provider: VideoTopicSearchProviderId | "xiaoheihe" | "weibo"
+  provider: Exclude<TopicSearchProviderId, "local">
   title: string
   state: TopicSearchCommentState
   message: string
@@ -469,7 +469,7 @@ export function completeTopicSearchAuth(provider: TopicSearchAuthProvider): Prom
 }
 
 export function cancelTopicSearchAuth(provider: TopicSearchAuthProvider): Promise<TopicSearchAuth> {
-  return request("POST", `/news/topic-search/auth/${provider}/cancel`, {})
+  return request("POST", `/news/topic-search/auth/${provider}/cancel`, {}, { signal: AbortSignal.timeout(5000) })
 }
 
 export function disconnectTopicSearchAuth(provider: TopicSearchAuthProvider): Promise<TopicSearchAuth> {

@@ -585,7 +585,31 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .tracking-results img { width: min(22%, 116px); border-radius: 5px; }
 .tracking-results > div > div { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
 .tracking-results small { display: block; margin-top: 4px; color: #59718b; }
-.tracking-results button, .tracking-options button { min-height: 32px; font-size: 13px; }
-.tracking-options { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 22px 0; }
+.tracking-results button { min-height: 32px; font-size: 13px; }
+.reader-add-source-dialog .reader-provider-dialog-panel:has(.source-search) { overflow-y: auto; }
+.reader-add-source-dialog .reader-provider-dialog-panel:has(.source-search) > * { flex-shrink: 0; }
+.reader-add-source-dialog .reader-provider-dialog-header { min-height: 62px; padding: 12px 22px; }
+.source-link-help { margin-top: 9px; color: #496780; font-size: 12px; }
+.source-link-help summary { display: flex; width: fit-content; align-items: center; gap: 4px; cursor: pointer; color: var(--reader-blue-dark); }
+.source-link-help summary svg { width: 14px; height: 14px; }
+.source-link-help[open] summary svg { transform: rotate(90deg); }
+.source-link-help dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; padding: 12px; margin: 8px 0 0; background: #f5f9fd; border-radius: 8px; line-height: 1.6; }
+.source-link-help dt { font-weight: 600; }
+.source-link-help dd { margin: 0; overflow-wrap: anywhere; }
+.source-search { padding: 4px 22px 22px; }
+.source-search h3 { color: #2c4863; font-size: 13px; margin: 0 0 10px; }
+.tracking-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.tracking-options button { display: flex; align-items: center; gap: 10px; text-align: left; padding: 13px 10px; border: 1px solid var(--reader-border); border-radius: 9px; background: white; color: #253f59; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.tracking-options button:is(:hover,:focus-visible):enabled { background: var(--reader-blue-soft); border-color: var(--reader-blue); }
+.tracking-options button:disabled { opacity: .6; cursor: wait; }
+.tracking-options svg { width: 20px; height: 20px; flex: none; color: var(--reader-blue); }
+.tracking-options small { display: block; margin-top: 4px; color: #526d83; font-size: 12px; font-weight: 400; }
+.reader-add-source-footer p { color: #526d83; font-size: 12px; }
+@media (max-width: 590px) {
+  .source-search { padding: 4px 14px 16px; }
+  .tracking-options { grid-template-columns: 1fr; gap: 6px; }
+  .tracking-options button { padding: 10px 12px; }
+  .tracking-options small { display: inline; margin-left: 10px; }
+}
 .reader-empty .reader-button { margin-top: 16px; }
 .reader-provider-row .track-add { width: 21px; margin: 0; }

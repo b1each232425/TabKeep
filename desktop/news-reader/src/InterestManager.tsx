@@ -6,7 +6,7 @@ import "./interests.css"
 import { RecommendationStats } from "./RecommendationStats"
 
 type Action = "follow" | "block" | "ignore" | "reduce"
-type Preference = { kind: "topic" | "source"; action: Action; value: string }
+type Preference = { kind: "topic" | "source" | "author"; action: Action; value: string }
 type Result = {
   analysisEnabled: boolean
   canAnalyze: boolean
@@ -25,6 +25,8 @@ export function InterestManager({ item, sources, onClose }: Props) {
   const [changed, setChanged] = useState(false)
   const [error, setError] = useState("")
   const [term, setTerm] = useState(item?.recommendationTopic ?? "")
+  const [author, setAuthor] = useState(item?.author ?? "")
+  const [source, setSource] = useState(item?.sourceId ?? "")
   const [analysis, setAnalysis] = useState<"idle" | "running" | "done">("idle")
   const [recent, setRecent] = useState(true)
   const [page, setPage] = useState<keyof typeof pages>("preferences")
@@ -44,6 +46,8 @@ export function InterestManager({ item, sources, onClose }: Props) {
     try {
       setData(await request<Result>("POST", path, { kind, value, action }))
       if (kind === "topic") setTerm("")
+      if (kind === "author") setAuthor("")
+      if (kind === "source") setSource("")
       setChanged(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败，请重试。")
@@ -79,7 +83,7 @@ export function InterestManager({ item, sources, onClose }: Props) {
     .sort((a, b) => recent ? b.recentScore - a.recentScore : b.score - a.score)
   const close = () => { if (!busy) onClose(changed) }
   return <ReaderDialog title="管理兴趣" onClose={close} footer={<>
-    <span className="interest-status" role="status">{analysis === "running" ? "正在归纳兴趣…" : busy ? "正在保存…" : changed ? "已保存，关闭后更新推荐" : "仅影响推荐，不改变订阅"}</span>
+    <span className="interest-status" role="status">{analysis === "running" ? "正在归纳兴趣…" : busy ? "正在保存…" : changed ? "已保存，关闭后刷新内容" : ""}</span>
     <button className="primary" type="button" disabled={busy} onClick={close}>完成</button>
   </>}>
     <div className="interest-manager" aria-busy={busy}>
@@ -124,7 +128,7 @@ export function InterestManager({ item, sources, onClose }: Props) {
                 <button disabled={busy} onClick={() => void update("ignore", t.label)}>减少此类</button>
               </div>
             </details>)}
-          </> : <p>主模型、语义检索和资讯后台处理开启后会自动归纳兴趣。</p>}
+      </> : <p>启用主模型和资讯后台处理后，会根据阅读记录自动归纳兴趣。</p>}
         </section>}
       {data && page === "preferences" && <>
         <section>
@@ -135,7 +139,19 @@ export function InterestManager({ item, sources, onClose }: Props) {
             <button type="button" disabled={busy || !term.trim()} onClick={() => void update("ignore")}>减少此类</button>
             <button type="button" disabled={busy || !term.trim()} onClick={() => void update("block")}>屏蔽</button>
           </form>
-          <p>「减少此类」会停用该兴趣词。「屏蔽」会隐藏标题或正文含该词的推荐。</p>
+          <p>屏蔽规则应用于热榜、订阅、推荐和日报。作者按完整名称匹配。</p>
+          <form className="interest-controls" onSubmit={e => { e.preventDefault(); void update("block",author.trim(),"author") }}>
+            <input aria-label="作者名" placeholder="输入完整作者名" value={author} maxLength={128} onChange={e => setAuthor(e.target.value)}/>
+            <button disabled={busy || !author.trim()}>屏蔽作者</button>
+          </form>
+          <div className="interest-controls">
+            <select aria-label="选择订阅源" value={source} onChange={e => setSource(e.target.value)}>
+              <option value="">选择订阅源</option>
+              {sources.map(s => <option key={s.id} value={s.id}>{s.title}</option>)}
+            </select>
+            <button disabled={busy || !source} onClick={() => void update("reduce",source,"source")}>减少推荐</button>
+            <button disabled={busy || !source} onClick={() => void update("block",source,"source")}>屏蔽来源</button>
+          </div>
         </section>
         <section>
           <div className="interest-line">
@@ -156,7 +172,7 @@ export function InterestManager({ item, sources, onClose }: Props) {
         {!!preferences.length && <section>
           <strong>已设置的偏好（{preferences.length}）</strong>
           {preferences.map(p => {
-            const name = p.kind === "topic" ? p.value : sources.find(s => s.id === p.value)?.title ?? "已移除的来源"
+            const name = p.kind === "topic" ? p.value : p.kind === "author" ? "作者 · " + p.value : sources.find(s => s.id === p.value)?.title ?? "已移除的来源"
             return <div className="interest-line interest-rule" key={p.kind + p.value}>
               <span><small data-action={p.action}>{labels[p.action]}</small>{name}</span>
               <button disabled={busy} aria-label={"恢复默认偏好 " + name}

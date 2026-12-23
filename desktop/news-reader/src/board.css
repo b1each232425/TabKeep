@@ -1,0 +1,47 @@
+.reader-layout:has(.news-board) { height:auto; background:transparent; border:0; box-shadow:none }
+.news-board { min-width:0 }
+.news-board > header,.board-card header,.board-card button,.board-choice { display:flex; align-items:center; gap:8px }
+.news-board > header { margin:0 0 16px }
+.news-board h2 { font-size:20px; margin:0 auto 0 0 }
+.board-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr)); gap:16px; align-items:start }
+.board-card { min-width:0; background:white; border:1px solid var(--reader-border); border-radius:14px; box-shadow:0 3px 12px #284f7309; overflow:hidden }
+.board-card header { padding:12px 12px 12px 8px; gap:2px; border-bottom:1px solid #edf2f7 }
+.board-card button { cursor:pointer; background:none; border:none; color:#546f88; padding:6px; border-radius:6px; font-size:14px }
+.board-card button:disabled { opacity:.35; cursor:default }
+.board-card button:hover:not(:disabled),.board-choice:hover { background:var(--reader-blue-soft); color:var(--reader-blue-dark) }
+.board-card button > svg { width:16px; height:16px; flex:none }
+.board-grip { display:flex; color:#879db1; cursor:grab; padding-block:8px }
+.board-card .board-name { flex:1; min-width:0; font-size:16px; color:#18354f; padding:2px }
+.board-name strong,.board-card li a { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.board-card ol { padding:0 14px; margin:8px 0; counter-reset:row }
+.board-card li { display:flex; align-items:center; gap:6px; counter-increment:row }
+.board-card li::before { content:counter(row); text-align:center; width:22px; flex:none; color:#6b8095; font:600 13px/1.5 system-ui }
+.board-card li:nth-child(-n+3)::before { background:#e9f4ff; color:#176ba7; border-radius:5px }
+.board-card li a { display:block; min-width:0; flex:1; text-decoration:none; font-size:14px; line-height:2.55; color:#233e57 }
+.board-card li a:visited { color:#75879b }
+.board-card li a:hover { color:var(--reader-blue-dark); text-decoration:underline }
+.board-card li:hover { background:#f6faff }
+.board-card li .board-save { opacity:0; padding:4px }
+.board-card li:hover .board-save,.board-card li .board-save:focus-visible,.board-card li .board-save:disabled { opacity:1; color:var(--reader-blue) }
+@media (hover:none) { .board-card li .board-save { opacity:1 } }
+.board-card footer { padding:6px 16px; min-height:44px; display:flex; align-items:center; justify-content:space-between; color:#64788e; font-size:13px; border-top:1px solid #edf2f7 }
+.board-card footer button { color:var(--reader-blue-dark); gap:2px }
+.board-mark { display:grid; place-items:center; width:26px; height:26px; flex:none; border-radius:8px; background:#287ab8; color:white; font:700 15px/1 system-ui }
+.board-mark[data-platform=weibo] { background:#dc4628 }
+.board-mark[data-platform=zhihu] { background:#166bed }
+.board-mark[data-platform=baidu] { background:#384ce1 }
+.board-mark[data-platform=bilibili] { background:#da477a }
+.board-mark[data-platform=toutiao] { background:#d82c36 }
+.board-mark[data-platform=v2ex] { background:#384859 }
+.board-mark[data-platform=hn] { background:#d55b05 }
+.board-mark[data-platform=douban] { background:#16804b }
+.board-mark:is([data-platform=hupu],[data-platform=ithome],[data-platform=sspai],[data-platform=cls]) { background:#c93239 }
+.board-mark[data-platform=github] { background:#24292f }
+.board-mark[data-platform=juejin] { background:#1769dc }
+.board-mark[data-platform=thepaper] { background:#116b77 }
+.board-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:4px }
+.news-board > header { flex-wrap:wrap }
+.board-message,.board-warning { text-align:center; padding:20px; color:#536d84; font-size:14px }
+.board-warning { padding:0; color:#984a0c }
+
+.board-choice { padding:8px; cursor:pointer; overflow-wrap:anywhere; border-radius:6px }

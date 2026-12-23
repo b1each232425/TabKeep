@@ -308,7 +308,7 @@ class NewsItemListResponse(BaseModel):
     recommendationState: Literal["not_applicable", "ready", "warming_up", "no_matches", "keyword_fallback"] = "not_applicable"
 
 
-TopicCommentProvider = Literal["douyin", "bilibili", "kuaishou", "xiaoheihe", "weibo"]
+TopicCommentProvider = Literal["douyin", "bilibili", "kuaishou", "xiaoheihe", "weibo", "tieba", "zhihu"]
 TopicSearchProvider = Literal[
     "local", "tieba", "xiaoheihe", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"
 ]
@@ -674,7 +674,7 @@ class InterestTopic(BaseModel):
 
 
 class InterestPreference(BaseModel):
-    kind: Literal["topic", "source"]
+    kind: Literal["topic", "source", "author"]
     value: str = Field(min_length=1, max_length=128)
     action: Literal["follow", "ignore", "block", "reduce", "reset"]
 

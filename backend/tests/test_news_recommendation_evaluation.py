@@ -491,6 +491,8 @@ class NewsRecommendationEvaluationTests(unittest.TestCase):
         mock_embed.assert_not_awaited()
 
     def test_embedding_provider_error_does_not_change_keyword_recommendations(self) -> None:
+        # 新鲜度参与排序。让三次查询使用相同的基准时间，避免跨秒改变并列项顺序。
+        self.enterContext(patch.object(interest, "_now", return_value=interest._now()))
         result = evaluation.prepare_evaluation()
         manifest = evaluation._read_run(str(result["runId"]))
         manifest["labels"] = {
@@ -531,6 +533,11 @@ class NewsRecommendationEvaluationTests(unittest.TestCase):
         ]
         self.assertEqual(fallback["recommendation_state"], "keyword_fallback")
         self.assertEqual(after_ids, before_ids)
+        storage._state["knowledgeConfig"] = {}
+        with patch.object(interest.semantic, "scores_for_candidates", new_callable=AsyncMock) as scores:
+            without_vectors = asyncio.run(interest.recommended_items(None, 20, 0))
+            scores.assert_not_awaited()
+        self.assertEqual([str(item["id"]) for item in without_vectors["items"]], before_ids)
 
 
 if __name__ == "__main__":

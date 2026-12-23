@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from schemas.news import DailyBrief, DailyInsight, DailyRelated, DailyStory
 from services import storage
+from services.knowledge.embeddings import embedding_config_ready
 from services.llm import chat_completion
 from services.news import agent, automation, daily_history, daily_selection, db, interest, personalization, semantic
 from services.news.url_utils import article_text as _clean
@@ -250,6 +251,9 @@ async def _quality_scores(pool: list[DailyStory]) -> dict[str, tuple[float, str]
 
 
 async def _semantic_scores(pool: list[DailyStory]) -> dict:
+    config = storage.get_knowledge_config().embedding
+    if not embedding_config_ready(config):
+        return {}
     profile = await asyncio.to_thread(interest.current_profile)
     preferences = await asyncio.to_thread(db.interest_preferences)
     overridden = {p["value"] for p in preferences if p["kind"] == "topic"}
@@ -261,7 +265,7 @@ async def _semantic_scores(pool: list[DailyStory]) -> dict:
     examples = await asyncio.to_thread(
         lambda: semantic.reading_examples(interest._now(), interest._effective_events(events), preferences)
     )
-    return await semantic.scores_for_candidates(storage.get_knowledge_config().embedding, topics, items, examples=examples)
+    return await semantic.scores_for_candidates(config, topics, items, examples=examples)
 
 
 async def _order_today(brief: DailyBrief) -> DailyBrief:

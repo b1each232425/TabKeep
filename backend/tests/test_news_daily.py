@@ -488,7 +488,25 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(db.background_status()["mode"], "new")
         response = self.client.post("/config/sync", headers=self.headers, json={"embedding": {"enabled": False}})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(db.background_policy(), "off")
+        self.assertEqual(db.background_status()["mode"], "new")
+
+    def test_main_model_only_daily(self) -> None:
+        result = self.client.post("/config/sync", headers=self.headers, json={
+            "modelConfig": {"model": "test", "baseURL": "https://example.test", "apiKey": "test"},
+        })
+        self.assertEqual(result.status_code, 200)
+        self.add("alpha")
+        self.add("beta")
+        with patch.object(daily.semantic, "scores_for_candidates", new_callable=AsyncMock) as scores, \
+                patch.object(daily, "chat_completion", new_callable=AsyncMock) as model:
+            model.return_value = '{"insights":[{"text":"摘要","references":[1]}]}'
+            report = self.client.get("/news/daily", headers=self.headers).json()
+            self.assertTrue(report["autoGenerate"])
+            path = f"/news/daily/insights?day={self.day}&revision={report['revision']}&automatic=true"
+            response = self.client.post(path, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            model.assert_awaited()
+            scores.assert_not_awaited()
 
     def test_selection_quality_and_diversity(self):
         from services.news import daily_selection as ds
