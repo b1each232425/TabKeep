@@ -1,4 +1,4 @@
-import { originalTab, pendingPage, pendingUrl, restoreOptions, restorePlan } from "./restore"
+import { bindWaiting, cleanupBindingKey, originalTab, pendingPage, pendingUrl, restoreOptions, restorePlan } from "./restore"
 import { registerWorkspaceEvents, workspaceCommand } from "./workspaceSession"
 import type { RestoreOptions } from "./restore"
 import { checking } from "./watchTabs"
@@ -20,9 +20,75 @@ const meta = (id: number) => "tk.dirty." + id
 const status = (id: number) => "tk.http." + id
 const failed = (id: number) => "tk.failed." + id
 const undoKey = "tk.lastCleanup"
+const preparingKey = "tk.preparingCleanup"
+type UndoPage = Page & { cleanupId?: string }
 
-async function tabs(cleanup = false, placeholders?: Set<number>) {
-  return (await chrome.tabs.query({ windowType: "normal" }))
+// 清理、撤销与页面唤醒都可能修改同一份清单。串行提交，旧标签只能消耗自己的记录。
+let undoWrite = Promise.resolve()
+function serializeUndo<T>(operation: () => Promise<T>) {
+  const result = undoWrite.then(operation)
+  undoWrite = result.then(() => undefined, () => undefined)
+  return result
+}
+
+function undoPages(value: unknown): UndoPage[] {
+  if (!Array.isArray(value)) return []
+  return value.filter(row => row && Number.isInteger(row.id) && typeof row.url === "string" &&
+    (web(row.url) || blank.test(row.url)) && typeof row.title === "string")
+}
+
+// 热路径仅追踪与撤销有关的少量占位页，普通标签关闭时不必单独读取存储。
+const cleanupBindings = new Map<number, string>()
+let bindingsReady = false
+
+async function cleanupState(snapshot?: chrome.tabs.Tab[]) {
+  const state = await local.get([undoKey, preparingKey])
+  let pages = undoPages(state[undoKey])
+  const preparing = undoPages(state[preparingKey])
+  if (!preparing.length && !pages.some(item => item.cleanupId)) return { pages, ready: pages }
+  const open = snapshot ?? await chrome.tabs.query({ windowType: "normal" })
+  if (preparing.length) {
+    // 扩展可能在批量关闭中途停止。仍存在的标签不需要再打开。
+    const urls = new Map(open.filter(tab => !tab.incognito).map(tab => [tab.id, originalTab(tab).url]))
+    const missing = preparing.filter(item => urls.get(item.id) !== item.url)
+    if (missing.length) pages = missing
+  }
+  const placeholders = new Set<string>()
+  const bindings = new Map<number, string>()
+  for (const tab of open) {
+    if (tab.incognito || tab.id === undefined) continue
+    const slot = pendingPage(tab.pendingUrl)?.cleanupId ?? pendingPage(tab.url)?.cleanupId
+    if (typeof slot !== "string" || !slot) continue
+    placeholders.add(slot)
+    if (cleanupBindings.get(tab.id) !== slot) bindings.set(tab.id, slot)
+  }
+  // 浏览器重启后编号可能变化。重载扩展导致占位页丢失时，只恢复缺少的部分。
+  if (bindings.size) {
+    await session.set(Object.fromEntries(Array.from(bindings, ([id, slot]) => [cleanupBindingKey(id), slot])))
+    for (const [id, slot] of bindings) cleanupBindings.set(id, slot)
+  }
+  return { pages, ready: pages.filter(item => !item.cleanupId || !placeholders.has(item.cleanupId)) }
+}
+
+async function releaseCleanup(id: number, slot: string, closed = false) {
+  if (cleanupBindings.get(id) === slot) cleanupBindings.delete(id)
+  await serializeUndo(async () => {
+    const pages = undoPages((await local.get(undoKey))[undoKey])
+    const rest = pages.filter(page => page.cleanupId !== slot)
+    if (rest.length !== pages.length) await local.set({ [undoKey]: rest })
+    if (!closed) {
+      const key = cleanupBindingKey(id)
+      if ((await session.get(key))[key] === slot) await session.remove(key)
+    }
+  })
+}
+
+async function tabs() {
+  return eligibleTabs(await chrome.tabs.query({ windowType: "normal" }))
+}
+
+function eligibleTabs(snapshot: chrome.tabs.Tab[], cleanup = false, placeholders?: Set<number>) {
+  return snapshot
     .filter(t => {
       if (!cleanup) return true
       const placeholder = pendingPage(t.url)
@@ -57,10 +123,11 @@ function normalized(value: string) {
   return url.href
 }
 
-async function scan(idleHours = 168) {
+async function scan(idleHours = 168, currentTabs?: chrome.tabs.Tab[]) {
   if (!idleThresholds.includes(idleHours as typeof idleThresholds[number])) throw new Error("请选择有效的闲置时长")
   const placeholders = new Set<number>()
-  const candidates = await tabs(true, placeholders)
+  const snapshot = currentTabs ?? await chrome.tabs.query({ windowType: "normal" })
+  const candidates = eligibleTabs(snapshot, true, placeholders)
   const skipped: Record<string, number> = {}
   const skip = (reason: string) => { skipped[reason] = (skipped[reason] || 0) + 1 }
   const info = await session.get(candidates.flatMap(t => [key(t.id), meta(t.id), status(t.id), failed(t.id), cleanupGraceKey(t.id)]))
@@ -116,7 +183,7 @@ async function scan(idleHours = 168) {
     }
   }
   if (Object.keys(first).length) await local.set(first)
-  return { rows, skipped, undo: !!(await local.get(undoKey))[undoKey]?.length }
+  return { rows, skipped, undo: (await cleanupState(snapshot)).ready.length > 0 }
 }
 
 async function save(pages: Page[], source: "manual" | "idle") {
@@ -125,32 +192,72 @@ async function save(pages: Page[], source: "manual" | "idle") {
   if (!res.ok || (await res.json()).saved !== pages.length) throw new Error("稍后再看保存失败，未关闭标签页")
 }
 
+// 批量清理时只枚举一次。每次关闭前仍向浏览器复核保留页，避免它已移动、跳转或关闭。
+function duplicateGuard(snapshot: chrome.tabs.Tab[], removing: Set<number>) {
+  const windows = new Map<number, number>()
+  const copies = new Map<string, number[]>()
+  const identity = (windowId: number, url: string, similar: boolean) =>
+    windowId + (similar ? "|similar|" + normalized(url) : "|exact|" + url)
+  for (const tab of eligibleTabs(snapshot, true)) {
+    if (removing.has(tab.id)) {
+      windows.set(tab.id, tab.windowId)
+      continue
+    }
+    if (tab.pendingUrl) continue
+    for (const similar of [false, true]) {
+      const name = identity(tab.windowId, tab.url, similar)
+      const ids = copies.get(name)
+      if (ids) ids.push(tab.id)
+      else copies.set(name, [tab.id])
+    }
+  }
+  return async (id: number, url: string, similar: boolean) => {
+    const windowId = windows.get(id)
+    if (windowId === undefined) return
+    const name = identity(windowId, url, similar)
+    for (const other of copies.get(name) ?? []) {
+      const tab = await chrome.tabs.get(other).catch(() => undefined)
+      if (tab?.windowId === windowId && !tab.incognito && !tab.pendingUrl && !checking.has(other) &&
+          tab.url && web(tab.url) && identity(windowId, tab.url, similar) === name) return windowId
+    }
+  }
+}
+
 async function closeSelected(req: Request) {
   const manual = req.action === "later"
   if (!manual && !idleThresholds.includes((req.idleHours ?? 168) as typeof idleThresholds[number])) throw new Error("请选择有效的闲置时长")
   const selected = new Map(req.pages?.map(t => [t.id,t]))
+  const snapshot = await chrome.tabs.query({ windowType: "normal" })
+  const manualIds = new Set(req.ids)
   const rows = manual
-    ? (await tabs()).filter(t => req.ids?.includes(t.id) && web(t.url) &&
+    ? eligibleTabs(snapshot).filter(t => manualIds.has(t.id) && web(t.url) &&
       (!req.pages || selected.get(t.id)?.url === t.url)).map(t => ({ ...page(t), kind: "manual" }))
-    : (await scan(req.idleHours)).rows.filter(t => selected.get(t.id)?.url === t.url && selected.get(t.id)?.kind === t.kind)
+    : (await scan(req.idleHours, snapshot)).rows.filter(t => selected.get(t.id)?.url === t.url && selected.get(t.id)?.kind === t.kind)
   if (!rows.length) throw new Error("没有符合条件的页面，请重新扫描")
   await save(rows.filter(t => manual || t.kind === "idle"), manual ? "manual" : "idle")
   const closed: Page[] = []
-  const removing = new Set(rows.map(t => t.id))
-  for (const t of rows) {
-    if (t.kind === "duplicate" || t.kind === "similar") {
-      const owner = await chrome.tabs.get(t.id).catch(() => null)
-      const copy = (await tabs(true)).some(other => other.windowId === owner?.windowId && !removing.has(other.id) && !other.pendingUrl &&
-        (t.kind === "duplicate" ? other.url === t.url : normalized(other.url) === normalized(t.url)))
-      if (!copy) continue
+  const verifyCopy = rows.some(t => t.kind === "duplicate" || t.kind === "similar")
+    ? duplicateGuard(snapshot, new Set(rows.map(t => t.id))) : undefined
+  if (!manual) {
+    try {
+      await local.set({ [preparingKey]: rows.map(({ id, title, url }) => ({ id, title, url })) })
+    } catch {
+      throw new Error("无法保存撤销清单，未关闭标签页。请检查扩展存储空间。")
     }
+  }
+  for (const t of rows) {
     const state = await session.get([meta(t.id), failed(t.id), status(t.id), key(t.id), cleanupGraceKey(t.id)])
     const grace = state[cleanupGraceKey(t.id)]
     const visit = state[key(t.id)]
     const lastVisit = t.kind === "idle" && visit?.url !== t.url
       ? (await local.get(urlKey(t.url)))[urlKey(t.url)] : visit?.time
+    let ownerWindow: number | undefined
+    if (t.kind === "duplicate" || t.kind === "similar") {
+      ownerWindow = await verifyCopy?.(t.id, t.url, t.kind === "similar")
+      if (ownerWindow === undefined) continue
+    }
     const raw = await chrome.tabs.get(t.id).catch(() => null)
-    if (!raw || checking.has(t.id)) continue
+    if (!raw || checking.has(t.id) || (ownerWindow !== undefined && raw.windowId !== ownerWindow)) continue
     const placeholder = pendingPage(raw.url)
     if (!manual && (grace > Date.now() || pendingPage(raw.pendingUrl) ||
         (placeholder && (!grace || placeholder.laterId || t.kind !== "idle")))) continue
@@ -162,10 +269,10 @@ async function closeSelected(req: Request) {
         (t.kind === "idle" && (!lastVisit || Date.now() - lastVisit < (req.idleHours ?? 168)*3600000))) continue
     try {
       await chrome.tabs.remove(t.id)
-      closed.push(t)
+      closed.push({ id: t.id, url: t.url, title: t.title })
     } catch { continue }
   }
-  if (!manual && closed.length) await local.set({ [undoKey]: closed })
+  if (!manual) await local.set(closed.length ? { [undoKey]: closed, [preparingKey]: [] } : { [preparingKey]: [] })
   return { message: (manual ? "已加入稍后再看 " + rows.length + " 页，" : "") + "已关闭 " + closed.length + " 页" +
     (closed.length < (manual ? req.ids!.length : selected.size) ? "，其余页面已跳过" : "") }
 }
@@ -195,9 +302,16 @@ function checkWaiting(tabId: number) {
 // 绑定本次保存的记录 ID，同网址再次加入待看时，旧标签不能移除新记录。
 async function syncWaiting(tabId: number) {
   const key = waitingKey(tabId)
-  const item: Waiting | undefined = (await session.get(key))[key]
-  if (!item) return
+  const binding = cleanupBindingKey(tabId)
+  const state = await session.get([key, binding])
+  const item: Waiting | undefined = state[key]
+  const slot = state[binding]
+  if (!item && !slot) return
   const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (slot && tab?.url && !tab.incognito && !tab.pendingUrl && web(tab.url)) {
+    await releaseCleanup(tabId, slot)
+  }
+  if (!item) return
   if (tab && !tab.incognito) {
     if (pendingPage(tab.pendingUrl || tab.url)?.url === item.url || tab.pendingUrl === item.url) return
     if (tab.url === item.url && !tab.pendingUrl) await markOpened([item.id])
@@ -208,9 +322,14 @@ async function syncWaiting(tabId: number) {
 async function reopen(req: Request) {
   const undo = req.action === "undo"
   const history = req.action === "history-open"
-  let items: {id: string; url: string; title?: string}[]
+  const cleanup = undo ? await cleanupState() : undefined
+  let items: {id: string; url: string; title?: string; cleanupId?: string}[]
   if (history) items = Array.from(new Set(req.urls)).filter(web).map(url => ({id:url,url,title:req.titles?.[url]}))
-  else if (undo) items = (await local.get(undoKey))[undoKey] || []
+  else if (cleanup) {
+    // 用独立标识区分同网址的多个页面，兼容旧版只含标签编号和链接的记录。
+    for (const page of cleanup.ready) page.cleanupId ??= crypto.randomUUID()
+    items = cleanup.ready.map(page => ({ ...page, id: String(page.id) }))
+  }
   else {
     const response = await apiFetch("/read-later")
     if (!response.ok) throw new Error("无法读取稍后再看")
@@ -219,9 +338,10 @@ async function reopen(req: Request) {
   if (!items.length) throw new Error("没有可打开的页面")
   const options = await restoreOptions()
   const resolve = restorePlan(options)
-  const existing = options.reuse ? await tabs() : []
+  const existing = !undo && options.reuse ? await tabs() : []
   const target = await chrome.windows.getLastFocused({windowTypes:["normal"]})
   if (target.incognito || target.id === undefined) throw new Error("请先打开普通浏览器窗口")
+  if (cleanup) await local.set({ [undoKey]: cleanup.pages, [preparingKey]: [] })
   const opened: number[] = []
   const done: string[] = []
   const immediate: string[] = []
@@ -229,14 +349,24 @@ async function reopen(req: Request) {
     if (!web(item.url) && !(undo && blank.test(item.url))) continue
     const match = !undo && existing.find(t => t.windowId === target.id && t.url === item.url &&
       (!req.group || (t.groupId < 0 && !t.pinned)))
-    const destination = match || blank.test(item.url) ? undefined : resolve(item, !opened.length, history || undo ? undefined : item.id)
+    const destination = match || blank.test(item.url) ? undefined
+      : resolve(item, !opened.length, history || undo ? undefined : item.id, item.cleanupId)
     const tab = match ? await chrome.tabs.get(match.id).catch(() => null)
       : await chrome.tabs.create({ windowId: target.id, active:false, url: destination }).catch(() => null)
     if (tab?.id === undefined || tab.windowId !== target.id || (match && originalTab(tab).url !== item.url)) continue
     opened.push(tab.id)
     done.push(item.id)
-    if (undo || history) continue
+    if (history) continue
     const pending = pendingPage(destination ?? tab.pendingUrl ?? tab.url)
+    if (undo) {
+      if (pending?.cleanupId) {
+        cleanupBindings.set(tab.id, pending.cleanupId)
+        await bindWaiting(tab.id, pending)
+        // 用户可能在记录绑定前就唤醒了页面，等本次撤销完成再核对。
+        void checkWaiting(tab.id).catch(() => console.warn("未能核对已唤醒的标签，已保留撤销记录"))
+      } else immediate.push(item.cleanupId!)
+      continue
+    }
     if (pending) {
       if (match && pending.laterId !== item.id && !tab.pendingUrl) {
         await chrome.tabs.update(tab.id, { url: pendingUrl({ ...pending, laterId: item.id }) })
@@ -249,14 +379,17 @@ async function reopen(req: Request) {
     }
   }
   if (!opened.length) throw new Error("打开失败，请重试")
+  if (cleanup) {
+    const consumed = new Set(immediate)
+    await local.set({ [undoKey]: cleanup.pages.filter(page => !page.cleanupId || !consumed.has(page.cleanupId)) })
+  }
   if (req.group) {
     const id = await chrome.tabs.group({ tabIds: opened })
     await chrome.tabGroups.update(id, { title: history ? req.groupName?.trim() || "浏览记录" : "稍后再看" })
   }
   const active = await chrome.tabs.update(opened[0], { active:true })
   if (active) await chrome.windows.update(active.windowId,{ focused:true })
-  if (undo) await local.set({ [undoKey]: items.filter(t => !done.includes(t.id)) })
-  else if (!history) await markOpened(immediate)
+  if (!undo && !history) await markOpened(immediate)
   return { message: "已打开 " + done.length + " / " + items.length + " 页" }
 }
 
@@ -277,8 +410,10 @@ export async function runTabTool(req: Request & { windows?: WorkspaceWindow[] })
     if (req.action === "workspace-restore") return await restoreWindows(req.windows)
     if (req.action.startsWith("workspace-")) return await workspaceCommand(req)
     if (req.action === "scan") return await scan(req.idleHours)
-    if (req.action === "clean" || req.action === "later") return await closeSelected(req)
-    if (req.action === "undo" || req.action === "open" || req.action === "history-open") return await reopen(req)
+    if (req.action === "clean") return await serializeUndo(() => closeSelected(req))
+    if (req.action === "later") return await closeSelected(req)
+    if (req.action === "undo") return await serializeUndo(() => reopen(req))
+    if (req.action === "open" || req.action === "history-open") return await reopen(req)
     throw new Error("未知操作")
   } catch (e) {
     return { error: e instanceof Error ? e.message : "操作失败" }
@@ -300,7 +435,16 @@ export function registerTabTools() {
     if (change.status === "loading") void session.remove(meta(id))
   })
   chrome.tabs.onRemoved.addListener((id, removal) => {
-    void session.remove([key(id),meta(id),status(id),failed(id),waitingKey(id),cleanupGraceKey(id)])
+    const binding = cleanupBindingKey(id)
+    const known = cleanupBindings.get(id)
+    cleanupBindings.delete(id)
+    // 后台刚被唤醒且尚未取得占位页列表时，仍从会话核对绑定。
+    if (!removal.isWindowClosing && (known || !bindingsReady)) {
+      const slot = known ? Promise.resolve(known) : session.get(binding).then(state => state[binding])
+      void slot.then(value => value && releaseCleanup(id, value, true))
+        .catch(() => console.warn("未能核对关闭的标签，已保留撤销记录"))
+    }
+    void session.remove([key(id),meta(id),status(id),failed(id),waitingKey(id),cleanupGraceKey(id),binding])
     if (!removal.isWindowClosing) void pruneClosedUrls()
   })
   chrome.webRequest?.onCompleted.addListener(d => {
@@ -329,15 +473,24 @@ export function registerTabTools() {
     void runTabTool(sender.tab && msg.action === "later" ? {...msg,ids:[sender.tab.id]} : msg).then(reply)
     return true
   })
-  void scan().catch(() => undefined)
+  void scan().then(() => { bindingsReady = true }).catch(() => undefined)
 }
 
 let pruneTimer: ReturnType<typeof setTimeout> | undefined
 function pruneClosedUrls() {
   clearTimeout(pruneTimer)
-  pruneTimer = setTimeout(async () => {
-    const keys = Object.keys(await local.get()).filter(k => k.startsWith("tk.seen."))
-    const open = new Set((await tabs()).map(t => urlKey(t.url)))
-    await local.remove(keys.filter(k => !open.has(k)))
+  pruneTimer = setTimeout(() => {
+    void removeClosedVisits().catch(() => console.warn("暂时无法清理已关闭标签的访问时间"))
   }, 2000)
+}
+
+async function removeClosedVisits() {
+  // 支持按键名列举时，避免为少量访问时间反序列化全部工作空间与归档数据。
+  const storage: typeof local & { getKeys?: () => Promise<string[]> } = local
+  const keys = storage.getKeys ? await storage.getKeys() : Object.keys(await storage.get())
+  const visits = keys.filter(k => k.startsWith("tk.seen."))
+  if (!visits.length) return
+  const open = new Set((await tabs()).map(t => urlKey(t.url)))
+  const stale = visits.filter(k => !open.has(k))
+  if (stale.length) await storage.remove(stale)
 }

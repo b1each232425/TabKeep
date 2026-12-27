@@ -1,14 +1,14 @@
 {
   "name": "extension",
   "displayName": "TabKeep",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "整理标签页、归档分组和稍后再看，连接 TabKeep 桌面端管理本机资料。",
   "author": "ywxx252324",
   "scripts": {
     "dev": "plasmo dev",
     "build": "plasmo build && node scripts/production-id.cjs",
     "typecheck": "tsc --noEmit --incremental false",
-    "test": "node tests/safety.test.cjs",
+    "test": "node --test",
     "package": "plasmo package"
   },
   "dependencies": {
@@ -69,7 +69,8 @@
       }
     ],
     "optional_permissions": [
-      "history"
+      "history",
+      "bookmarks"
     ],
     "permissions": [
       "nativeMessaging",

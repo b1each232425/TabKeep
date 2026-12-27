@@ -53,6 +53,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
   }
 
   const registry = globalThis as ManagerRegistry
+  const tooltipSelector = '[role="tooltip"],.mantine-Tooltip-tooltip,.tooltip-inner,[data-tippy-root] .tippy-content'
   if (registry.__tabKeepTKtranslator) {
     return registry.__tabKeepTKtranslator.start()
   }
@@ -65,7 +66,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     private translatedCount = 0
     private failedCount = 0
     private error?: string
-    private readonly rendered = new Set<HTMLElement>()
+    private readonly rendered = new Map<HTMLElement, HTMLElement>()
     private readonly sources = new Map<HTMLElement, HTMLElement>()
     private mode: DisplayMode = "bilingual"
     private readonly overrides = new Map<HTMLElement, {
@@ -155,7 +156,27 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     private readonly retries = new Set<HTMLElement>()
     private timer?: number
     private nextId = 0
+    private readonly pendingTips = new WeakMap<HTMLElement, string>()
+
+    // 提示框通常只显示几秒，不能排在整页正文之后。
+    private async translateTip(root: HTMLElement) {
+      if (this.paused || this.status === "stopped" || !root.isConnected ||
+          getComputedStyle(root).visibility !== "visible") return
+      const items = this.collectCandidates(root, true).filter(({ element, text }) =>
+        this.pendingTips.get(element) !== text)
+      if (!items.length) return
+      for (const item of items) this.pendingTips.set(item.element, item.text)
+      try {
+        await this.translateCandidates(items, true)
+      } finally {
+        for (const { element, text } of items) {
+          if (this.pendingTips.get(element) === text) this.pendingTips.delete(element)
+        }
+      }
+    }
+
     private readonly changes = new MutationObserver(records => {
+      const tips = new Set<HTMLElement>()
       for (const record of records) {
         const target = record.target instanceof HTMLElement ? record.target : record.target.parentElement
         if (!target || target.closest("[data-tktranslator-translation], script, style, [contenteditable]")) continue
@@ -172,8 +193,23 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
             }
           }
         }
-        this.dirty.add(root)
+        const tip = target.closest<HTMLElement>(tooltipSelector)
+        if (tip) tips.add(tip)
+        const added = Array.from(record.addedNodes)
+        for (const node of added) {
+          if (!(node instanceof HTMLElement)) continue
+          if (node.matches(tooltipSelector)) tips.add(node)
+          node.querySelectorAll<HTMLElement>(tooltipSelector).forEach(el => tips.add(el))
+        }
+        // 独立段落或列表项追加到正文区时，只扫描新增子树。卡片、混合文本和删除仍整体核对。
+        if (root === target && added.length && !record.removedNodes.length &&
+            target.matches("body,main,section,div,ul,ol") && !target.closest("article,li,[role=listitem]") &&
+            added.every((node): node is HTMLElement => node instanceof HTMLElement &&
+              node.matches("article,p,blockquote,li,h1,h2,h3,h4,h5,h6,[role=listitem]"))) {
+          for (const node of added) this.dirty.add(node)
+        } else this.dirty.add(root)
       }
+      for (const tip of tips) void this.translateTip(tip)
       this.schedule()
     })
 
@@ -209,6 +245,9 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
               (node.parentElement !== source && node.parentElement !== source.parentElement)) {
             this.forget(source)
             if (source.isConnected) this.dirty.add(source)
+          } else if (node.parentElement !== source && source.nextElementSibling !== node) {
+            // 同一列表内重排原文时复用现有译文，无需重新发送正文。
+            source.insertAdjacentElement("afterend", node)
           }
         }
         this.retries.clear()
@@ -220,9 +259,9 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
           return true
         })
         this.dirty.clear()
-        this.failedCount = Array.from(this.rendered).filter(node => node.dataset.failed).length
-        this.translatedCount = this.rendered.size - this.failedCount
         const pending = roots.flatMap(root => this.collectCandidates(root))
+        this.failedCount = Array.from(this.rendered.keys()).filter(node => node.dataset.failed).length
+        this.translatedCount = this.rendered.size - this.failedCount
         this.totalCount = this.rendered.size + pending.length
         if (pending.length) {
           this.running = true
@@ -240,7 +279,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       if (this.frame) return
       this.frame = requestAnimationFrame(() => {
         this.frame = 0
-        const updates = Array.from(this.rendered, node => [node, this.isDark(node.parentElement)] as const)
+        const updates = Array.from(this.rendered.keys(), node => [node, this.isDark(node.parentElement)] as const)
         for (const [node, dark] of updates) this.paint(node, dark)
       })
     }
@@ -309,7 +348,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       if (!this.running) return
       this.changes.observe(document.documentElement, {
         subtree: true, childList: true, characterData: true,
-        attributeFilter: ["open", "hidden", "aria-hidden", "class", "style"]
+        attributeFilter: ["open", "hidden", "aria-hidden", "class", "style", "role", "data-state"]
       })
       const candidates = this.collectCandidates(document.body)
       this.totalCount = candidates.length
@@ -370,7 +409,11 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
 
     private readonly unchanged = new WeakMap<HTMLElement, string>()
 
-    private collectCandidates(root: HTMLElement): PageCandidate[] {
+    private collectCandidates(root: HTMLElement, tooltip = false): PageCandidate[] {
+      // 局部样式变化可能只标记了已翻译段落中的某个子元素。
+      for (let parent = root.parentElement; parent; parent = parent.parentElement) {
+        if (this.sources.has(parent)) return []
+      }
       const query = (selector: string) => [
         ...(root.matches(selector) ? [root] : []),
         ...Array.from(root.querySelectorAll<HTMLElement>(selector))
@@ -442,10 +485,11 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       const genericElements = new Set(genericText)
       const elements = [...textBlocks, ...controls, ...genericText].filter(
         (element) => {
-          if (!genericElements.has(element)) return true
+          if (!genericElements.has(element) || element === root) return true
           let parent = element.parentElement
-          while (parent && parent !== root) {
+          while (parent) {
             if (genericElements.has(parent)) return false
+            if (parent === root) break
             parent = parent.parentElement
           }
           return true
@@ -455,12 +499,24 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       return Array.from(new Set([...titles, ...elements]))
         .filter(element => {
           if (this.sources.has(element) || element.closest(excludedSelector)) return false
+          if (!tooltip && this.pendingTips.has(element)) return false
+          if (element.closest(tooltipSelector) && getComputedStyle(element).visibility !== "visible") return false
           if (element.closest("a[rel~=author],a[rel~=tag]")) return false
           const card = element.closest<HTMLElement>(cardSelector)
           if (card && cards.has(card) && !titles.has(element)) return false
           if (element.matches("li,div,section") && element.querySelector("button,[role=button]")) return false
           const closed = element.closest("details:not([open])")
-          return !closed || Boolean(closed.querySelector(":scope > summary")?.contains(element))
+          if (closed && !closed.querySelector(":scope > summary")?.contains(element)) return false
+          // 新增前缀等文字后，翻译单位可能从内层标签变为整段。先恢复原文，避免把旧译文再次送译。
+          if (this.rendered.size) {
+            const nested = element.querySelectorAll<HTMLElement>("[data-tktranslator-translation]")
+            for (const node of nested) {
+              const source = this.rendered.get(node)
+              if (!source || !element.contains(source)) return false
+              this.forget(source)
+            }
+          }
+          return true
         })
         .map(element => ({
           id: `tk-${this.nextId++}`,
@@ -480,7 +536,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
           const isShortLabel = element.matches(
             "div, span, dt, dd, th, td, figcaption, legend, [role='heading']"
           )
-          const minimumLength = inline || isHeading || isShortLabel ? 2 : 20
+          const minimumLength = inline || isHeading || isShortLabel || element.closest(tooltipSelector) ? 2 : 20
           return (
             text.length >= minimumLength &&
             element.getClientRects().length > 0
@@ -489,8 +545,9 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     }
 
     private async translateCandidates(
-      candidates: PageCandidate[]
+      candidates: PageCandidate[], tooltip = false
     ): Promise<void> {
+      const active = () => tooltip ? this.status !== "stopped" && !this.paused : this.running
       const visible: PageCandidate[] = []
       const rest: PageCandidate[] = []
       for (const item of candidates) {
@@ -529,7 +586,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
       const missing: PageCandidate[] = []
       // Keep storage messages bounded while packing misses across lookup boundaries.
       for (let offset = 0; offset < unique.length; offset += 128) {
-        if (!this.running) return
+        if (!active()) return
         const chunk = unique.slice(offset, offset + 128)
         let hits: unknown
         try {
@@ -566,7 +623,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
 
       if (ready.length) queue.unshift(ready)
       for (const currentBatch of queue) {
-        if (!this.running) return
+        if (!active()) return
         let response: BatchResponse
         if (currentBatch === ready) {
           response = { ok: true, results: cached }
@@ -588,7 +645,8 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
           }
         }
 
-        if (!this.running) return
+        if (!active()) return
+        if (tooltip && !response.ok) return
         if (!response.ok && /failed to fetch|networkerror|message port closed|receiving end does not exist|扩展后台没有返回翻译结果/i.test(response.error ?? "")) {
           this.running = false
           this.paused = true
@@ -603,7 +661,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         const targets = currentBatch.flatMap(item => copies.get(item.text)!)
         for (let i = 0; i < targets.length; i += 32) {
           if (i) await new Promise<void>(resolve => setTimeout(resolve, 0))
-          if (!this.running) return
+          if (!active()) return
           // 先读完这一组的布局与底色，再统一写入，避免逐段强制重排。
           const prepared = targets.slice(i, i + 32).map(candidate => {
             const first = copies.get(candidate.text)![0]
@@ -615,6 +673,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
             return { candidate, element, layout, text, error }
           })
           for (const { candidate, element, layout, text, error } of prepared) {
+            if (tooltip && !element) continue
             if (element && text && text.normalize("NFKC").replace(/\s+/g, "") ===
                 candidate.text.normalize("NFKC").replace(/\s+/g, "")) {
               this.unchanged.set(element, candidate.text)
@@ -628,9 +687,9 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         }
       }
 
-      if (!this.running) return
+      if (tooltip || !this.running) return
       this.totalCount = this.rendered.size
-      this.failedCount = Array.from(this.rendered).filter(node => node.dataset.failed).length
+      this.failedCount = Array.from(this.rendered.keys()).filter(node => node.dataset.failed).length
       this.translatedCount = this.totalCount - this.failedCount
       this.running = false
       this.status = "completed"
@@ -644,7 +703,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         style.display === "block") ||
         (!inline && element.parentElement && /flex|grid/.test(getComputedStyle(element.parentElement).display) &&
           !/flex|grid/.test(style.display))
-      const inside = stacked || inline || element.matches("li,td,th,dt,dd,figcaption,legend")
+      const inside = stacked || inline || element.matches(tooltipSelector) || element.matches("li,td,th,dt,dd,figcaption,legend")
       return { inside, stacked, dark: this.isDark(inside ? element : element.parentElement),
         size: style.fontSize, weight: style.fontWeight, family: style.fontFamily,
         line: style.lineHeight, margin: style.margin || "0", align: style.textAlign,
@@ -711,7 +770,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
         this.theme.observe(document.body, options)
         this.scheme.addEventListener("change", this.refreshColors)
       }
-      this.rendered.add(translated)
+      this.rendered.set(translated, element)
       this.sources.set(element, translated)
       this.applyDisplay(element, translated, layout.size)
       return translated
@@ -731,7 +790,7 @@ export function injectTKtranslator(tabId?: number): TKtranslatorResponse {
     }
 
     private clearRenderedTranslations(): void {
-      for (const element of this.rendered) element.remove()
+      for (const element of this.rendered.keys()) element.remove()
       this.rendered.clear()
     }
 

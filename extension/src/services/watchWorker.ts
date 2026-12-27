@@ -127,14 +127,38 @@ async function inspect(jobs:Job[]) {
   }
 }
 
-async function tick(){
-  const {jobs,notices}=await post("monitor-worker/poll?client="+encodeURIComponent(await getClientId()),{})
-  if(notices.length) chrome.notifications.create("watch-"+notices[0].id,{
-    type:"basic",iconUrl:chrome.runtime.getURL("assets/icon.png"),
-    title:notices.length===1?notices[0].title:"TabKeep 网页监控",
-    message:notices.length===1?notices[0].notice:notices.length+" 个监控来源有新消息，请在资讯中查看"
+type WatchNotice = {id:string;title:string;notice:string}
+type Receipt = {client:string;batch:string;token:string}
+
+async function announce(notices:WatchNotice[], receipt?:Receipt):Promise<void>{
+  if (!notices.length) return
+  const first = notices[0]
+  const grouped = notices.length > 1
+  const id = grouped ? "watch-batch-" + (receipt?.batch ?? "all")
+    : receipt ? "watch-one-" + receipt.batch + "-" + first.id : "watch-" + first.id
+  const sources = new Set(notices.map(row => row.id)).size
+  const names = [...new Set(notices.map(row => row.title))].slice(0, 3).join("、")
+  const active = await new Promise<boolean>(resolve => {
+    chrome.notifications.getAll(rows => resolve(!chrome.runtime.lastError && Object.hasOwn(rows, id)))
   })
-  if(jobs.length) await inspect(jobs)
+  // 回执可能在网络中丢失。已显示的同一批次只补发回执。
+  if (!active || !receipt) {
+    const created = await new Promise<boolean>(resolve => {
+      chrome.notifications.create(id, {
+        type:"basic",iconUrl:chrome.runtime.getURL("assets/icon.png"),
+        title:grouped ? "网页监控 · " + sources + " 个来源，" + notices.length + " 条提醒" : first.title,
+        message:grouped ? names.slice(0, 100) + "，点击查看汇总" : first.notice,
+      }, key => resolve(!chrome.runtime.lastError && key === id))
+    })
+    if (!created) return
+  }
+  if (receipt) await post("monitor-worker/ack", receipt)
+}
+
+async function tick(){
+  const {jobs,notices,receipt}=await post("monitor-worker/poll?reliable=true&client="+encodeURIComponent(await getClientId()),{})
+  // 通知失败不影响本轮网页检查，未确认的批次由服务端重新派发。
+  await Promise.all([announce(notices,receipt).catch(()=>{}), jobs.length ? inspect(jobs) : null])
 }
 chrome.alarms.onAlarm.addListener(a=>{
   if(a.name==="web-monitor") void tick().catch(()=>{})
@@ -145,8 +169,11 @@ void chrome.alarms.get("web-monitor").then(a=>{
 
 chrome.notifications.onClicked.addListener((notificationId)=>{
   if(!notificationId.startsWith("watch-")) return
-  const sourceId=notificationId.slice("watch-".length)
+  const batch = /^watch-batch-([a-f0-9]{32}|all)$/.exec(notificationId)?.[1]
+  const sourceId = notificationId.replace(/^watch-(?:one-[a-f0-9]{32}-)?/, "")
+  const query = batch ? "collection=web_monitor" + (batch === "all" ? "" : "&watchBatch=" + batch)
+    : "monitor=" + encodeURIComponent(sourceId)
   void post("browser-session",{}).then(({ticket}:{ticket:string})=>chrome.tabs.create({
-    url:`${NEWS_READER_URL}?monitor=${encodeURIComponent(sourceId)}#ticket=${encodeURIComponent(ticket)}`,
+    url:`${NEWS_READER_URL}?${query}#ticket=${encodeURIComponent(ticket)}`,
   })).catch(()=>{})
 })

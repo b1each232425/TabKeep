@@ -1,6 +1,6 @@
 import { apiFetch } from "../config/api"
 import type { TabData, TabGroupColor, TabGroupStyleOptions } from "../types"
-import { groupTabsByDomain } from "../utils/tabUtils"
+import { groupTabsByDomain, parseWebTabUrl } from "../utils/tabUtils"
 import { originalTab } from "./restore"
 import { markTabKeepManagedGroup } from "./tabGroupArchive"
 import { checking } from "./watchTabs"
@@ -87,17 +87,27 @@ function buildColorSequence(n: number, seed: number): TabGroupColor[] {
 
 type GroupingAction = "CREATE_TAB_GROUPS" | "CLASSIFY_TABS" | "CLASSIFY_AND_GROUP_TABS"
 type Classification = Record<number, string>
+type GroupingTab = TabData & { groupId?: number }
 
-function eligible(tab: chrome.tabs.Tab, windowId: number) {
-  return tab.windowId === windowId && tab.id !== undefined &&
-    !tab.incognito && !tab.pinned && !checking.has(tab.id)
+function groupingTab(tab: chrome.tabs.Tab, windowId: number): GroupingTab | undefined {
+  const { id, groupId, active, pinned } = tab
+  if (tab.windowId !== windowId || id === undefined || !Number.isInteger(id) || id < 0 ||
+      tab.incognito || pinned || checking.has(id) || (tab.pendingUrl && tab.pendingUrl !== tab.url)) return
+  // 只用已提交的真实网址分类，延迟加载页也要校验还原后的地址。
+  const { url, title } = originalTab(tab)
+  if (!url) return
+  const page = parseWebTabUrl(url)
+  if (!page || page.username || page.password) return
+  return { id, groupId, active, pinned, title: title ?? "", url }
 }
 
-async function classify(tabs: TabData[]): Promise<{ result?: Classification; error?: string }> {
+async function classify(tabs: TabData[], domainFallback: boolean): Promise<{
+  result?: Classification; error?: string; mode?: "topic" | "domain"
+}> {
   const response = await apiFetch("/classify", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tabs })
+    body: JSON.stringify({ tabs, domainFallback })
   })
   if (response.status === 401 || response.status === 403) {
     throw new Error("请先连接 TabKeep 桌面端")
@@ -113,27 +123,41 @@ async function groupingSnapshot(senderWindowId?: number) {
   )
   const windowId = senderWindowId ?? snapshot[0]?.windowId
   if (windowId === undefined) return { error: "当前窗口没有标签页" }
-  const tabs: TabData[] = snapshot
-    .filter(tab => eligible(tab, windowId))
-    .map(originalTab)
-    .map(tab => ({
-      id: tab.id!, title: tab.title ?? "", url: tab.url ?? "", favIconUrl: tab.favIconUrl,
-      active: tab.active, pinned: tab.pinned
-    }))
+  const tabs: GroupingTab[] = []
+  for (const raw of snapshot) {
+    const tab = groupingTab(raw, windowId)
+    if (tab) tabs.push(tab)
+  }
   if (!tabs.length) return { error: "当前窗口没有可整理的标签页" }
 
   return { windowId, tabs }
 }
 
-type PreviewRequest = { action: string; windowId?: number; tabs?: TabData[]; result?: Classification; style?: Partial<TabGroupStyleOptions> }
+// 预览与悬浮球共用同一份分组规则。没有同站页面的标签保持原位。
+function domainPlan(tabs: GroupingTab[]): Classification {
+  const result: Classification = {}
+  for (const group of groupTabsByDomain(tabs)) {
+    if (group.isOther) continue
+    for (const tab of group.tabs) result[tab.id] = group.domain
+  }
+  return result
+}
+
+type PreviewRequest = {
+  action: string; windowId?: number; tabs?: GroupingTab[]; result?: Classification
+  mode?: "topic" | "domain"; style?: Partial<TabGroupStyleOptions>
+}
 
 export async function groupingTool(request: PreviewRequest) {
   try {
-    if (request.action === "group-preview") return await groupingSnapshot()
+    if (request.action === "group-preview") {
+      const snapshot = await groupingSnapshot()
+      return snapshot.tabs ? { ...snapshot, domainGroups: domainPlan(snapshot.tabs) } : snapshot
+    }
     const { windowId, tabs, result } = request
     if (request.action !== "group-apply" || typeof windowId !== "number" ||
         !Array.isArray(tabs) || !tabs.length || !result) return { error: "请重新预览分组" }
-    const groups = new Map<string, TabData[]>()
+    const groups = new Map<string, GroupingTab[]>()
     const ids = new Set<number>()
     for (const tab of tabs) {
       const name = result[tab.id]?.trim()
@@ -143,7 +167,7 @@ export async function groupingTool(request: PreviewRequest) {
       members.push(tab)
       groups.set(name, members)
     }
-    return await applyGroups(groups, windowId, false, request.style ?? {})
+    return await applyGroups(groups, windowId, request.mode === "domain", request.style ?? {})
   } catch {
     return { error: "无法操作浏览器窗口，请重新预览" }
   }
@@ -157,32 +181,30 @@ export async function organizeTabs(
   const snapshot = await groupingSnapshot(senderWindowId)
   if (!snapshot.tabs) return { error: snapshot.error }
   const { windowId, tabs } = snapshot
-  const byDomain = action === "CREATE_TAB_GROUPS"
-  const groups = new Map<string, TabData[]>()
-  let result: Classification = {}
-  if (byDomain) {
-    for (const group of groupTabsByDomain(tabs)) {
-      if (!group.isOther) groups.set(group.domain, group.tabs)
-    }
-  } else {
-    const response = await classify(tabs)
-    if (action === "CLASSIFY_TABS" || response.error) return response
-    if (!response.result) return { error: "没有收到分类结果" }
-    // 只接受本次送去分类的标签，按原顺序建组。
-    for (const tab of tabs) {
-      const name = response.result[tab.id]?.trim()
-      const title = !name || name === "未分类" ? "其他" : name
-      result[tab.id] = title
-      const members = groups.get(title) ?? []
-      members.push(tab)
-      groups.set(title, members)
-    }
+  const response = action === "CREATE_TAB_GROUPS" ? undefined
+    : await classify(tabs, action === "CLASSIFY_AND_GROUP_TABS")
+  if (response && (action === "CLASSIFY_TABS" || response.error)) return response
+  const byDomain = action === "CREATE_TAB_GROUPS" || response?.mode === "domain"
+  const plan = byDomain ? domainPlan(tabs) : response?.result
+  if (!plan || (!byDomain && !tabs.some(tab => plan[tab.id]?.trim()))) {
+    return { error: "没有收到分类结果，已保留现有分组" }
   }
-
-  return { result, ...await applyGroups(groups, windowId, byDomain, style) }
+  const groups = new Map<string, GroupingTab[]>()
+  const result: Classification = {}
+  // 只接受本次送去分类的标签，按原顺序建组。
+  for (const tab of tabs) {
+    const name = plan[tab.id]?.trim()
+    if (byDomain && !name) continue
+    const title = !name || name === "未分类" ? "其他" : name
+    result[tab.id] = title
+    const members = groups.get(title) ?? []
+    members.push(tab)
+    groups.set(title, members)
+  }
+  return { result, mode: byDomain ? "domain" : "topic", ...await applyGroups(groups, windowId, byDomain, style) }
 }
 
-async function applyGroups(groups: Map<string, TabData[]>, windowId: number, byDomain: boolean,
+async function applyGroups(groups: Map<string, GroupingTab[]>, windowId: number, byDomain: boolean,
                            style: Partial<TabGroupStyleOptions>) {
   let skipped = 0
   const options = { ...DEFAULT_STYLE, ...style }
@@ -193,11 +215,12 @@ async function applyGroups(groups: Map<string, TabData[]>, windowId: number, byD
   let createdGroups = 0
   let failedGroups = 0
   for (const [index, title] of names.entries()) {
-    // 建组前复核标签仍在原窗口且没有跳转。直接移入新组，不解散其他组。
+    // 预览或分类期间发生的手动换组、解组也要保留。旧预览没有组号，只接受未分组的页面。
     const members = await Promise.all(groups.get(title)!.map(async previous => {
-      const tab = await chrome.tabs.get(previous.id).catch(() => undefined)
-      return tab && eligible(tab, windowId) && (originalTab(tab).url ?? "") === previous.url
-        ? previous.id : undefined
+      const raw = await chrome.tabs.get(previous.id).catch(() => undefined)
+      const live = raw && groupingTab(raw, windowId)
+      return live && live.id === previous.id && live.url === previous.url &&
+        (live.groupId ?? -1) === (previous.groupId ?? -1) ? previous.id : undefined
     }))
     const tabIds = members.filter((id): id is number => id !== undefined)
     skipped += members.length - tabIds.length

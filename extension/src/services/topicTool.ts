@@ -1,4 +1,7 @@
 // 仅接受固定平台和操作。账号信息保留在浏览器内，不读取或传输登录凭据。
+import { ensureDouyinAccess } from "./douyinPermission"
+import { readOpenedDouyinComments } from "./douyinPageComments"
+
 const sites = {
   zhihu: "www.zhihu.com",
   douyin: "www.douyin.com",
@@ -22,6 +25,169 @@ function target({provider, mode, query, page, videoId}: Command): string {
   if (provider === "zhihu") return home + "/search?type=content&q=" + q + "&page=" + n
   if (provider === "bilibili") return "https://search.bilibili.com/video?keyword=" + q + "&page=" + n
   return home + "/search/" + q
+}
+
+// 只对用户已打开、关键词匹配的抖音搜索页执行。卡片不一定有独立链接。
+function readDouyinCards(expectedUrl: string, query: string) {
+  if (location.href !== expectedUrl || location.origin !== "https://www.douyin.com" ||
+      decodeURIComponent(location.pathname.replace(/\/$/, "")) !== "/search/" + query)
+    return {state:"closed"}
+  const visible = (node: Element) => node.getClientRects().length > 0 &&
+    (!node.checkVisibility || node.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))
+  const nodes = (root: ParentNode, css: string) => Array.from(root.querySelectorAll<HTMLElement>(css))
+  const has = (css: string) => nodes(document, css).some(visible)
+  if (/安全验证|访问验证/.test(document.title) || has("iframe[src*='captcha'], .geetest_panel, #captcha_container"))
+    return {state:"verify"}
+  if (has("[data-e2e='login-button'], .login-button, .login-btn") ||
+      nodes(document,"header a,header button").some(e=>visible(e) && /^(立即)?登录(\/注册)?$/.test(e.innerText.trim())))
+    return {state:"signedOut"}
+
+  const primary = "[data-e2e='search-card-video'],[data-e2e='search-card-note'],[data-e2e='search-card']"
+  const waterfall = "[id^='waterfall_item_']"
+  const work = primary + ",.search-result-card"
+  const selector = work + ",li,article,[role='listitem']," + waterfall
+  const candidates = selector + ",[data-aweme-id]"
+  const containers = new Set<HTMLElement>()
+  const excluded = "nav,header,aside,footer,[role='dialog'],[contenteditable=true],[hidden],[aria-hidden=true]"
+  const links = "a[href*='/user/'],a[href*='/video/'],a[href*='/note/'],a[href*='modal_id=']"
+  // 封面、时长常与描述区并列，优先保留整张作品卡。合集不共享外层编号。
+  const singleCards = new Set(nodes(document, waterfall).filter(box=>{
+    if (box.closest(excluded) || !visible(box) || box.querySelector(waterfall)) return false
+    const children = nodes(box,work).filter(node=>visible(node) && !node.querySelector(work))
+    return children.length <= 1 && nodes(box,"article,li").filter(visible).length <= 1
+  }))
+  const workContainer = (node: HTMLElement) => {
+    const box = node.closest<HTMLElement>(waterfall)
+    if (box && singleCards.has(box)) return box
+    return node.closest<HTMLElement>(selector) ?? node.closest<HTMLElement>("[data-aweme-id]")
+  }
+  for (const element of nodes(document, candidates + "," + links)) {
+    if (element.closest(excluded)) continue
+    let card = workContainer(element)
+    // 部分瀑布流直接使用 div，定位有作者、封面和单条描述的最近容器。
+    if (!card && element.matches(links)) {
+      let parent = element.parentElement
+      for (let i=0; parent && i<6; i++, parent=parent.parentElement) {
+        if (parent.matches("body,main," + excluded) || nodes(parent,"a[href*='/user/']").length > 2) break
+        if (parent.querySelector("video,picture,img") && parent.innerText.trim().length > element.innerText.trim().length+4) {
+          card = parent
+          break
+        }
+      }
+    }
+    if (card && visible(card)) containers.add(card)
+  }
+  const items = []
+  const seen = new Set<string>()
+  const datePattern = /(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前|(?:今天|昨天|前天)(?:\s*\d{1,2}:\d{2})?|(?:20\d\d[-年./])?\d{1,2}[-月./]\d{1,2}日?)(?:\s*$)/
+  // 无固定标签或链接的卡片，从可见时间向上找同一条视频的说明。
+  const hasMedia = "img,video,picture,canvas,[style*='background-image']"
+  const duration = /(?:^|\s)\d{1,3}:\d{2}(?:\s|$)/
+  let dateNodes = 0
+  for (const stamp of nodes(document,"span,div,time,p")) {
+    if (stamp.childElementCount || !stamp.textContent || stamp.textContent.length > 64 ||
+        !datePattern.test(stamp.textContent.trim()) || stamp.closest(excluded) || !visible(stamp)) continue
+    if (dateNodes >= 100) break
+    dateNodes++
+    const knownCard = workContainer(stamp)
+    if (knownCard && containers.has(knownCard)) continue
+    let parent = stamp.parentElement
+    for (let i=0; parent && i<9; i++, parent=parent.parentElement) {
+      if (parent.matches("body,main,ul,ol,"+excluded)) break
+      if (containers.has(parent)) break
+      const text = parent.innerText
+      if (text.length>1800 || text.split("\n").filter(s=>datePattern.test(s)).length>1) break
+      if (text.trim().length<12 || !parent.querySelector(hasMedia) && !duration.test(text)) continue
+      if (!text.includes("@") && !duration.test(text) && !parent.querySelector(links)) continue
+      if (visible(parent)) containers.add(parent)
+      break
+    }
+  }
+  // 只依据本卡片公开的作品链接及编号，编号从头到尾保持字符串。
+  function workUrl(card: HTMLElement, lines: string[]) {
+    const ids = new Set<string>()
+    const kinds = new Set<string>()
+    const idPattern = /^[1-9]\d{0,23}$/
+    const waterId = singleCards.has(card) && card.id.match(/^waterfall_item_([1-9]\d{16,19})$/)?.[1]
+    const contains = (css: string) => card.matches(css) || nodes(card,css).some(visible)
+    const explicitNote = contains("[data-e2e='search-card-note']") || lines.includes("图文")
+    const video = contains("[data-e2e='search-card-video'],video") ||
+      lines.some(line=>/^\d{1,3}:[0-5]\d$/.test(line))
+    // 作品号必须能对应到一张视频或图文卡片。普通列表下标和相关用户等不算作品。
+    if (waterId && (video || explicitNote)) ids.add(waterId)
+    const workAttrs = "[data-aweme-id],[data-href],[data-url],[itemid],a[href],[itemprop~='url']"
+    const elements = [card, ...nodes(card, workAttrs)]
+    const anchor = card.parentElement?.closest<HTMLElement>("a[href]")
+    if (anchor && nodes(anchor,selector).filter(visible).length === 1) elements.push(anchor)
+    for (const element of elements) {
+      const metadata = element.matches("meta[itemprop~='url'],link[itemprop~='url']")
+      if (element.closest(excluded) || !visible(metadata ? element.parentElement! : element)) continue
+      const aweme = element.getAttribute("data-aweme-id")
+      if (aweme && idPattern.test(aweme)) ids.add(aweme)
+      const href = element.matches("a[href],link[itemprop~='url']") ? element.getAttribute("href") :
+        metadata ? element.getAttribute("content") : null
+      for (const raw of [href,element.getAttribute("itemid"),element.getAttribute("data-href"),element.getAttribute("data-url")]) {
+        if (!raw || raw.length>2048) continue
+        let link: URL
+        try { link = new URL(raw,location.href) } catch { continue }
+        if (link.origin !== location.origin || link.username || link.password) continue
+        const direct = link.pathname.match(/^\/(video|note)\/([1-9]\d{0,23})\/?$/)
+        if (direct) {
+          ids.add(direct[2])
+          kinds.add(direct[1])
+        } else if (link.pathname === location.pathname) {
+          const modal = link.searchParams.getAll("modal_id")
+          if (modal.length === 1 && idPattern.test(modal[0]) && (video || explicitNote)) ids.add(modal[0])
+        }
+      }
+    }
+    if (explicitNote) kinds.add("note")
+    if (ids.size !== 1 || kinds.size > 1) return
+    const kind = kinds.values().next().value ?? "video"
+    return location.origin + "/" + kind + "/" + ids.values().next().value
+  }
+
+  // 已滚动的长列表优先读取当前视口附近的作品，不移动页面。
+  const cards = Array.from(containers).filter(card=>!nodes(card,selector).some(child=>containers.has(child)))
+  if (cards.length > 20 && typeof innerHeight === "number") {
+    const distance = new Map(cards.map(card=>{
+      const rect = card.getBoundingClientRect()
+      return [card,Math.max(0, -rect.bottom, rect.top - innerHeight)]
+    }))
+    cards.sort((a,b)=>distance.get(a)!-distance.get(b)!)
+  }
+  for (const card of cards) {
+    const lines = card.innerText.split(/\n/).map(s=>s.trim()).filter(Boolean)
+    if (!lines.length || lines.length>35 || lines.join("").length>3000) continue
+    const textOf = (css:string) => nodes(card,css).find(visible)?.innerText.trim() || ""
+    const stampLine = lines.slice().reverse().find(line=>datePattern.test(line))
+    const time = card.querySelector("time[datetime]")?.getAttribute("datetime") ||
+      stampLine?.match(datePattern)?.[0]?.trim() ||
+      nodes(card,"time,span,div").find(e=>!e.childElementCount && datePattern.test(e.textContent?.trim()||"") && visible(e))?.innerText.trim().match(datePattern)?.[0]
+    const authorText = textOf("a[href*='/user/'], [data-e2e*='author'],[data-e2e*='nickname']") ||
+      lines.slice().reverse().find(line=>line.startsWith("@") && line.length<80 && line!=="@") ||
+      (stampLine && stampLine.length<60 && /[·•]/.test(stampLine) ? stampLine : "")
+    const author = authorText.replace(/^@\s*/,"").replace(datePattern,"").replace(/[ ·•]+$/,"").slice(0,100)
+    const url = workUrl(card, lines)
+    if (!url) {
+      const video = duration.test(card.innerText)
+      const identified = card.matches(primary) || nodes(card,primary).some(visible)
+      if (!identified && !video && !card.querySelector(hasMedia)) continue
+      if (!time && !(author && (video || identified))) continue
+      if (!author && !video && !identified && !card.querySelector("video")) continue
+    }
+    const heading = textOf("[data-e2e*='title'],[data-e2e*='desc'],h2,h3,[class*='title']")
+    const title = (heading || lines.filter(line=>line!==authorText && line!==author && line!==time && line!==stampLine &&
+      !/^(?:@|[·•]\s*)/.test(line) && !/^(?:[\d.,:]+[万亿wWkK+]?|点赞|分享|收藏|评论|关注|展开|图文|综合|视频|广告)$/.test(line)
+    ).join(" ")).trim().slice(0,500)
+    if (!title || title===authorText || title===author) continue
+    const key = url || title + "\n" + author
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push({title,author,time,url,visibleCard:true})
+    if (items.length===20) break
+  }
+  return {state:"unknown",items,visibleCards:true,cardCount:containers.size,dateCount:dateNodes}
 }
 
 // 此函数在扩展隔离环境执行，只读取页面中的公开结果字段和登录指示。
@@ -202,48 +368,73 @@ async function bilibiliComments(videoId: string) {
   return {state:"connected",comments}
 }
 
-async function readDouyin(query: string, page: number, videoId?: string) {
+async function readDouyin(query: string, page: number, videoId?: string, timeRange = "all", searchId = "") {
   const comments = videoId !== undefined
   if (comments ? !/^\d{1,24}$/.test(videoId) :
       !query?.trim() || query.length > 160 || !Number.isSafeInteger(page) || page < 1 || page > 100)
     return {state:"error"}
+  const publishTime = timeRange === "24h" ? "1" : timeRange === "7d" ? "7" : "0"
   const params = new URLSearchParams(comments ? {
     device_platform:"webapp", aid:"6383", channel:"channel_pc_web", aweme_id:videoId, cursor:"0", count:"10",
   } : {
     device_platform:"webapp", aid:"6383", channel:"channel_pc_web",
-    search_channel:"aweme_general", search_source:"normal_search", keyword:query.trim(),
-    offset:String((page-1)*10), count:"10",
+    search_channel:"aweme_general", search_source:"tab_search", keyword:query.trim(),
+    is_filter_search:publishTime === "0" ? "0" : "1", query_correct_type:"1",
+    need_filter_settings:"1", list_type:"multi", offset:String((page-1)*10), count:"10",
   })
+  // 综合搜索只接受组合筛选。最近 30 天由桌面端按实际发布时间过滤。
+  if (!comments && publishTime !== "0")
+    params.set("filter_selected", JSON.stringify({sort_type:"0", publish_time:publishTime}))
+  if (!comments && page > 1 && typeof searchId === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(searchId))
+    params.set("search_id", searchId)
   const signal = AbortSignal.timeout(8000)
   let raw: string
-  let httpStatus: number
+  let responseId: string | null = null
+  let httpStatus: number | undefined
   try {
     const path = comments ? "comment/list/" : "general/search/single/"
     const reply = await fetch("https://www.douyin.com/aweme/v1/web/"+path+"?"+params, {
-      credentials:"include", redirect:"error", signal,
+      credentials:"include", redirect:"manual", signal,
     })
+    // 不跟随跨站跳转，也不读取或转发跳转地址。
+    if (reply.type === "opaqueredirect" || (reply.status >= 300 && reply.status < 400))
+      return {state:"unknown",failure:"redirect"}
     httpStatus = reply.status
+    responseId = reply.headers.get("x-tt-logid")
     if (reply.status === 401) return {state:"signedOut",httpStatus}
     if ([403,412,429].includes(reply.status)) return {state:"verify",httpStatus:reply.status}
     if (!reply.ok) return {state:"unknown",failure:"http",httpStatus:reply.status}
     raw = await reply.text()
   } catch {
-    return {state:"unknown",failure:signal.aborted ? "timeout" : "network"}
+    if (signal.aborted) return {state:"unknown",failure:"timeout"}
+    if (httpStatus !== undefined) return {state:"unknown",failure:"body_read",httpStatus}
+    return {state:"unknown",failure:"network"}
   }
   if (!raw.trim()) return {state:"unknown",failure:"empty_body",httpStatus}
+  if (/^\s*</.test(raw)) {
+    const html = raw.slice(0, 8192)
+    if (/安全验证|访问验证|captcha/i.test(html)) return {state:"verify",failure:"verification",httpStatus}
+    return {state:"unknown",failure:"format",httpStatus}
+  }
   // 保留超过 JS 安全整数范围的视频编号。
-  const data = JSON.parse(raw.replace(/("(?:aweme_id|cid)"\s*:\s*)(\d{16,})(?=\s*[,}])/g,'$1"$2"'))
+  const data = JSON.parse(raw.replace(/("(?:aweme_id|cid|logid|impr_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g,'$1"$2"'))
   const code = String(data?.status_code ?? 0)
   // 只返回固定类别和数字，不传递平台提示原文、验证链接或账号信息。
   const diagnostics = {httpStatus,code:data?.status_code != null && /^\d{1,6}$/.test(code) ? Number(code) : undefined}
-  const message = String(data?.status_msg ?? "")
+  const message = [data?.status_msg, data?.msg, data?.message, data?.data?.message, data?.search_nil_info?.search_nil_type]
+    .filter(value => typeof value === "string").join(" ")
   const verification = data?.verify_url || (data?.verify_info && Object.keys(data.verify_info).length > 0)
   if (verification || /验证|captcha/i.test(message)) return {state:"verify",failure:"verification",...diagnostics}
   if (/频繁|too many|rate limit/i.test(message)) return {state:"verify",failure:"rate_limit",...diagnostics}
-  if (/登录|login/i.test(message)) return {state:"signedOut",...diagnostics}
   if (/risk|风控/i.test(message)) return {state:"verify",failure:"risk",...diagnostics}
-  if (/blocked/i.test(message) || ["8","9","10001"].includes(code))
+  if (/blocked/i.test(message) || ["9","10001"].includes(code))
     return {state:"verify",failure:"restricted",...diagnostics}
+  if (/未登录|请登录|登录已失效|登录过期|login required|not logged in/i.test(message))
+    return {state:"signedOut",...diagnostics}
+  // 仅凭业务码不足以清除已保存的授权。
+  if (["8","2483"].includes(code)) return comments
+    ? {state:"verify",failure:"restricted",...diagnostics}
+    : {state:"unknown",failure:"check_login",...diagnostics}
   if (code!=="0") return {state:"unknown",failure:"platform",...diagnostics}
   if (comments) {
     if (!Array.isArray(data?.comments)) return {state:"unknown",failure:"format"}
@@ -263,7 +454,8 @@ async function readDouyin(query: string, page: number, videoId?: string) {
   for (const row of data.data) {
     const item = row?.aweme_info ?? row?.aweme_mix_info?.mix_items?.[0] ?? row
     const id = String(item?.aweme_id ?? "")
-    const title = typeof item?.desc==="string" ? item.desc.trim().slice(0,500) : ""
+    const title = [item?.desc, item?.preview_title, item?.item_title]
+      .find(value => typeof value === "string" && value.trim())?.trim().slice(0,500)
     if (!/^\d{1,24}$/.test(id) || !title || seen.has(id)) continue
     seen.add(id)
     const seconds = Number(item.create_time)
@@ -273,14 +465,31 @@ async function readDouyin(query: string, page: number, videoId?: string) {
     if (items.length === 10) break
   }
   if (data.data.length && !items.length) return {state:"unknown",failure:"format"}
-  return {state:"connected",items,hasMore:items.length>0 && Number(data.has_more)===1}
+  const nextId = [data.extra?.logid, responseId, data.log_pb?.impr_id]
+    .find(value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(value))
+  const hasMore = items.length > 0 && page < 100 && Number(data.has_more) === 1
+  return {state:"connected",items,hasMore,
+    ...(hasMore && nextId ? {searchId:nextId} : {})}
 }
 
 export async function topicTool(input: Command | (Omit<Command, "mode"> & { mode: "searchExisting" }) |
-  (Omit<Command, "mode"> & { mode: "searchBackground" })) {
+  (Omit<Command, "mode"> & { mode: "commentsExisting" }) |
+  (Omit<Command, "mode"> & { mode: "searchBackground"; timeRange?: string; searchId?: string })) {
+  // 仅在用户点击弹窗按钮时申请权限，后台缺权时不发送关键词或打开登录页。
+  if (input.provider === "douyin") {
+    try {
+      if (!await ensureDouyinAccess()) return {state:"unknown",failure:"permission"}
+    } catch {
+      return {state:"unknown",failure:"permission_check"}
+    }
+  }
+  if (input.mode === "commentsExisting") {
+    if (input.provider !== "douyin") return {state:"error"}
+    return readOpenedDouyinComments(input.query ?? "").catch(()=>({state:"unknown",failure:"read_failed"}))
+  }
   if (input.mode === "searchBackground") {
     if (input.provider !== "douyin") return {state:"error"}
-    return readDouyin(input.query ?? "",input.page ?? 1).catch(()=>({state:"unknown",failure:"format"}))
+    return readDouyin(input.query ?? "", input.page ?? 1, undefined, input.timeRange, input.searchId).catch(()=>({state:"unknown",failure:"format"}))
   }
   const cmd: Command = input.mode === "searchExisting" ? {...input, mode: "search"} : input
   if (!Object.prototype.hasOwnProperty.call(sites, cmd.provider) || !["start","poll","check","search","comments"].includes(cmd.mode)) return {state:"error"}
@@ -312,11 +521,18 @@ export async function topicTool(input: Command | (Omit<Command, "mode"> & { mode
           try {
             const current = new URL(entry.url)
             return current.origin === "https://www.douyin.com" &&
+              ["general","video",""].includes(current.searchParams.get("type") ?? "") &&
               decodeURIComponent(current.pathname.replace(/\/$/, "")) === "/search/" + cmd.query
           } catch { return false }
         }) : undefined
       )
       if (tab?.id) {
+        if (cmd.provider === "douyin" && cmd.mode === "search") {
+          const [page] = await chrome.scripting.executeScript({
+            target:{tabId:tab.id},func:readDouyinCards,args:[tab.url!,cmd.query!]
+          })
+          return page?.result ?? {state:"unknown"}
+        }
         const [result] = await chrome.scripting.executeScript({
           target:{tabId:tab.id}, func:inspectSite, args:[cmd.provider,cmd.mode,host,tab.url!]
         })

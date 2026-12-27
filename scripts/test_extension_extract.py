@@ -19,6 +19,7 @@ with sync_playwright() as pw:
     page.goto("https://example.org/")
     page.evaluate("""() => {
       window.listeners = []
+      window.chrome ??= {}
       chrome.runtime = {
         getURL: () => 'data:,', id: 'test', onMessage: {addListener: f => listeners.push(f)},
         sendMessage: async () => ({})

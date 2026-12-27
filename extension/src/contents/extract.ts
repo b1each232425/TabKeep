@@ -26,8 +26,6 @@ function markEdited(event: Event) {
 }
 document.addEventListener("input", markEdited, true)
 
-console.log("[TabKeep] content script extract 加载", location.href)
-
 // ─────────────────────────────────────────────────────────────
 // 全局 Turndown 实例(每个 content script 注入只创建一次)
 //   - headingStyle:atx → 用 # 而非 ===/--- 表示标题
@@ -41,19 +39,18 @@ turndown.use(gfm)
 
 // ─────────────────────────────────────────────────────────────
 // 消息监听:只处理 EXTRACT_CONTENT
-// return true 保持 sendResponse 通道异步(因为下面 handleExtract 里用了 setTimeout/console.log 后才 sendResponse)
+// return true 保持 sendResponse 通道可用。
 // ─────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "EXTRACT_CONTENT") {
     const start = Date.now()
-    console.log("[TabKeep] extract 开始 url=", location.href, "title=", document.title)
     try {
       // Defuddle 既可能是函数(ESM)也可能是 {default: fn}(CJS) — 容错取函数
       const DefuddleCtor: any =
         typeof Defuddle === "function" ? Defuddle : (Defuddle as any).default
       handleExtract(DefuddleCtor, sendResponse, start)
     } catch (e) {
-      console.error("[TabKeep] extract 异常:", e)
+      console.error("[TabKeep] extract 异常")
       sendResponse({ ok: false, error: String(e) })
     }
     return true
@@ -80,9 +77,7 @@ function handleExtract(
     const contentMarkdown = html ? turndown.turndown(html) : ""
     const elapsed = Date.now() - start
     console.log(
-      `[TabKeep] extract ok url=${location.href} elapsed=${elapsed}ms ` +
-        `title=${result.title} md_len=${contentMarkdown.length} ` +
-        `html_len=${html.length} wordCount=${result.wordCount}`
+      `[TabKeep] extract ok elapsed=${elapsed}ms md_len=${contentMarkdown.length} html_len=${html.length}`
     )
     sendResponse({
       ok: true,
@@ -98,7 +93,7 @@ function handleExtract(
       }
     })
   } catch (e) {
-    console.error("[TabKeep] Defuddle parse 失败:", e)
+    console.error("[TabKeep] Defuddle parse 失败")
     sendResponse({ ok: false, error: `Defuddle parse 失败: ${e}` })
   }
 }

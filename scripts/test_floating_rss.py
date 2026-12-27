@@ -15,11 +15,13 @@ def load(page, url):
     page.goto(url)
     page.evaluate("""() => {
       window.added=[]
+      window.chrome ??= {}
       chrome.runtime = {
         getURL: () => 'data:,', id:'test', onMessage:{addListener(){}},
         sendMessage: async msg => {
           if(['SUBSCRIBE_SITE','SUBSCRIBE_RSS'].includes(msg.type)) {
             window.added.push(msg.url)
+            if (location.hostname === "retry.test" && window.added.length === 1) throw Error("暂时断线")
             return {ok:true,message:"已添加"}
           }
           return {}
@@ -45,6 +47,8 @@ def test():
                 "https://example.org/article":article,
                 "https://example.org/rss.xml":'<rss version="2.0"><channel><title>News</title></channel></rss>',
                 "https://example.org/atom":'<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title></feed>',
+                "https://retry.test/article":'<link rel="alternate" type="application/rss+xml" href="/feed">',
+                "https://retry.test/feed":'<rss version="2.0"><channel><title>Retry</title></channel></rss>',
             }.get(url, "<title>No feeds</title>")
             route.fulfill(body=body,content_type="text/html")
         p.route("**/*",serve)
@@ -62,10 +66,19 @@ def test():
         p.get_by_text("未找到可用的公开订阅源",exact=False).wait_for()
         assert not p.evaluate("window.added")
         assert p.locator("#rss-list button").inner_text()=="监控网页变化"
+        load(p, "https://retry.test/article")
+        p.get_by_text("重试",exact=True).wait_for()
+        assert p.evaluate("window.added")==["https://retry.test/feed"]
+        rows.first.click()
+        p.get_by_text("已订阅",exact=True).wait_for()
+        assert p.evaluate("window.added")==["https://retry.test/feed"] * 2
+        assert rows.first.is_disabled()
         for page,expected in [
-            ("https://nga.178.com/thread.php?fid=123&page=2","https://bbs.nga.cn/thread.php?fid=123"),
-            ("https://bbs.nga.cn/thread.php?stid=789","https://bbs.nga.cn/thread.php?stid=789"),
             ("https://tieba.baidu.com/f?kw=测试&pn=50","https://tieba.baidu.com/f?kw=%E6%B5%8B%E8%AF%95"),
+            ("https://nga.178.com/thread.php?fid=-7&page=3","https://bbs.nga.cn/thread.php?fid=-7"),
+            ("https://ngabbs.com/thread.php?stid=12345","https://bbs.nga.cn/thread.php?stid=12345"),
+            ("https://steamcommunity.com/app/570/discussions/?l=schinese","https://steamcommunity.com/app/570/discussions/0/"),
+            ("https://steamcommunity.com/app/440/discussions/12345678901234567890/?fp=3","https://steamcommunity.com/app/440/discussions/12345678901234567890/"),
             ("https://github.com/org/project/issues/4","https://github.com/org/project"),
             ("https://civitai.com/models/4201/test?modelVersionId=8","https://civitai.com/models/4201"),
             ("https://store.steampowered.com/news/app/570/view/123","https://store.steampowered.com/app/570"),
@@ -76,13 +89,16 @@ def test():
             seen.clear()
             load(p,page)
             p.get_by_text("已订阅",exact=True).wait_for()
-            assert len(seen)==1 and rows.first.is_disabled()
-            assert p.evaluate("window.added")==[expected]
+            assert len(seen)==1 and rows.count()==1 and rows.first.is_disabled(), (page,seen)
+            assert p.evaluate("window.added")==[expected], page
         for page in ["https://github.com/settings/profile","https://huggingface.co/spaces/test/app",
+                     "https://bbs.nga.cn/read.php?tid=1","https://bbs.nga.cn/thread.php?fid=abc",
+                     "https://steamcommunity.com/app/570/discussions/0/12345/",
+                     "https://steamcommunity.com/app/0/discussions/",
                      "https://tieba.baidu.com/p/123","https://civitai.com/models"]:
             load(p,page)
-            assert not p.evaluate("window.added")
             assert rows.count()==0 and p.locator("#rss-list button").is_visible()
+            assert not p.evaluate("window.added"), page
         b.close()
         print("RSS panel tests passed")
 
