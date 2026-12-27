@@ -8,6 +8,7 @@ import { Button, Notice, PageHeader, Popover, ShareBar } from "../components"
 import type { DesktopStatus } from "../types"
 import { groupTabsByDomain } from "../utils"
 import { pollWhileVisible } from "../lib/visiblePolling"
+import type { ConnectionNotice } from "../lib/useDesktopConnection"
 import { ConnectionPanel } from "./ConnectionPanel"
 import type { Visit } from "./historyData"
 import type { TabView, LaterPage } from "./TabManagement"
@@ -64,8 +65,9 @@ function useOverviewData<T>(load: () => Promise<T>, ready: boolean | null, refre
     void read(() => active)
     return () => { active = false }
   }, [load, ready, refreshing, nextDelay])
-  const message = ready === false ? "请先连接本机服务" : failed ? "暂时无法读取，请刷新重试" :
-    !ready || data === undefined ? "正在读取…" : ""
+  // 服务状态只在概览顶部说明，未连接时各卡片保留入口，不展示空数据或旧数据。
+  const message = !ready ? "—" : failed ? "暂时无法读取，请刷新重试" :
+    data === undefined ? "正在读取…" : ""
   return { data: message ? undefined : data, message }
 }
 
@@ -109,7 +111,7 @@ function LinkRow({ title, detail, onClick }: { title: string; detail: string; on
 
 export function OverviewSection({
   onNavigate, onTabs, onDaily, openingNews, newsError, backendReady, desktopStatus,
-  connectionError, onRefresh, refreshing,
+  connection, onRefresh, refreshing,
 }: {
   onNavigate: (target: "stickyNotes" | "noteSearch" | "translate") => void
   onTabs: (view: TabView, workspaceId?: string) => void
@@ -118,7 +120,7 @@ export function OverviewSection({
   newsError: string
   backendReady: boolean | null
   desktopStatus: DesktopStatus | null
-  connectionError: string | null
+  connection: ConnectionNotice
   onRefresh: () => Promise<void>
   refreshing: boolean
 }) {
@@ -158,14 +160,14 @@ export function OverviewSection({
       <Popover label="连接详情" button="连接详情">
         <div className="space-y-2 p-1">
           <p>桌面端 · {desktopStatus?.ok ? "在线" : "未就绪"} {desktopStatus?.version}</p>
-          <p>本地服务 · {backendReady === null ? "检查中" : backendReady ? "已连接" : "未连接"}</p>
+          <p>本地服务 · {connection.label}</p>
         </div>
       </Popover>
       <Button variant="secondary" onClick={onRefresh} disabled={refreshing}>
         <RefreshCw className={refreshing ? "animate-spin" : ""} size={16} />刷新
       </Button>
     </>} />
-    {connectionError && <Notice tone="warning">{connectionError}</Notice>}
+    {connection.message && <Notice tone={connection.tone}>{connection.message}</Notice>}
     {backendReady && <ConnectionPanel onHistory={history} onRefresh={onRefresh} />}
     {(error || newsError) && <Notice tone="warning">{error || newsError}</Notice>}
     <div className="tk-settings-columns">

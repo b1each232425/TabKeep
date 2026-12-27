@@ -11,6 +11,10 @@ WATCH = """
 const counts = window.counts = {}, blocked = window.blocked = {}, tasks = window.tasks = []
 const old = window.__TAURI_INTERNALS__.invoke
 window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+  if (command === "get_desktop_status" && window.serviceStatus) {
+    window.statusChecks = (window.statusChecks || 0) + 1
+    return {ok:true,...window.serviceStatus}
+  }
   if (command !== "backend_request") return old(command, args)
   const path = args.path
   const ok = data => ({ok: true, status: 200, data})
@@ -107,9 +111,11 @@ def exercise(browser: Browser) -> None:
     serve_build(page, set())
     page.add_init_script("(" + BRIDGE + ")();\n" + WATCH + "\nwindow.offline=true")
     page.goto(ORIGIN)
-    expect(page.get_by_text("服务正在启动，请稍候")).to_be_visible()
+    expect(page.get_by_text("本机服务未连接", exact=False)).to_be_visible()
     page.clock.run_for(32000)
-    expect(page.get_by_text("本机服务仍未连接", exact=False)).to_be_visible()
+    expect(page.get_by_text("本机服务未连接", exact=False)).to_be_visible()
+    expect(page.get_by_text("服务启动中", exact=True)).to_have_count(0)
+    expect(page.get_by_text("凭据管理器", exact=False)).to_have_count(0)
     probes = count("/")
     page.clock.run_for(18000)
     print("服务离线超过 30 秒后，18 秒内探测次数", count("/") - probes)
@@ -124,6 +130,53 @@ def exercise(browser: Browser) -> None:
     assert not errors, errors
     page.close()
     print("PASS 断开后降低重试频率、最小化时暂停探测、恢复后仅检查一次")
+
+    page = browser.new_page()
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(5000)
+    page.clock.install()
+    serve_build(page, set())
+    page.add_init_script("(" + BRIDGE + ")();\n" + WATCH + """
+        window.serviceStatus = {backend_starting:true, data_upgrading:true}
+        window.offline = true
+    """)
+    page.goto(ORIGIN)
+    expect(page.get_by_text("数据升级中", exact=True)).to_be_visible()
+    page.clock.run_for(70000)
+    expect(page.locator(".tk-feedback-log-info")).to_contain_text("正在升级本地数据")
+    expect(page.locator(".tk-feedback-log-warning")).to_have_count(0)
+    expect(page.get_by_text("请先连接本机服务", exact=False)).to_have_count(0)
+    expect(page.get_by_role("button", name="管理工作空间")).to_be_enabled()
+    assert page.evaluate("Object.keys(counts)") == []
+    page.evaluate("window.serviceStatus.data_upgrading = false")
+    page.clock.run_for(2200)
+    expect(page.get_by_text("服务启动中", exact=True)).to_be_visible()
+    expect(page.locator(".tk-feedback-log-info")).to_contain_text("正在启动本机服务")
+    assert page.evaluate("Object.keys(counts)") == ["/"]
+    page.evaluate("window.offline = false; window.serviceStatus.backend_starting = false")
+    page.clock.run_for(2200)
+    expect(page.get_by_text("项目开发与调研", exact=True)).to_be_visible()
+    expect(page.get_by_text("服务已连接", exact=True)).to_be_visible()
+    expect(page.get_by_text("正在升级本地数据", exact=False)).to_have_count(0)
+    probes = count("/")
+    page.clock.run_for(15000)
+    assert count("/") == probes
+    print("PASS 升级超过 70 秒仅显示进度，启动后自动连接，连接成功后停止探测")
+
+    page.evaluate("window.serviceStatus = {data_upgrading:true, backend_starting:true, startup_issue:'数据检查失败'}")
+    page.get_by_role("button", name="刷新连接").click()
+    expect(page.locator(".tk-feedback-log-warning")).to_contain_text("数据检查失败")
+    expect(page.get_by_text("数据升级中", exact=True)).to_have_count(0)
+    expect(page.get_by_text("项目开发与调研", exact=True)).to_have_count(0)
+    checks = page.evaluate("window.statusChecks")
+    page.clock.run_for(16000)
+    assert page.evaluate("window.statusChecks") == checks and count("/") == probes
+    page.evaluate("window.serviceStatus = {}")
+    page.get_by_role("button", name="刷新连接").click()
+    expect(page.get_by_text("项目开发与调研", exact=True)).to_be_visible()
+    assert not errors, errors
+    page.close()
+    print("PASS 明确的启动失败优先显示，停止自动探测，手动刷新后恢复")
 
 
 if __name__ == "__main__":

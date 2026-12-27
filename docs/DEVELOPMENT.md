@@ -10,6 +10,8 @@ extension/ 是 Chrome MV3 扩展，支持 Chrome 和 Edge 116+，负责浏览器
 
 desktop/ 使用 Tauri 2、React 和 Rust。React 提供主要界面，Rust 负责桌面窗口、托盘、快捷键、截图等系统集成。资讯阅读页使用独立的 Vite 入口，开发时与桌面端共享 Vite 服务。发布版由 FastAPI 在 `/reader/` 提供静态页面。发布版桌面端会启动单独打包的 FastAPI 后端 sidecar。
 
+Windows 发布版使用匿名 Job Object 托管自己启动的后端。隐藏到托盘时后端继续运行，桌面进程退出时系统回收后端及其子进程。若系统拒绝托管，桌面端会记录警告，正常退出时只停止直接启动的后端。退出期间不会启动 `taskkill.exe`。
+
 backend/ 保存配置和笔记，运行知识同步、索引、检索、RAG 与 OCR 模型 API。知识库数据默认存放在本机。模型调用由用户配置的 API 提供方执行。
 
 主要目录：
