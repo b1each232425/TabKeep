@@ -41,24 +41,31 @@ def check_path(path: Path) -> None:
             raise ValueError(f"不支持链接目录或文件 {part.name}")
 
 
-def files(root: Path, nested: bool = False) -> Iterator[Path]:
+def _file_entries(root: Path, nested: bool = False) -> Iterator[tuple[Path, int]]:
     if not nested:
         check_path(root)
-    elif root.is_symlink() or getattr(root.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    # 每个子项只查一次属性。排序后再检查链接，避免沿用遍历目录时的旧状态。
+    info = root.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError("目录含链接，已停止复制")
-    if root.is_file():
-        yield root
+    if stat.S_ISREG(info.st_mode):
+        yield root, info.st_size
     else:
         for child in sorted(root.iterdir()):
-            yield from files(child, True)
+            yield from _file_entries(child, True)
 
 
 def digest(root: Path) -> str:
     result = hashlib.sha256()
-    for path in files(root):
+    # 按旧备份的路径顺序逐文件校验，复用缓冲区，避免小文件反复分配。
+    buffer = memoryview(bytearray(256 * 1024))
+    for path, _ in _file_entries(root):
         result.update(path.relative_to(root).as_posix().encode() + b"\0")
-        with path.open("rb") as stream:
-            result.update(hashlib.file_digest(stream, "sha256").digest())
+        file_hash = hashlib.sha256()
+        with path.open("rb", buffering=0) as stream:
+            while size := stream.readinto(buffer):
+                file_hash.update(buffer[:size])
+        result.update(file_hash.digest())
     return result.hexdigest()
 
 
@@ -278,7 +285,7 @@ class Upgrade:
             if not selected and state == {"schema": VERSION, "app": self.app}:
                 if all(name in entries and version(entries[name]) == VERSION for name in INDEXES):
                     return {"status": "current"}
-        size = sum(f.stat().st_size for path in entries.values() for f in files(path))
+        size = sum(length for path in entries.values() for _, length in _file_entries(path))
         if shutil.disk_usage(live.parent).free < size + 64 * 1024**2:
             raise OSError("磁盘空间不足，已保留原数据")
         key = uuid4().hex

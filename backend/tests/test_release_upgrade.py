@@ -1,11 +1,30 @@
+import hashlib
 import sqlite3
+import stat
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from release.upgrade import INDEXES, STATE, VERSION, Upgrade, digest, exclusive, read_json, version
+
+
+def legacy_digest(root: Path) -> str:
+    # 单独按旧版的逐目录 Path 排序重算，避免用新实现自证兼容。
+    total = hashlib.sha256()
+
+    def visit(path: Path) -> None:
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                visit(child)
+            return
+        total.update(path.relative_to(root).as_posix().encode() + b"\0")
+        total.update(hashlib.sha256(path.read_bytes()).digest())
+
+    visit(root)
+    return total.hexdigest()
 
 
 class UpgradeTest(unittest.TestCase):
@@ -18,6 +37,40 @@ class UpgradeTest(unittest.TestCase):
         self.old = self.root / "legacy"
         self.old.mkdir()
         self.up = Upgrade(self.live, "1.0.0")
+
+    def test_backup_matches_previous_release(self) -> None:
+        sub = self.live / "Z" / "嵌套"
+        sub.mkdir(parents=True)
+        (self.live / "empty").mkdir()
+        (self.live / ".dot").touch()
+        (self.live / "a").write_bytes(bytes(range(256)) * 1049)
+        (self.live / "z.txt").write_bytes(b"after directory")
+        for index in range(135):
+            (sub / str(index)).write_bytes(bytes([index]) * index)
+        expected = legacy_digest(self.live)
+        key = self.up.run()["backup"]
+        self.assertEqual(read_json(self.up.snapshot(key) / "backup.json")["sha256"], expected)
+        self.up.run(restore=key)
+        self.assertEqual(legacy_digest(self.live), expected)
+
+    def test_nested_link_and_reparse_point_are_rejected(self) -> None:
+        parent = self.live / "nested"
+        parent.mkdir()
+        child = parent / "entry"
+        child.write_bytes(b"original")
+        original_lstat = Path.lstat
+        for mode, flags in ((stat.S_IFLNK, 0), (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            def inspect(path: Path) -> object:
+                if path == child:
+                    return SimpleNamespace(st_mode=mode, st_file_attributes=flags)
+                return original_lstat(path)
+
+            with self.subTest(mode=mode, flags=flags), patch.object(Path, "lstat", inspect):
+                with self.assertRaises(ValueError):
+                    digest(self.live)
+                with self.assertRaises(ValueError):
+                    self.up.run()
+                self.assertFalse(self.up.pending.exists())
 
     def test_import_and_rollback(self) -> None:
         (self.old / "config.json").write_text('{"legacy":true}')
