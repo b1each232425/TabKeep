@@ -1,8 +1,12 @@
+import { NoteArchive } from "./NoteArchive"
+import "./richNote.css"
+import type { Editor } from "@tiptap/react"
+import { FilePenLine, History, Search, FileCode2 } from "lucide-react"
 import { NoteToolbar, type NoteTool } from "./NoteToolbar"
 import { TooltipButton, TooltipScope } from "../../components/primitives"
 import { ColorPicker, SelectMenu } from "../../components"
 import { useNoteTheme } from "./NoteTheme"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
   Bell,
   BellOff,
@@ -38,6 +42,7 @@ import {
 } from "../../api/stickyNotes"
 import { ConfirmDialog, FeedbackLog } from "../../components/primitives"
 import type { StickyNote, StickyNoteDraft } from "../../types"
+import { editorFlushes, pendingDrafts, type StickySave } from "./stickyDrafts"
 import {
   DEFAULT_STICKY_NOTE_COLOR,
   formatStickyReminderTime,
@@ -49,6 +54,8 @@ import {
 } from "./stickyNoteModel"
 import { StickyMarkdownPreview } from "./StickyMarkdownPreview"
 import {
+  listKey,
+  continueMarkdownList,
   indentMarkdownSelection,
   insertMarkdownAtSelection,
   prefixMarkdownLines,
@@ -58,6 +65,7 @@ import {
 
 interface StickyNoteEditorProps {
   note: StickyNote
+  locate?: string
   titlebar?: { content: React.ReactNode; onMouseDown: React.MouseEventHandler<HTMLDivElement> }
   compact?: boolean
   categories?: string[]
@@ -69,7 +77,6 @@ interface StickyNoteEditorProps {
   onCategoryChange?: (note: StickyNote, category: string) => void | Promise<void>
 }
 
-type StickyFlushEvent = CustomEvent<{ done?: (saved: StickyNote | null) => void }>
 type StickySaveState = "idle" | "dirty" | "saving" | "error"
 type MarkdownAction =
   | "bold"
@@ -83,6 +90,14 @@ type MarkdownAction =
   | "quote"
   | "task"
 
+// 右键可操作非当前便签。切换时仍在保存的便签也要等自己的保存结果。
+export async function requestStickyEditorFlush(id: string, inactiveNote?: StickyNote): Promise<StickyNote | null> {
+  const flush = editorFlushes.get(id)
+  if (!flush) return inactiveNote?.id === id && !pendingDrafts.has(id) ? inactiveNote : null
+  const saved = await (typeof flush === "function" ? flush() : flush)
+  return saved?.id === id ? saved : null
+}
+
 const MAX_STICKY_IMAGE_BYTES = 12 * 1024 * 1024
 const STICKY_NOTE_CONFLICT_PREFIX = "STICKY_NOTE_CONFLICT:"
 const SUPPORTED_STICKY_IMAGE_TYPES = new Set([
@@ -92,8 +107,29 @@ const SUPPORTED_STICKY_IMAGE_TYPES = new Set([
   "image/webp",
 ])
 
-export function StickyNoteEditor({
+export function StickyNoteEditor(props: StickyNoteEditorProps) {
+  // 快速切回同一条时，等上个编辑器写完，避免用列表里的旧版本初始化草稿。
+  const [finishing, setFinishing] = useState(() => {
+    const previous = editorFlushes.get(props.note.id)
+    return typeof previous === "function" ? undefined : previous
+  })
+  useEffect(() => {
+    if (!finishing) return
+    let disposed = false
+    void finishing.then(saved => {
+      if (disposed) return
+      if (saved && saved.revision > props.note.revision) props.onSaved?.(saved)
+      setFinishing(undefined)
+    })
+    return () => { disposed = true }
+  }, [finishing, props.note.revision, props.onSaved])
+  if (finishing) return <div role="status">正在保存便签…</div>
+  return <StickyNoteEditorContent {...props} />
+}
+
+function StickyNoteEditorContent({
   note,
+  locate,
   titlebar,
   compact = false,
   categories = [],
@@ -104,10 +140,25 @@ export function StickyNoteEditor({
   tileOpen = false,
   onCategoryChange,
 }: StickyNoteEditorProps) {
-  const [draft, setDraft] = useState<StickyNoteDraft>(() => noteToDraft(note))
+  const [draft, setDraft] = useState<StickyNoteDraft>(() => pendingDrafts.get(note.id) ?? noteToDraft(note))
+  const prefersSource = (content: string) =>
+    /^(?:\s*<|.*\|.*\||\s*\d+[.)]\s+\[[ xX]\]|---\s*$|\s*\[[^\]]+\]:)|[^\n ]\n(?!\n|[-*+#> ]|\d+[.)])\S/m.test(content)
+  const [source, setSource] = useState(() => prefersSource(draft.content))
+  const [richModule, setRichModule] = useState<typeof import("./RichNote")>()
+  const [rich, setRich] = useState<Editor | null>(null)
+  const [, repaint] = useState(0)
+  const [linkOpen, setLinkOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [hideDone, setHideDone] = useState(false)
+  const [find, setFind] = useState<string | null>(null)
+  const [missing, setMissing] = useState(false)
+  const findInput = useRef<HTMLInputElement>(null)
+  const acknowledged = useRef(note)
+  const [recovered, setRecovered] = useState(() => pendingDrafts.has(note.id))
   const theme = useNoteTheme(note.id)
   const [error, setError] = useState("")
-  const [saveConflict, setSaveConflict] = useState(false)
+  const saveFailure = useRef<"error" | "conflict" | null>(null)
+  const saveConflict = saveFailure.current === "conflict"
   const [saveState, setSaveState] = useState<StickySaveState>("idle")
   const [deleteRequested, setDeleteRequested] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -130,37 +181,47 @@ export function StickyNoteEditor({
   const contentInput = useRef<HTMLTextAreaElement | null>(null)
   const editorContent = useRef<HTMLDivElement | null>(null)
   const imagePicker = useRef<HTMLInputElement | null>(null)
-  const imageProcessing = useRef(false)
+  const imageProcessing = useRef<Promise<boolean> | null>(null)
   const saveTimer = useRef<number | null>(null)
-  const saveQueue = useRef<Promise<StickyNote | null>>(Promise.resolve(null))
+  const saving = useRef<StickySave | null>(null)
+  const savingSignature = useRef<string | null>(null)
+  const onSavedRef = useRef(onSaved)
+  onSavedRef.current = onSaved
   const deleting = useRef(false)
-  latestDraft.current = draft
 
   useEffect(() => {
     if (!compact || note.systemKind === "dailyPoetry") return
-    const frame = window.requestAnimationFrame(() => contentInput.current?.focus())
+    const frame = window.requestAnimationFrame(() => {
+      if (document.activeElement === document.body) contentInput.current?.focus()
+    })
     return () => window.cancelAnimationFrame(frame)
   }, [compact, note.id, note.systemKind])
 
 
   useEffect(() => {
+    if (note.revision <= acknowledged.current.revision) return
     const next = noteToDraft(note)
     const nextSignature = stickyNoteSignature(next)
+    if (nextSignature === savingSignature.current) return
     const currentSignature = stickyNoteSignature(latestDraft.current)
     const hasLocalChanges = currentSignature !== lastSavedSignature.current
     if (hasLocalChanges && currentSignature !== nextSignature) {
-      setSaveConflict(true)
+      pendingDrafts.set(note.id, latestDraft.current)
+      saveFailure.current = "conflict"
       setSaveState("error")
       setError("便签已在另一个窗口更新，当前修改仍保留在这里")
       return
     }
+    acknowledged.current = note
+    pendingDrafts.delete(note.id)
+    setRecovered(false)
     setDraft(next)
     latestDraft.current = next
     lastSavedSignature.current = nextSignature
     deleting.current = false
     setDeleteRequested(false)
     setSaveState("idle")
-    setSaveConflict(false)
+    saveFailure.current = null
     setError("")
   }, [note.id, note.revision])
 
@@ -170,65 +231,68 @@ export function StickyNoteEditor({
     saveTimer.current = null
   }, [])
 
-  const persist = useCallback((next: StickyNoteDraft): Promise<StickyNote | null> => {
-    if (deleting.current) return Promise.resolve(null)
-    const requestSignature = stickyNoteSignature(next)
-    setError("")
-    setSaveState("saving")
-
-    const saveTask = saveQueue.current
-      .catch(() => null)
-      .then(async () => {
-        if (deleting.current) return null
-        try {
-          const saved = await saveStickyNote(next)
-          if (deleting.current) return saved
-          if (stickyNoteSignature(latestDraft.current) === requestSignature) {
-            const savedDraft = noteToDraft(saved)
-            latestDraft.current = savedDraft
-            setDraft(savedDraft)
-            lastSavedSignature.current = stickyNoteSignature(savedDraft)
-            setSaveState("idle")
-            setSaveConflict(false)
-            onSaved?.(saved)
-          } else {
-            setSaveState("dirty")
-          }
-          return saved
-        } catch (err) {
-          if (!deleting.current && stickyNoteSignature(latestDraft.current) === requestSignature) {
-            const message = stickyNoteErrorMessage(err)
-            setError(message)
-            setSaveConflict(isStickyNoteConflict(err))
-            setSaveState("error")
-          }
-          return null
-        }
-      })
-
-    saveQueue.current = saveTask.catch(() => null)
-    return saveTask
-  }, [onSaved])
-
-  const persistLatestAfterQueue = useCallback(async (): Promise<StickyNote | null> => {
-    const queuedDraft = latestDraft.current
-    const queuedSignature = stickyNoteSignature(queuedDraft)
-    const saved = await persist(queuedDraft)
-    if (!deleting.current && stickyNoteSignature(latestDraft.current) !== queuedSignature) {
-      return persistLatestAfterQueue()
-    }
-    return saved
-  }, [persist])
-
-  const persistIfChanged = useCallback(async (): Promise<StickyNote | null> => {
-    const next = latestDraft.current
-    if (stickyNoteSignature(next) === lastSavedSignature.current) {
-      setSaveState("idle")
-      return note
-    }
+  // 失焦、自动保存和导出可能同时触发。共用一次保存，在写入期间继续输入则接着保存最新稿。
+  const persistIfChanged = useCallback((): StickySave => {
     clearPendingSave()
-    return persistLatestAfterQueue()
-  }, [clearPendingSave, note, persistLatestAfterQueue])
+    if (saving.current) return saving.current
+
+    const saveLatest = async (): StickySave => {
+      let imageFailed = false
+      while (!deleting.current && !saveFailure.current) {
+        if (imageProcessing.current) {
+          if (!(await imageProcessing.current)) imageFailed = true
+          continue
+        }
+        const next = latestDraft.current
+        const signature = stickyNoteSignature(next)
+        if (signature === lastSavedSignature.current) {
+          setSaveState("idle")
+          return imageFailed ? null : acknowledged.current
+        }
+
+        savingSignature.current = stickyNoteSignature({ ...next, title: next.title.trim() })
+        if (!imageFailed) setError("")
+        setSaveState("saving")
+        try {
+          if (next.revision !== acknowledged.current.revision) {
+            throw new Error("STICKY_NOTE_CONFLICT:便签已更新，请先确认最新内容")
+          }
+          const saved = await saveStickyNote(next)
+          if (saved.id !== note.id) throw new Error("未能确认保存的便签，请重试")
+          if (saveFailure.current || deleting.current) return null
+          acknowledged.current = saved
+          const savedDraft = noteToDraft(saved)
+          lastSavedSignature.current = stickyNoteSignature(savedDraft)
+          const current = stickyNoteSignature(latestDraft.current)
+          if (current !== signature && current !== lastSavedSignature.current) {
+            latestDraft.current = { ...latestDraft.current, revision: saved.revision }
+            setDraft(latestDraft.current)
+            continue
+          }
+          pendingDrafts.delete(note.id)
+          setRecovered(false)
+          latestDraft.current = savedDraft
+          setDraft(savedDraft)
+          setSaveState("idle")
+          onSavedRef.current?.(saved)
+        } catch (err) {
+          const conflict = isStickyNoteConflict(err)
+          if (!conflict && stickyNoteSignature(latestDraft.current) !== signature) continue
+          pendingDrafts.set(note.id, latestDraft.current)
+          saveFailure.current = conflict ? "conflict" : "error"
+          setError(stickyNoteErrorMessage(err))
+          setSaveState("error")
+          return null
+        } finally {
+          savingSignature.current = null
+        }
+      }
+      return null
+    }
+
+    saving.current = saveLatest().finally(() => { saving.current = null })
+    return saving.current
+  }, [clearPendingSave, note.id])
 
   const toggleTile = useCallback(async () => {
     if (!onToggleTile) return
@@ -242,54 +306,96 @@ export function StickyNoteEditor({
 
   useEffect(() => {
     const signature = stickyNoteSignature(draft)
-    if (signature === lastSavedSignature.current || deleting.current) return
+    if (signature === lastSavedSignature.current || deleting.current || saveFailure.current) return
 
     const timer = window.setTimeout(() => {
       saveTimer.current = null
-      void persistLatestAfterQueue()
+      void persistIfChanged()
     }, 360)
     saveTimer.current = timer
     return () => {
       if (saveTimer.current === timer) saveTimer.current = null
       window.clearTimeout(timer)
     }
-  }, [draft, persistLatestAfterQueue])
+  }, [draft, persistIfChanged])
 
-  useEffect(() => {
-    const handleFlush = (event: Event) => {
-      const detail = (event as StickyFlushEvent).detail
-      void persistIfChanged().then((saved) => detail?.done?.(saved))
+  useLayoutEffect(() => {
+    editorFlushes.set(note.id, persistIfChanged)
+    return () => {
+      const pending = persistIfChanged()
+      editorFlushes.set(note.id, pending)
+      void pending.finally(() => {
+        if (editorFlushes.get(note.id) === pending) editorFlushes.delete(note.id)
+      })
     }
-
-    window.addEventListener("tk-sticky-request-flush", handleFlush)
-    return () => window.removeEventListener("tk-sticky-request-flush", handleFlush)
-  }, [persistIfChanged])
+  }, [note.id, persistIfChanged])
 
   const updateDraft = (partial: Partial<StickyNoteDraft>) => {
     const next = { ...latestDraft.current, ...partial }
     latestDraft.current = next
     setDraft(next)
-    setSaveState(stickyNoteSignature(next) === lastSavedSignature.current ? "idle" : "dirty")
+    if (saveFailure.current === "conflict") {
+      pendingDrafts.set(note.id, next)
+      return
+    }
+    if (saveFailure.current) {
+      saveFailure.current = null
+      setError("")
+    }
+    const unchanged = stickyNoteSignature(next) === lastSavedSignature.current
+    if (unchanged) {
+      pendingDrafts.delete(note.id)
+      setRecovered(false)
+    }
+    setSaveState(unchanged ? "idle" : "dirty")
   }
 
   const updateAndPersist = async (partial: Partial<StickyNoteDraft>) => {
-    const next = { ...latestDraft.current, ...partial }
-    latestDraft.current = next
-    setDraft(next)
-    setSaveState(stickyNoteSignature(next) === lastSavedSignature.current ? "idle" : "dirty")
-    clearPendingSave()
-    await persist(next)
+    updateDraft(partial)
+    await persistIfChanged()
   }
 
+  const pendingEdit = useRef<MarkdownEditResult | null>(null)
+  useLayoutEffect(() => {
+    const edit = pendingEdit.current
+    pendingEdit.current = null
+    if (!edit || edit.value !== draft.content) return
+    contentInput.current?.focus()
+    contentInput.current?.setSelectionRange(edit.selectionStart, edit.selectionEnd)
+  })
+
   const applyMarkdownEdit = (edit: MarkdownEditResult) => {
+    const input = contentInput.current
+    if (input && input.value !== edit.value) {
+      const before = input.value
+      let from = 0, tail = 0
+      while (from < before.length && before[from] === edit.value[from]) from++
+      while (tail < Math.min(before.length, edit.value.length) - from && before.at(-tail-1) === edit.value.at(-tail-1)) tail++
+      input.focus()
+      input.setSelectionRange(from, before.length - tail)
+      document.execCommand("insertText", false, edit.value.slice(from, edit.value.length - tail))
+      input.setSelectionRange(edit.selectionStart, edit.selectionEnd)
+    }
+    pendingEdit.current = edit
     updateDraft({ content: edit.value })
-    window.requestAnimationFrame(() => {
-      contentInput.current?.focus()
-      contentInput.current?.setSelectionRange(edit.selectionStart, edit.selectionEnd)
-    })
   }
 
   const applyMarkdownAction = (action: MarkdownAction) => {
+    if (!source && rich) {
+      const c = rich.chain().focus()
+      switch (action) {
+        case "bold": return c.toggleBold().run()
+        case "italic": return c.toggleItalic().run()
+        case "code": return c.toggleCode().run()
+        case "link": return setLinkOpen(true)
+        case "heading1": return c.toggleHeading({ level: 1 }).run()
+        case "heading2": return c.toggleHeading({ level: 2 }).run()
+        case "bulletList": return c.toggleBulletList().run()
+        case "orderedList": return c.toggleOrderedList().run()
+        case "task": return c.toggleTaskList().run()
+        case "quote": return c.toggleBlockquote().run()
+      }
+    }
     const textarea = contentInput.current
     if (!textarea) return
     const { value, selectionStart, selectionEnd } = textarea
@@ -328,6 +434,37 @@ export function StickyNoteEditor({
   }
 
   const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    if ((event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) || event.key === "Backspace") {
+      const { value, selectionStart, selectionEnd } = event.currentTarget
+      const edit = listKey(value, selectionStart, selectionEnd, event.key)
+      if (edit) {
+        event.preventDefault()
+        applyMarkdownEdit(edit)
+      }
+      return
+    }
+    if (event.key === "Enter" && event.shiftKey) {
+      const { value, selectionStart, selectionEnd } = event.currentTarget
+      const line = value.slice(0, selectionStart).split("\n").pop() ?? ""
+      const marker = line.match(/^\s*(?:[-*+]|\d+[.)])\s+/)
+      if (marker && continueMarkdownList(value, selectionStart, selectionEnd)) {
+        event.preventDefault()
+        const br = "  \n" + " ".repeat(marker[0].length)
+        const caret = selectionStart + br.length
+        applyMarkdownEdit({ value: value.slice(0, selectionStart) + br + value.slice(selectionEnd), selectionStart: caret, selectionEnd: caret })
+      }
+      return
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const { value, selectionStart, selectionEnd } = event.currentTarget
+      const edit = continueMarkdownList(value, selectionStart, selectionEnd)
+      if (edit) {
+        event.preventDefault()
+        applyMarkdownEdit(edit)
+      }
+      return
+    }
     if (event.key === "Tab") {
       event.preventDefault()
       applyMarkdownEdit(
@@ -354,12 +491,16 @@ export function StickyNoteEditor({
     applyMarkdownAction(action)
   }
 
-  const insertImages = async (files: File[]) => {
+  const insertImages = (files: File[]) => {
     if (imageProcessing.current || files.length === 0) return
-    imageProcessing.current = true
+    imageProcessing.current = addImages(files).finally(() => { imageProcessing.current = null })
+  }
+
+  const addImages = async (files: File[]): Promise<boolean> => {
     setImageBusy(true)
-    setError("")
+    if (!saveFailure.current) setError("")
     try {
+      const images: { src: string, alt: string }[] = []
       const markdown: string[] = []
       for (const file of files) {
         if (!SUPPORTED_STICKY_IMAGE_TYPES.has(file.type)) {
@@ -371,9 +512,15 @@ export function StickyNoteEditor({
         const dataUrl = await readFileAsDataUrl(file)
         const asset = await saveStickyNoteImage(note.id, dataUrl)
         const alt = file.name.replace(/\.[^.]+$/, "").replace(/[[\]]/g, "")
+        images.push({ src: asset.markdownUrl, alt })
         markdown.push(`![${alt}](${asset.markdownUrl})`)
       }
 
+      if (!source && rich && !rich.isDestroyed) {
+        const inserted = rich.chain().focus().insertContent(images.map(attrs => ({ type: "image", attrs }))).run()
+        if (!inserted) throw new Error("无法在当前位置插入图片，请换个位置再试")
+        return true
+      }
       const textarea = contentInput.current
       const value = latestDraft.current.content
       const selectionStart = textarea?.selectionStart ?? value.length
@@ -381,26 +528,29 @@ export function StickyNoteEditor({
       applyMarkdownEdit(
         insertMarkdownAtSelection(value, selectionStart, selectionEnd, markdown.join("\n")),
       )
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+      return false
     } finally {
-      imageProcessing.current = false
       setImageBusy(false)
       setImageDragging(false)
     }
   }
 
-  const handleImagePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handleImagePaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const files = getImageFiles(event.clipboardData)
     if (files.length === 0) return
     event.preventDefault()
+    event.stopPropagation()
     void insertImages(files)
   }
 
-  const handleImageDrop = (event: React.DragEvent<HTMLTextAreaElement>) => {
+  const handleImageDrop = (event: React.DragEvent<HTMLElement>) => {
     const files = getImageFiles(event.dataTransfer)
     if (files.length === 0) return
     event.preventDefault()
+    event.stopPropagation()
     setImageDragging(false)
     void insertImages(files)
   }
@@ -408,6 +558,7 @@ export function StickyNoteEditor({
   const requestDelete = async () => {
     if (!onDelete || deleteRequested) return
     setDeleteConfirmOpen(false)
+    if (!(await persistIfChanged())) return
     deleting.current = true
     setDeleteRequested(true)
     clearPendingSave()
@@ -423,6 +574,20 @@ export function StickyNoteEditor({
 
   const isSystemNote = note.systemKind === "dailyPoetry"
   const effectiveViewMode = isSystemNote ? "preview" : "edit"
+  const needsRichEditor = effectiveViewMode === "edit" && !source
+  // 磁贴、只读诗笺和源码模式不需要富文本编辑器，加载失败时仍可以编辑 Markdown。
+  useEffect(() => {
+    if (!needsRichEditor || richModule) return
+    let cancelled = false
+    void import("./RichNote").then(module => {
+      if (!cancelled) setRichModule(module)
+    }).catch(() => {
+      if (cancelled) return
+      setSource(true)
+      setError("富文本编辑器未能加载，已切换到 Markdown 源码。")
+    })
+    return () => { cancelled = true }
+  }, [needsRichEditor, richModule])
   const showSplitView = splitView && !isSystemNote
   const reminder = note.reminder
   const reminderActive = reminder && reminder.status !== "completed"
@@ -474,7 +639,52 @@ export function StickyNoteEditor({
     },
   ]
 
+  if (rich && !source) {
+    for (const tool of markdownGroups.flatMap(g => g.actions)) {
+      if (tool.key === "addImage") continue
+      tool.pressed = tool.key.startsWith("heading") ? rich.isActive("heading", { level: Number(tool.key.at(-1)) })
+        : rich.isActive(tool.key === "task" ? "taskList" : tool.key === "quote" ? "blockquote" : tool.key)
+    }
+  }
+  const search = (term: string, next = false) => {
+    const needle = term.toLowerCase()
+    if (!needle) return
+    const input = contentInput.current
+    if (input) {
+      const text = input.value.toLowerCase()
+      let at = text.indexOf(needle, next ? input.selectionEnd : 0)
+      if (at < 0) at = text.indexOf(needle)
+      setMissing(at < 0)
+      if (at >= 0) {
+        input.focus()
+        input.setSelectionRange(at, at + term.length)
+        input.scrollTop = input.scrollHeight * at / text.length - input.clientHeight / 2
+      }
+    } else if (rich) {
+      const hits: number[] = []
+      rich.state.doc.descendants((node, pos) => {
+        if (!node.isText) return
+        const text = node.text!.toLowerCase()
+        for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length)) hits.push(pos + i)
+      })
+      setMissing(!hits.length)
+      const from = hits.find(i => !next || i >= rich.state.selection.to) ?? hits[0]
+      if (from != null) rich.chain().focus().setTextSelection({ from, to: from + term.length }).scrollIntoView().run()
+    }
+  }
+  useEffect(() => {
+    if (locate) search(locate)
+  }, [locate, rich])
+  const openFind = () => { setFind(find ?? locate ?? ""); requestAnimationFrame(() => findInput.current?.select()) }
   const noteActions: NoteTool[] = [
+    { key: "mode", label: source ? "富文本编辑" : "Markdown 源码", icon: source ? <FilePenLine size={16}/> : <FileCode2 size={16}/>,
+      run: () => {
+        if (source && prefersSource(draft.content) && !window.confirm("富文本编辑可能改变表格、换行或特殊格式，继续切换？")) return
+        setSource(!source)
+        setLinkOpen(false)
+      } },
+    { key: "find", label: "查找正文 (Ctrl+F)", icon: <Search size={16}/>, run: openFind },
+    { key: "history", label: "历史版本", icon: <History size={16}/>, run: () => void persistIfChanged().then(saved => { if (saved) setHistoryOpen(true) }) },
     ...(!compact && onOpenWindow
       ? [{
           key: "openWindow",
@@ -531,7 +741,7 @@ export function StickyNoteEditor({
 
   const toolbar = effectiveViewMode === "edit" && (
         <>
-          <NoteToolbar key={note.id} disabled={deleteRequested} imageBusy={imageBusy}
+          <NoteToolbar key={note.id} disabled={deleteRequested || (needsRichEditor && !rich)} imageBusy={imageBusy}
             groups={[...markdownGroups, { label: "便签操作", actions: noteActions }]} />
             <input
               ref={imagePicker}
@@ -563,6 +773,9 @@ export function StickyNoteEditor({
     )}
     <article
       className={`tk-sticky-editor ${editorModeClass}`}
+      onKeyDownCapture={e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !isSystemNote) { e.preventDefault(); openFind() }
+      }}
       data-save-state={saveState}
       data-system-kind={note.systemKind ?? undefined}
       aria-busy={deleteRequested}
@@ -577,9 +790,10 @@ export function StickyNoteEditor({
           disabled={deleteRequested}
           onChange={(event) => updateDraft({ title: event.target.value })}
           onKeyDown={event => {
-            if (event.key !== "Enter" || event.nativeEvent.isComposing || !contentInput.current) return
+            if (event.key !== "Enter" || event.nativeEvent.isComposing) return
             event.preventDefault()
-            contentInput.current.focus()
+            if (source) contentInput.current?.focus()
+            else rich?.commands.focus("start")
           }}
           onBlur={() => void persistIfChanged()}
           placeholder="便签标题"
@@ -672,15 +886,30 @@ export function StickyNoteEditor({
       )}
 
       {toolbar}
+      {recovered && <div role="status">已找回未保存的修改</div>}
+      {historyOpen && <NoteArchive id={note.id} close={() => setHistoryOpen(false)}
+        restore={item => { setSource(true); void updateAndPersist({ title: item.title, content: item.content }) }}/>}
+      {linkOpen && rich && richModule && <richModule.NoteLink editor={rich} close={() => setLinkOpen(false)} />}
+      {find !== null && <form className="tk-note-find" onSubmit={e => { e.preventDefault(); search(find, true) }}
+        onKeyDown={e => { if (e.key === "Escape") setFind(null) }}>
+        <input ref={findInput} placeholder="查找正文" value={find} onChange={e => { setFind(e.target.value); setMissing(false) }}/>
+        {missing && <small>未找到</small>}<button>下一处</button><button type="button" onClick={() => setFind(null)}>关闭</button>
+      </form>}
       <div
+        onPasteCapture={!source ? handleImagePaste : undefined}
+        onDropCapture={!source ? handleImageDrop : undefined}
         ref={editorContent}
-        className={`tk-sticky-editor-content tk-sticky-view-${effectiveViewMode}${showSplitView ? " tk-sticky-editor-content-split" : ""}`}
+        className={`tk-sticky-editor-content ${hideDone ? "tk-hide-done" : ""} tk-sticky-view-${effectiveViewMode}${showSplitView ? " tk-sticky-editor-content-split" : ""}`}
         style={
           showSplitView
             ? { gridTemplateColumns: `minmax(0, ${splitRatio}fr) 8px minmax(0, ${100 - splitRatio}fr)` }
             : undefined
         }>
-        {effectiveViewMode === "edit" && (
+        {needsRichEditor && !richModule && <div className="tk-sticky-window-loading" role="status">正在打开编辑器…</div>}
+        {needsRichEditor && richModule && <richModule.RichNote id={note.id} value={draft.content}
+          autoFocus={compact} report={editor => { setRich(editor); repaint(i => i + 1) }}
+          change={content => updateDraft({ content })} link={() => setLinkOpen(true)} />}
+        {effectiveViewMode === "edit" && source && (
           <textarea
             ref={contentInput}
             className="tk-sticky-content-input"
@@ -688,7 +917,15 @@ export function StickyNoteEditor({
             disabled={deleteRequested}
             onChange={(event) => updateDraft({ content: event.target.value })}
             onKeyDown={handleEditorKeyDown}
-            onPaste={handleImagePaste}
+            onPaste={event => {
+              handleImagePaste(event)
+              if (event.defaultPrevented) return
+              const { value, selectionStart, selectionEnd } = event.currentTarget
+              const text = event.clipboardData.getData("text/plain")
+              if (!text.includes("\n") || text.length > 5000 || text.split("\n").length > 100) return
+              const edit = listKey(value, selectionStart, selectionEnd, "paste", text)
+              if (edit) { event.preventDefault(); applyMarkdownEdit(edit) }
+            }}
             onDrop={handleImageDrop}
             onDragOver={(event) => {
               if (getImageFiles(event.dataTransfer).length === 0) return
@@ -746,7 +983,10 @@ export function StickyNoteEditor({
             />
             <section className="tk-sticky-split-preview" aria-label="Markdown 阅读预览">
               <div className="tk-sticky-split-preview-heading">阅读预览</div>
-              <StickyMarkdownPreview noteId={note.id} content={draft.content} />
+              <StickyMarkdownPreview onEdit={content => {
+                if (source) applyMarkdownEdit({ value: content, selectionStart: contentInput.current?.selectionStart ?? 0, selectionEnd: contentInput.current?.selectionEnd ?? 0 })
+                else if (rich) rich.commands.setContent(content, { contentType: "markdown" })
+              }} noteId={note.id} content={draft.content} />
             </section>
           </>
         )}
@@ -785,7 +1025,7 @@ export function StickyNoteEditor({
           )}
           {!isSystemNote && draft.content.trim().length > 0 && <span className="tk-sticky-character-count">{draft.content.trim().length} 字符</span>}
           {!isSystemNote && taskProgress.total > 0 && (
-            <span>{taskProgress.completed}/{taskProgress.total} 项完成</span>
+            <button type="button" aria-pressed={hideDone} onClick={() => setHideDone(!hideDone)}>{taskProgress.completed}/{taskProgress.total} 项完成 · {hideDone ? "展开" : "折叠"}</button>
           )}
           {!isSystemNote && reminderActive && (
             <span className={reminderOverdue ? "tk-sticky-reminder-overdue" : ""}>
@@ -802,12 +1042,22 @@ export function StickyNoteEditor({
         <FeedbackLog
           className="mt-2 shrink-0"
           tone="error"
-          action={saveConflict && (
+          action={saveConflict ? (
             <button
               type="button"
               className="tk-feedback-log-action-button"
-              onClick={() => void reloadLatestNote()}>
+              onClick={() => { if (window.confirm("放弃本地修改并加载最新内容？")) void reloadLatestNote() }}>
               载入最新内容
+            </button>
+          ) : saveState === "error" && (
+            <button
+              type="button"
+              className="tk-feedback-log-action-button"
+              onClick={() => {
+                saveFailure.current = null
+                void persistIfChanged()
+              }}>
+              重试保存
             </button>
           )}>
           {error}
@@ -818,7 +1068,7 @@ export function StickyNoteEditor({
         title="删除便签？"
         description={
           <>
-            「{stickyNoteTitle(note)}」删除后无法恢复，请确认是否继续。
+            「{stickyNoteTitle(note)}」将移入回收站，可从便签列表恢复。
           </>
         }
         confirmLabel="删除"
@@ -842,10 +1092,10 @@ export function StickyNoteEditor({
   }
 
   async function runReminderAction(action: () => Promise<StickyNote>) {
-    setError("")
     try {
       const saved = await persistIfChanged()
       if (!saved) return
+      setError("")
       const updated = await action()
       onSaved?.(updated)
     } catch (err) {
@@ -855,12 +1105,20 @@ export function StickyNoteEditor({
 
   async function reloadLatestNote() {
     try {
+      const previous = latestDraft.current
       const latest = await getStickyNote(note.id)
+      if (previous !== latestDraft.current) {
+        setError("读取期间有新的修改，已保留你的编辑。请再次确认是否载入。")
+        return
+      }
+      pendingDrafts.delete(note.id)
+      setRecovered(false)
+      acknowledged.current = latest
       const next = noteToDraft(latest)
       latestDraft.current = next
       setDraft(next)
       lastSavedSignature.current = stickyNoteSignature(next)
-      setSaveConflict(false)
+      saveFailure.current = null
       setSaveState("idle")
       setError("")
       onSaved?.(latest)

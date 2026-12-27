@@ -100,7 +100,7 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(code, text=events)
 
         factory = httpx.AsyncClient
-        with patch.object(llm, "AsyncOpenAI") as api, patch.object(httpx, "AsyncClient",
+        with patch("openai.AsyncOpenAI") as api, patch.object(httpx, "AsyncClient",
                 side_effect=lambda **kw: factory(transport=httpx.MockTransport(respond), **kw)):
             self.assertEqual(await llm.chat_completion(model, []), "hello")
             for _ in range(2):

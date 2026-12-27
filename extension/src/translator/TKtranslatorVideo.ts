@@ -1106,11 +1106,7 @@ export function installTKtranslatorYoutubeBridge(nonce: string): boolean {
           httpStatus: responseStatus,
           bodyChars,
           eventCount,
-          errorName: error instanceof Error ? error.name : "unknown",
-          errorDetail:
-            error instanceof Error
-              ? error.message.replace(/https?:\/\/[^\s)]+/gi, "[url]").slice(0, 160)
-              : "unknown"
+          errorName: error instanceof Error ? error.name : "unknown"
         })
         window.postMessage(
           {
@@ -1169,7 +1165,7 @@ export function injectTKtranslatorVideo(
   youtubeNonce: string | undefined
 ): TKtranslatorVideoResponse {
   // 修改字幕管理器逻辑时递增版本号，让已注入页面重建管理器。
-  const LIVE_CAPTION_MANAGER_REVISION = "streaming-dom-captions-v2"
+  const LIVE_CAPTION_MANAGER_REVISION = "streaming-dom-captions-v3"
   const LIVE_CAPTION_FIRST_SEND_MS = 280
   const LIVE_CAPTION_UPDATE_MAX_WAIT_MS = 450
   const MAX_CONCURRENT_TRANSLATIONS = 3
@@ -1690,23 +1686,16 @@ export function injectTKtranslatorVideo(
           ).join(",") || "none"
         : "no-video"
       const trackElementCount = playerRoot?.querySelectorAll("track").length ?? 0
-      const captionResources = Array.from(performance.getEntriesByType("resource"))
-        .map((entry) => {
+      const captionResourceCount = performance.getEntriesByType("resource")
+        .filter((entry) => {
           try {
             const url = new URL(entry.name)
-            if (
-              !/(?:vimeo|vimeocdn)/iu.test(url.hostname) ||
-              !/(?:caption|subtitle|texttrack|\.vtt$)/iu.test(url.pathname)
-            ) {
-              return undefined
-            }
-            return `${url.hostname}${url.pathname}`
+            return /(?:vimeo|vimeocdn)/iu.test(url.hostname) &&
+              /(?:caption|subtitle|texttrack|\.vtt$)/iu.test(url.pathname)
           } catch {
-            return undefined
+            return false
           }
-        })
-        .filter((resource): resource is string => Boolean(resource))
-      const recentCaptionResources = Array.from(new Set(captionResources)).slice(-5)
+        }).length
       const rootName = playerRoot
         ? `${playerRoot.tagName.toLowerCase()}${
             typeof playerRoot.className === "string" && playerRoot.className
@@ -1723,7 +1712,7 @@ export function injectTKtranslatorVideo(
         `visibleCaptionElements=${this.getDomCaptionElements().length}`,
         `selectorMatches=[${selectorCounts.join("; ")}]`,
         `captionNodes=[${candidateDetails.join("; ")}]`,
-        `captionResources=[${recentCaptionResources.join("; ") || "none"}]`
+        `captionResourceCount=${captionResourceCount}`
       ].join(" | ")
     }
 
@@ -1819,13 +1808,8 @@ export function injectTKtranslatorVideo(
             : []
         )
         console.info("[TabKeep字幕诊断] Vimeo 字幕轨列表", {
-          iframeSrc: iframe.src,
           trackCount: tracks.length,
-          tracks: tracks.map(({ label, language, kind }) => ({
-            label,
-            language,
-            kind
-          }))
+          tracks: tracks.map(({ language, kind }) => ({ language, kind }))
         })
         if (!tracks.length) {
           this.fail("Vimeo 当前视频没有提供可读取的字幕轨", "unsupported")
@@ -1849,8 +1833,7 @@ export function injectTKtranslatorVideo(
         if (selected) await this.selectTrack(selected.id)
       } catch (error) {
         console.warn("[TabKeep字幕诊断] Vimeo 字幕轨初始化失败", {
-          errorName: error instanceof Error ? error.name : "unknown",
-          error: error instanceof Error ? error.message : String(error)
+          errorName: error instanceof Error ? error.name : "unknown"
         })
         this.fail(
           error instanceof Error
@@ -2455,7 +2438,7 @@ export function injectTKtranslatorVideo(
             language: selectedTrack?.language,
             kind: selectedTrack?.kind,
             trackCueCount: snapshot.cues?.length ?? 0,
-            notice: snapshot.notice
+            hasNotice: Boolean(snapshot.notice)
           })
           this.resetLiveCaptionDraft()
           this.liveCaptionSequence = 0
@@ -3192,8 +3175,9 @@ export function injectTKtranslatorVideo(
         else this.renderCue(this.findCue(currentTime))
         this.emitProgress()
         const context = this.translationContextForCue(cue)
+        // 动态 HTML5 字幕的内部键含原文，用请求序号关联各阶段的耗时。
         console.debug("[TabKeep字幕性能] 翻译请求开始", {
-          cueId: cue.key,
+          requestId,
           chars: Array.from(text).length,
           units: this.countLiveCaptionUnits(text),
           contextChars: context ? Array.from(context).length : 0,
@@ -3258,7 +3242,7 @@ export function injectTKtranslatorVideo(
           })
           .catch(() => undefined)
         console.debug("[TabKeep字幕性能] 取消过期翻译", {
-          cueId: request.cueKey,
+          requestId,
           ageMs: Math.round(performance.now() - request.startedAt)
         })
       }
@@ -3325,7 +3309,7 @@ export function injectTKtranslatorVideo(
               ? undefined
               : Math.round(performance.now() - cue.firstObservedAt)
           console.debug("[TabKeep字幕性能] 译文显示", {
-            cueId: cue.key,
+            requestId,
             requestMs: durationMs,
             firstSeenToDisplayMs,
             displayed:
@@ -3345,7 +3329,7 @@ export function injectTKtranslatorVideo(
           }
         } else if (!isCurrent) {
           console.debug("[TabKeep字幕性能] 丢弃过期译文", {
-            cueId: cue.key,
+            requestId,
             requestMs: durationMs
           })
         } else {
@@ -3356,12 +3340,10 @@ export function injectTKtranslatorVideo(
             this.error = "翻译结果只有原文，没有译文"
           }
           if (this.selectedTrackId === "dom-vimeo") {
-            console.warn(
-              `[TabKeep字幕诊断] Vimeo 翻译未显示：${this.error} | requestMs=${durationMs}`
-            )
+            console.warn("[TabKeep字幕诊断] Vimeo 翻译未显示", { requestId, requestMs: durationMs })
           }
           console.debug("[TabKeep字幕性能] 翻译响应失败", {
-            cueId: cue.key,
+            requestId,
             requestMs: durationMs,
             firstSeenToResponseMs:
               cue.firstObservedAt === undefined
@@ -3380,12 +3362,10 @@ export function injectTKtranslatorVideo(
           this.failedCount += 1
           this.error = error instanceof Error ? error.message : String(error)
           if (this.selectedTrackId === "dom-vimeo") {
-            console.warn(
-              `[TabKeep字幕诊断] Vimeo 翻译请求异常：${this.error}`
-            )
+            console.warn("[TabKeep字幕诊断] Vimeo 翻译请求异常", { requestId })
           }
           console.debug("[TabKeep字幕性能] 翻译请求失败", {
-            cueId: cue.key,
+            requestId,
             requestMs: Math.round(performance.now() - request.startedAt)
           })
         }

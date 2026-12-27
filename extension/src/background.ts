@@ -3,6 +3,7 @@ import { bindWaiting, originalTab, pendingPage } from "./services/restore"
 import "./services/devReload"
 import { connectDesktop } from "./services/desktopPair"
 import "./services/watchWorker"
+import "./services/priceAlerts"
 import { checking } from "./services/watchTabs"
 /// <reference types="chrome" />
 import "./services/activity"
@@ -14,7 +15,7 @@ import { lookupPageTranslations, translatePageBatch } from "./services/pageTrans
 //
 // 按职能分 11 段:
 //   1. imports + 常量
-//   2. 标签数据:fetchAllTabs / saveTabsData / syncToBackend / IDB 持久化
+//   2. 标签数据:fetchAllTabs / syncToBackend / IDB 持久化
 //   3. 标签分组见 services/tabGrouping
 //   4. 消息监听 dispatch table
 //   5. 全文提取:extractContentForPicker / trySendMessage
@@ -26,6 +27,7 @@ import { lookupPageTranslations, translatePageBatch } from "./services/pageTrans
 //  11. Token 初始化 + 初始保存
 
 import { organizeTabs } from "./services/tabGrouping"
+import { affectsSnapshot, createTabSync } from "./services/tabSync"
 import { saveToIDB } from "./utils/indexedDB"
 import type { TabData } from "./types"
 import {
@@ -110,46 +112,28 @@ const MAX_CONTENT_CHARS = 200_000
 //
 // 拉所有 tab,转成 TabData 形状(只保留需要的字段,避免把 chrome.tabs 整个塞进 IDB)
 const fetchAllTabs = async (): Promise<TabData[]> => {
-  const tabs = (await chrome.tabs.query({})).map(originalTab)
-  return tabs.filter(tab => !tab.incognito && !checking.has(tab.id!)).map(tab => ({
-    id: tab.id,
-    title: tab.title,
-    url: tab.url,
-    favIconUrl: tab.favIconUrl,
-    active: tab.active,
-    pinned: tab.pinned
-  }))
-}
-
-// 只更新当前浏览器实例的在线快照。
-const syncToBackend = async () => {
-  if (!bridgeConnected()) return
-  try {
-    const tabs = await fetchAllTabs()
-    const { instanceId, sessionId } = await getBrowserIdentity()
-    const query = new URLSearchParams({ instance: instanceId, session: sessionId })
-    const res = await apiFetch("/tabs/?" + query, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(tabs)
-    })
-    if (!res.ok) throw new Error("标签同步失败 " + res.status)
-  } catch (err) {
-    console.error("同步失败:", err)
+  const rows: TabData[] = []
+  for (const tab of await chrome.tabs.query({})) {
+    const { id } = tab
+    if (tab.incognito || id === undefined || id < 0 || checking.has(id)) continue
+    // 标题和已提交地址可能暂缺，不能让单个标签导致整批校验失败。
+    const { title = "", url = "", favIconUrl, active, pinned } = originalTab(tab)
+    rows.push({ id, title, url, favIconUrl, active, pinned })
   }
+  return rows
 }
 
-// 把所有 tab 存到本地 IndexedDB(给 popup 启动时读,避免 popup 打开时还是空)
-const saveTabsData = async () => {
-  try {
-    const tabData = await fetchAllTabs()
-    await saveToIDB(tabData)
-    console.log(`已保存 ${tabData.length} 个标签页`)
-  } catch (err) {
-    console.error("保存失败:", err)
-  }
-}
-
+const syncToBackend = createTabSync(fetchAllTabs, saveToIDB, bridgeConnected, async body => {
+  const { instanceId, sessionId } = await getBrowserIdentity()
+  const query = new URLSearchParams({ instance: instanceId, session: sessionId })
+  const res = await apiFetch("/tabs/?" + query, {
+    signal: AbortSignal.timeout(15000),
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body
+  })
+  if (!res.ok) throw new Error("标签同步失败 " + res.status)
+})
 
 // ─────────────────────────────────────────────────────────────
 // 4. 消息 dispatch table
@@ -383,8 +367,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           await action.openPopup({ windowId: tab.windowId })
           sendResponse({ ok: true })
           return
-        } catch (error) {
-          console.warn("[TabKeep] 无法打开扩展弹窗，改为新标签页:", error)
+        } catch {
+          console.warn("[TabKeep] 无法打开扩展弹窗，改为新标签页")
         }
       }
 
@@ -460,7 +444,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 const extractContentForPicker = async (
   tab: TabData
 ): Promise<{ ok: boolean; content?: string; error?: string }> => {
-  console.log(`[TabKeep] extract-for-picker 开始 tab=${tab.id} title=${tab.title}`)
+  console.log("[TabKeep] extract-for-picker 开始")
   if (tab.id === undefined) {
     return { ok: false, error: "tab 没有 id" }
   }
@@ -473,7 +457,7 @@ const extractContentForPicker = async (
   }
   if (!extract) {
     const err = "提取失败:无法访问页面 content script(请刷新该标签页后重试,或避开 chrome:// 内部页 / PDF)"
-    console.error(`[TabKeep] extract-for-picker ${err}`)
+    console.error("[TabKeep] extract-for-picker 无法访问页面")
     return { ok: false, error: err }
   }
   if (!extract.ok) {
@@ -575,12 +559,12 @@ const summarizeContent = async (
   content: string,
   template?: SummaryTemplateOptions,
 ): Promise<{ ok: boolean; summary_markdown?: string; error?: string }> => {
-  console.log(
-    `[TabKeep] summarize 开始 tab=${tab.id} title=${tab.title} content_len=${content.length}`
-  )
+  console.log(`[TabKeep] summarize 开始 content_len=${content.length}`)
   if (!content.trim()) {
     return { ok: false, error: "content 为空,无法摘录" }
   }
+  // 服务返回的错误或解析异常可能包含网页片段，仅向调用方提供详情。
+  let status: number | undefined
   try {
     const res = await apiFetch("/notes/summarize", {
       method: "POST",
@@ -592,18 +576,17 @@ const summarizeContent = async (
         template,
       })
     })
+    status = res.status
     const data = await res.json()
     if (data.ok && data.summary_markdown) {
-      console.log(
-        `[TabKeep] summarize ok title=${tab.title} summary_chars=${data.summary_markdown.length}`
-      )
+      console.log(`[TabKeep] summarize ok summary_chars=${data.summary_markdown.length}`)
       return { ok: true, summary_markdown: data.summary_markdown }
     }
     const err = data.error ?? "summarize 响应异常"
-    console.warn(`[TabKeep] summarize fail: ${err}`)
+    console.warn("[TabKeep] summarize 失败", { status })
     return { ok: false, error: err }
   } catch (e) {
-    console.error("[TabKeep] summarize 异常:", e)
+    console.error("[TabKeep] summarize 异常", { status })
     return { ok: false, error: String(e) }
   }
 }
@@ -715,10 +698,7 @@ const summarizeAndSave = async (
   notebookId: string,
   targetDoc: string | null
 ): Promise<{ ok: boolean; note_id?: string; error?: string; stage?: string }> => {
-  console.log(
-    `[TabKeep] summarizeAndSave 开始 tab=${tab.id} title=${tab.title} ` +
-      `content_len=${content.length} notebook=${notebookId} target_doc=${targetDoc}`
-  )
+  console.log(`[TabKeep] summarizeAndSave 开始 content_len=${content.length}`)
   if (!notebookId) {
     return { ok: false, error: "未指定 notebook", stage: "save" }
   }
@@ -745,19 +725,19 @@ const summarizeAndSave = async (
  * 用 chrome.notifications 弹桌面通知(在 popup 关闭后也能看到结果)。
  * iconUrl 用 plasmo 产物的占位名(c11f39af 是当前 hash,build 后会变)。
  */
-const notifyUser = (title: string, message: string) => {
+const notifyUser = async (title: string, message: string) => {
   try {
     // plasmo 每次 build 都会改 icon hash,直接硬编码会失效。
     // 用占位 URL 喂给 TS 类型;Chrome 实际显示会用扩展 toolbar 图标。
-    chrome.notifications.create({
+    await chrome.notifications.create({
       type: "basic",
       iconUrl: chrome.runtime.getURL("icon128.plasmo.c11f39af.png"),
       title,
       message,
       priority: 1
     })
-  } catch (e) {
-    console.warn(`[TabKeep] 通知失败: ${e}`)
+  } catch {
+    console.warn("[TabKeep] 通知失败")
   }
 }
 
@@ -770,7 +750,7 @@ const notifyUser = (title: string, message: string) => {
  * 现在主要给老消息路径和未来快捷键用,popup 已经不用了。
  */
 const saveTabToNote = async (tab: TabData) => {
-  console.log(`[TabKeep] 收藏(链接) tab=${tab.id} title=${tab.title} url=${tab.url}`)
+  console.log("[TabKeep] 收藏(链接) 开始")
   try {
     const data = await saveThroughAvailableBackend({
       tab,
@@ -779,13 +759,13 @@ const saveTabToNote = async (tab: TabData) => {
       targetDoc: null,
     })
     if (data.ok) {
-      console.log(`[TabKeep] 收藏(链接) ok: ${tab.title}`)
+      console.log("[TabKeep] 收藏(链接) 完成")
     } else {
-      console.warn(`[TabKeep] 收藏(链接) 失败: ${data.error}`)
+      console.warn("[TabKeep] 收藏(链接) 失败")
     }
     return data
   } catch (err) {
-    console.error("[TabKeep] 收藏请求失败:", err)
+    console.error("[TabKeep] 收藏请求失败")
     return { ok: false, error: String(err) }
   }
 }
@@ -809,29 +789,39 @@ const saveTabToNoteFull = async (tab: TabData) => {
 // ─────────────────────────────────────────────────────────────
 // 10. 浏览器事件 + 定时任务
 // ─────────────────────────────────────────────────────────────
-// 批量恢复时合并连续事件，避免每个标签都触发两次全量读取。
+// 批量恢复时合并连续事件。页面持续更新标题时，最多等待两秒就读取一次。
 let pendingSync: ReturnType<typeof setTimeout> | undefined
+let syncDeadline: ReturnType<typeof setTimeout> | undefined
+function flushTabSync(reconnect = false) {
+  clearTimeout(pendingSync)
+  clearTimeout(syncDeadline)
+  pendingSync = syncDeadline = undefined
+  void syncToBackend(reconnect)
+}
 function scheduleTabSync() {
   clearTimeout(pendingSync)
-  pendingSync = setTimeout(() => {
-    void saveTabsData()
-    void syncToBackend()
-  }, 300)
+  pendingSync = setTimeout(flushTabSync, 300)
+  syncDeadline ??= setTimeout(flushTabSync, 2000)
 }
 chrome.tabs.onCreated.addListener(scheduleTabSync)
+// 只切换已加载的标签页时不会触发 onUpdated。
+chrome.tabs.onActivated.addListener(scheduleTabSync)
 chrome.tabs.onRemoved.addListener((tabId) => {
   cancelVideoTranslationRequests(tabId)
   scheduleTabSync()
 })
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") cancelVideoTranslationRequests(tabId)
-  scheduleTabSync()
+  if (affectsSnapshot(changeInfo)) scheduleTabSync()
 })
+chrome.tabs.onMoved.addListener(scheduleTabSync)
+chrome.tabs.onAttached.addListener(scheduleTabSync)
+chrome.tabs.onReplaced.addListener(scheduleTabSync)
 
 // 定时同步(防止 popup 一直不开,事件触发有遗漏)
 chrome.alarms.create("syncTabs", { periodInMinutes: SYNC_INTERVAL_MINUTES })
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "syncTabs") syncToBackend()
+  if (alarm.name === "syncTabs") flushTabSync()
   if (alarm.name === "syncBrowserHistory") void runBrowserHistorySync()
 })
 
@@ -841,10 +831,10 @@ chrome.runtime.onStartup.addListener(() => { void restoreBrowserHistorySyncAlarm
 // 入口
 registerTabTools()
 registerTabGroupArchiveBridge()
-saveTabsData()
+flushTabSync()
 void ensureApiToken().then(() => {
   activateTabGroupArchiveBridge(() => {
-    void syncToBackend()
+    flushTabSync(true)
     void restoreBrowserHistorySyncAlarm()
   })
 })

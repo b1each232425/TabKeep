@@ -10,13 +10,15 @@ import {
   backendRequest,
   getStickyNoteShortcutConfig,
   getKnowledgeConfig,
+  loadModelConfig,
+  loadNoteSettings,
+  loadTabCategories,
   DEFAULT_KNOWLEDGE_CONFIG,
   setStickyNoteShortcutConfig,
   syncConfigToBackend,
 } from "../api"
 import type {
   ModelConfig,
-  NoteAdapterConfig,
   StickyShortcutConfig,
   TabCategory,
 } from "../types"
@@ -33,6 +35,7 @@ import {
   FormRow,
 } from "../components"
 import { errorMessage } from "../lib/errors"
+import { useSettingsData } from "../lib/useSettingsData"
 import { ModelExamples } from "./ModelExamples"
 import { TranslationConfigPanel } from "./TranslationConfigPanel"
 import { NotesConfigPanel } from "./NotesSection"
@@ -44,22 +47,24 @@ import { Updates, type useUpdates } from "./Updates"
 
 export function SettingsSection({
   updates,
-  noteConfigured,
+  revision,
   initialTarget,
-  modelConfig,
-  setModelConfig,
-  noteAdapter,
-  setNoteAdapter,
 }: {
   updates: ReturnType<typeof useUpdates>
+  revision: number
   initialTarget?: "model-settings" | "note-settings" | "updates"
-  noteConfigured: boolean
-  modelConfig: ModelConfig
-  setModelConfig: (config: ModelConfig) => void
-  noteAdapter: NoteAdapterConfig
-  setNoteAdapter: (config: NoteAdapterConfig) => void
 }) {
-  const [tab, setTab] = useState(initialTarget === "updates" ? "关于与更新" : initialTarget === "note-settings" ? "笔记集成" : "模型与服务")
+  const [tab, selectTab] = useState(initialTarget === "updates" ? "关于与更新" : initialTarget === "note-settings" ? "笔记集成" : "模型与服务")
+  // 首次访问再挂载面板。切回已访问的标签时保留未保存的输入。
+  const [visited, setVisited] = useState([tab])
+  function setTab(next: string) {
+    selectTab(next)
+    setVisited(previous => previous.includes(next) ? previous : [...previous, next])
+  }
+  const model = useSettingsData(loadModelConfig, visited.includes("模型与服务") || visited.includes("网页摘要") ? revision : 0)
+  const notes = useSettingsData(loadNoteSettings, visited.includes("笔记集成") ? revision : 0)
+  const modelConfig = model.value
+  const noteAdapter = notes.value?.adapter
   return (
     <div className="tk-preferences space-y-4 [&_.tk-field]:block">
       <PageHeader title="设置" />
@@ -69,30 +74,49 @@ export function SettingsSection({
         onChange={setTab}
         tabs={["通用", "模型与服务", "标签页恢复", "笔记集成", "网页摘要", "关于与更新"].map((label) => ({ label, value: label }))}
       >
-        <div hidden={tab !== "模型与服务"} className="space-y-4">
+        {(tab === "模型与服务" || tab === "网页摘要") && model.message}
+        {visited.includes("模型与服务") && <div hidden={tab !== "模型与服务"}>
           <div className="tk-settings-columns">
-            <ModelApiConfigPanel config={modelConfig} setConfig={setModelConfig} />
+            {modelConfig && <ModelApiConfigPanel config={modelConfig} setConfig={model.setValue} />}
             <TranslationConfigPanel />
           </div>
-        </div>
-        <div hidden={tab !== "网页摘要"}>
+        </div>}
+        {visited.includes("网页摘要") && modelConfig && <div hidden={tab !== "网页摘要"}>
           <SummarySettings modelReady={Boolean(modelConfig.enabled !== false && (modelConfig.provider === "chatgpt" ? modelConfig.chatgptAccount && modelConfig.chatgptModel : modelConfig.model.trim() && modelConfig.baseURL.trim() && modelConfig.apiKey))} onModel={() => setTab("模型与服务")} />
-        </div>
+        </div>}
         {tab === "标签页恢复" && <RestoreSettings />}
-        <div hidden={tab !== "笔记集成"} className="space-y-4">
-          <NotesConfigPanel active={tab === "笔记集成"} config={noteAdapter} setConfig={setNoteAdapter} />
-          {noteConfigured && <CollectionPanel active={tab === "笔记集成"} note={noteAdapter}
+        {tab === "笔记集成" && notes.message}
+        {noteAdapter && <div hidden={tab !== "笔记集成"} className="space-y-4">
+          <NotesConfigPanel active={tab === "笔记集成"} config={noteAdapter}
+            setConfig={adapter => notes.setValue({ configured: true, adapter })} />
+          {notes.value?.configured && <CollectionPanel active={tab === "笔记集成"} note={noteAdapter}
+            reloadLocation={async () => notes.setValue(await loadNoteSettings())}
             key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook, noteAdapter.defaultTargetDoc])} />}
           {tab === "笔记集成" && <NoteIndexSettings key={JSON.stringify([noteAdapter.provider, noteAdapter.vault, noteAdapter.defaultNotebook])} />}
-        </div>
-        <div hidden={tab !== "通用"} className="space-y-4">
+        </div>}
+        {visited.includes("通用") && <div hidden={tab !== "通用"} className="space-y-4">
           {tab === "通用" && <StartupSettings />}
+          <NewsOpeningSettings />
           <StickyShortcutConfigPanel />
-        </div>
+        </div>}
         {tab === "关于与更新" && <Updates state={updates} />}
       </Tabs>
     </div>
   )
+}
+
+function NewsOpeningSettings() {
+  const [mode, setMode] = useState(() => localStorage.getItem("news.openMode") || "window")
+  return <SettingsGroup title="资讯">
+    <FormRow label="默认打开方式">
+      <SelectMenu label="资讯打开方式" value={mode}
+        options={[{ value: "window", label: "独立窗口" }, { value: "browser", label: "默认浏览器" }, { value: "last", label: "记住上次选择" }]}
+        onChange={value => {
+          localStorage.setItem("news.openMode", value)
+          setMode(value)
+        }} />
+    </FormRow>
+  </SettingsGroup>
 }
 
 function StartupSettings() {
@@ -478,13 +502,12 @@ function ModelApiConfigPanel({
   )
 }
 
-export function TabGroupingSettings(props: {
-  categories: TabCategory[]
-  setCategories: (categories: TabCategory[]) => void
-}) {
+export function TabGroupingSettings({ revision }: { revision: number }) {
+  const categories = useSettingsData(loadTabCategories, revision)
   return (
     <div className="tk-preferences space-y-4 [&_.tk-field]:block">
-      <CategoriesConfigPanel {...props} />
+      {categories.message}
+      {categories.value && <CategoriesConfigPanel categories={categories.value} setCategories={categories.setValue} />}
       <GroupStyleSettings />
     </div>
   )
@@ -611,11 +634,11 @@ function CategoriesConfigPanel({
           </Button>
         </div>
 
-        <p className="text-sm text-muted-foreground">未匹配的标签页自动归入「其他」。</p>
         {draftCategories.length === 0 ? (
-          <p className="text-sm text-muted-foreground">暂无自定义分组</p>
+          <p className="text-sm text-muted-foreground">默认按域名整理同一网站的多个标签页。添加分组并启用主模型后，可按主题整理。</p>
         ) : (
           <div className="grid gap-2 md:grid-cols-2">
+            <p className="text-sm text-muted-foreground md:col-span-2">按主题整理时，未匹配的标签页归入「其他」。未启用主模型时按域名整理。</p>
             {draftCategories.map((category) =>
               editingId === category.id ? (
                 <div

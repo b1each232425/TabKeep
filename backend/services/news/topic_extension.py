@@ -8,6 +8,10 @@ from fastapi import HTTPException
 from services.news.video_comment_jobs import VideoCommentCollectionError
 
 OFFLINE = "请打开已配对的浏览器，确认 TabKeep 扩展已连接并更新后重试。"
+DOUYIN_ACCESS_ERRORS = {
+    "permission": "请点击已配对的 TabKeep 扩展，选择「允许访问抖音」后重试。也可在扩展设置中允许访问 www.douyin.com。",
+    "permission_check": "无法检查抖音站点权限，请在扩展设置中确认已允许访问 www.douyin.com。",
+}
 PATTERNS = {
     "zhihu": r"https://(?:www\.zhihu\.com/question/\d+(?:/answer/\d+)?|zhuanlan\.zhihu\.com/p/\d+)/?",
     "bilibili": r"https://www\.bilibili\.com/video/BV\w+/?",
@@ -22,10 +26,15 @@ async def online(client: str) -> bool:
     return any(row["id"] == client for row in await clients())
 
 
-async def select_client(browser: str) -> str:
+async def select_client(browser: str, bound_client: str = "") -> str:
     from routers.tab_groups import clients
 
     available = await clients()
+    if bound_client:
+        # 同一浏览器可能有多个配置或扩展，重连时不能把已绑定的账号切换到其他实例。
+        if any(row["id"] == bound_client and (not browser or row["browser"] == browser) for row in available):
+            return bound_client
+        raise RuntimeError("请在原先连接的浏览器中启用 TabKeep 扩展。如需更换浏览器，请先断开平台账号。")
     matches = [row for row in available if row["browser"] == browser] or available
     if not matches:
         raise RuntimeError(OFFLINE)
@@ -51,9 +60,11 @@ async def request(client: str, provider: str, mode: str, **args: Any) -> dict[st
     # 旧扩展不认识只读搜索指令，禁止重试会新建标签的旧指令。
     if mode in {"searchExisting", "searchBackground"} and isinstance(result, dict) and result.get("state") == "error":
         return {"state": "closed"}
-    if not isinstance(result, dict) or result.get("state") not in {
+    if not isinstance(result, dict) or result.get("state") not in (
         "pending", "connected", "verify", "unknown", "signedOut", "closed",
-    }:
+    ):
+        if mode == "commentsExisting":
+            return {"state": "unknown", "failure": "unsupported"}
         raise RuntimeError(OFFLINE)
     return result
 
@@ -115,6 +126,9 @@ async def comments(client: str, provider: str, video: dict[str, Any]) -> list[di
     if provider == "douyin":
         from services.news.video_topic_search import _api_like_count, _api_timestamp
 
+        failure = result.get("failure")
+        if isinstance(failure, str) and failure in DOUYIN_ACCESS_ERRORS:
+            raise VideoCommentCollectionError("failed", DOUYIN_ACCESS_ERRORS[failure], True, failure.upper())
         if result["state"] == "signedOut":
             raise VideoCommentCollectionError("login_required", "请重新连接抖音。", True)
         if result["state"] == "verify":

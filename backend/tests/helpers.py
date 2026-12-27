@@ -1,5 +1,6 @@
-import shutil
+import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -29,16 +30,20 @@ class TestVault:
 
 
 class IsolatedBackendState:
-    """Patch backend runtime paths so tests never touch real user data."""
+    """每次测试独享临时目录，避免同名测试并行执行时互相删除数据。"""
 
     def __init__(self, name: str) -> None:
-        self.tmp_dir = ROOT.parent / "tmp" / name
+        self._prefix = "tabkeep-" + re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:36] + "-"
+        self._directory: tempfile.TemporaryDirectory[str] | None = None
+        self.tmp_dir: Path
         self._originals: dict[str, Any] = {}
 
     def setup(self) -> Path:
-        if self.tmp_dir.exists():
-            shutil.rmtree(self.tmp_dir)
-        self.tmp_dir.mkdir(parents=True)
+        if self._directory is not None:
+            raise RuntimeError("测试目录已经初始化")
+        self._directory = tempfile.TemporaryDirectory(prefix=self._prefix)
+        self.tmp_dir = Path(self._directory.name)
+        (self.tmp_dir / "data").mkdir()
 
         self._originals = {
             "vault": config_vault.vault,
@@ -56,11 +61,12 @@ class IsolatedBackendState:
         db.DB_PATH = storage.DATA_DIR / "knowledge.db"
         vector_store.LANCE_DIR = storage.DATA_DIR / "knowledge.lance"
         local_note.DATA_DIR = storage.DATA_DIR / "notes"
-        storage.DATA_DIR.mkdir(parents=True, exist_ok=True)
         reset_storage_state()
         return self.tmp_dir
 
     def teardown(self) -> None:
+        if not self._originals:
+            return
         config_vault.vault = self._originals["vault"]
         storage.DATA_DIR = self._originals["storage_data_dir"]
         storage.CONFIG_FILE = self._originals["storage_config_file"]
@@ -69,8 +75,10 @@ class IsolatedBackendState:
         local_note.DATA_DIR = self._originals["local_data_dir"]
         storage._state.clear()
         storage._state.update(self._originals["storage_state"])
-        if self.tmp_dir.exists():
-            shutil.rmtree(self.tmp_dir)
+        self._originals.clear()
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
 
 
 def reset_storage_state() -> None:

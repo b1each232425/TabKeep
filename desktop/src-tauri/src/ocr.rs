@@ -1647,11 +1647,12 @@ mod tests {
     }
 
     #[test]
-    fn ocr_result_window_is_preloaded_without_focus() {
+    fn ocr_result_window_is_created_on_demand_without_focus() {
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let result = config["app"]["windows"].as_array().unwrap().iter()
             .find(|window| window["label"] == "ocr-result").unwrap();
         assert_eq!(result["url"], "index.html?view=ocr-result");
+        assert_eq!(result["create"], false);
         assert_eq!(result["visible"], false);
         assert_eq!(result["focus"], false);
     }

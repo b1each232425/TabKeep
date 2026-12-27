@@ -53,7 +53,15 @@ def safe_filename(title: str, fallback: str = "tabkeep") -> str:
     raw = (title or fallback).strip()
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return (cleaned or fallback)[:80]
+    # 为扩展名和同名序号留余量，避免多字节字符超出文件系统的单个文件名限制。
+    stem = (cleaned or fallback)[:80].encode("utf-8")[:240].decode("utf-8", errors="ignore").rstrip(" .")
+    return "_" + stem if reserved_filename(stem) else stem
+
+
+def reserved_filename(name: str) -> bool:
+    """Windows 的设备名即使加上 .md 后缀也不能作为普通文件。"""
+    stem = name.partition(".")[0].rstrip().casefold()
+    return bool(re.fullmatch(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]", stem))
 
 
 def _yaml_string(value: str) -> str:

@@ -40,32 +40,35 @@ def sync_config(req: SyncConfigRequest) -> dict[str, bool]:
 # ─────────────────────────────────────────────────────────────
 @router.post(
     "/classify",
-    summary="用 LLM 分类当前窗口的标签页",
+    summary="分类当前窗口的标签页，未配置主题或模型时可选按域名整理",
     response_model=ClassifyResponse,
     dependencies=[Depends(require_api_token)],
 )
 async def classify(req: ClassifyRequest) -> ClassifyResponse:
     """
-    给一组 tab,返回 {tabId: 分类名}。
-    失败时把 error 字段填好(而不是 raise 500)——前端 UI 更友好。
+    主题分类返回各标签的分组。缺少配置时由支持本地分组的扩展按域名处理。
+    模型运行失败只返回错误，避免擅自更换用户选择的分组方式。
     """
     if not req.tabs:
         return ClassifyResponse(result={})
     configured = req.categories if req.categories is not None else storage.get_tab_categories()
     categories = [c for c in configured if c.name.strip() not in ("", "其他")]
     if not categories:
+        if req.domainFallback:
+            return ClassifyResponse(mode="domain")
         return ClassifyResponse(result={tab.id: "其他" for tab in req.tabs})
 
     model_config = storage.get_model_config()
     if not model_config or not model_config.model or not model_config.baseURL or not model_config.apiKey:
+        if req.domainFallback:
+            return ClassifyResponse(mode="domain")
         logger.warning("classify: modelConfig 不完整")
         return ClassifyResponse(error="此功能需要配置模型API服务")
 
-
     try:
         result, raw = await classify_tabs(model_config, categories, req.tabs)
-        logger.info(f"分类结果: {result}")
+        logger.info(f"分类完成 tabs={len(req.tabs)} categories={len(categories)} results={len(result)}")
         return ClassifyResponse(result=result, raw=raw)
     except Exception as e:
-        logger.exception(f"classify 调用失败: {e}")
+        logger.error(f"classify 调用失败: {type(e).__name__} tabs={len(req.tabs)}")
         return ClassifyResponse(error=str(e))

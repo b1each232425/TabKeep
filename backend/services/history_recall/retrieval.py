@@ -124,16 +124,29 @@ def collections(conn: sqlite3.Connection, where: str, args: list, groups: list[l
 
 
 def durations(conn: sqlite3.Connection, c: Conditions, f: Search, pages: set[int]) -> dict[int, int]:
+    if not pages:
+        return {}
     lo = int(c.start.timestamp()*1000) if c.start else 0
     hi = int(c.end.timestamp()*1000) if c.end else 2**63-1
     cutoff = policy(conn)[0]
     if cutoff:
         lo = max(lo, int(datetime.fromisoformat(cutoff).timestamp()*1000))
+    sql = """SELECT page,started_at,ended_at FROM history_activity
+             WHERE activity_type='browse' AND started_at<? AND ended_at>?"""
+    args: list[int | str] = [hi, lo]
+    if f.browser:
+        sql += " AND browser=?"
+        args.append(f.browser)
+    # 小范围命中走已有的 activity_page 索引。大范围只按时间扫描一次，
+    # 避免超出旧版 SQLite 的参数上限，也避免分批查询反复排序。
+    if len(pages) <= 900:
+        sql += " AND page IN (" + ",".join("?" for _ in pages) + ") ORDER BY page,started_at"
+        args.extend(pages)
+    else:
+        sql += " ORDER BY started_at"
     totals: dict[int, int] = defaultdict(int)
     ends: dict[int, int] = {}
-    for page, a, b in conn.execute("""SELECT page,started_at,ended_at FROM history_activity
-            WHERE activity_type='browse' AND started_at<? AND ended_at>? AND (?='' OR browser=?)
-            ORDER BY started_at""", (hi, lo, f.browser, f.browser)):
+    for page, a, b in conn.execute(sql, args):
         if page in pages:
             totals[page] += max(0, min(hi, b)-max(lo, a, ends.get(page, 0)))
             ends[page] = max(b, ends.get(page, 0))
@@ -222,7 +235,9 @@ def order(items: list[dict], f: Search, c: Conditions, reranked: bool) -> list[d
             entry["pages"] += 1
             entry["duration"] = ((entry["duration"] or 0)+(r["duration"] or 0)) or None
             if entry["latest"] < r["latest"]:
-                for k in ("at", "latest", "id", "browser", "url", "transition"):
+                # 站点按最新访问跳转，展示的标题、收藏状态和证据也必须属于该页。
+                for k in ("at", "latest", "id", "browser", "url", "transition", "page", "title",
+                          "collected", "evidence", "snippet"):
                     entry[k] = r[k]
         items = list(sites.values())
     peak = max((r["relevance"] for r in items), default=0) or 1

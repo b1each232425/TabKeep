@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Literal
@@ -15,6 +16,9 @@ from schemas.activity import Batch, Category, Preferences
 
 router = APIRouter(prefix="/history", dependencies=[Depends(require_api_token)])
 JOIN = " FROM history_visits v JOIN history_pages p ON p.id=v.page "
+PAGE_SIZE = 100
+VISIT_FIELDS = "SELECT v.id,v.at,v.browser,v.transition,p.url,p.title,p.domain"
+VISIT_ORDER = " ORDER BY v.at DESC,v.id DESC LIMIT ?"
 
 
 class Filters(BaseModel):
@@ -94,8 +98,14 @@ def stats(f: Stats) -> dict:
         return history_stats.aggregate(conn,f)
 
 
-def where(f, domains=False, conn=None):
-    terms, args = ["v.id<=?"], [f.snapshot]
+def where(f: Filters, conn: sqlite3.Connection, *, domains: bool = False,
+          cutoff: str | None = None) -> tuple[str, list[object]]:
+    terms = ["v.id<=?"]
+    args: list[object] = [f.snapshot]
+    # 快照只限制新增记录，不能让已经过期的访问在搜索、翻页或导出中重新出现。
+    if cutoff:
+        terms.append("v.at>=?")
+        args.append(cutoff)
     for op, value in ((">=", f.start), ("<", f.end)):
         if value:
             terms.append("v.at" + op + "?")
@@ -131,33 +141,49 @@ def export_page(f: Filters):
 
 
 @router.post("/query")
-def query(f: Filters, grouped: bool = False):
+def query(f: Filters, grouped: bool = False) -> dict:
     if grouped:
         with connect() as conn:
             if f.snapshot is None:
                 f.snapshot = conn.execute("SELECT coalesce(max(id),0) FROM history_visits").fetchone()[0]
-            sql, args = where(f, conn=conn)
+            sql, args = where(f, conn=conn, cutoff=policy(conn)[0])
             rows = conn.execute(
                 "SELECT p.title,p.url,count(*) visits,max(v.at) at" + sql +
                 " GROUP BY p.id ORDER BY instr(lower(p.title),lower(?))>0 DESC, at DESC LIMIT 1000",
                 [*args, f.q.strip()],
             ).fetchall()
             return {"rows": [dict(row) for row in rows]}
-    return read_page(f, 100, True)
+    return read_page(f, PAGE_SIZE, True)
 
 
-def read_page(f, limit, facets_enabled):
+@router.get("/recent")
+def recent() -> list[dict]:
+    # 与概览原先从第一页去重的范围一致，不扫描其余记录或汇总域名。
     with connect() as conn:
+        expire(conn, policy(conn)[0])
+        seen: set[str] = set()
+        rows = []
+        for row in conn.execute(VISIT_FIELDS + JOIN + VISIT_ORDER, (PAGE_SIZE,)):
+            if row["url"] in seen:
+                continue
+            seen.add(row["url"])
+            rows.append(dict(row))
+            if len(rows) == 3:
+                break
+        return rows
+
+
+def read_page(f: Filters, limit: int, facets_enabled: bool) -> dict:
+    with connect() as conn:
+        cutoff = policy(conn)[0]
         if f.snapshot is None:
-            expire(conn, policy(conn)[0])
+            expire(conn, cutoff)
             f.snapshot = conn.execute("SELECT coalesce(max(id),0) FROM history_visits").fetchone()[0]
-        sql, args = where(f,conn=conn)
-        rows = [dict(r) for r in conn.execute(
-            "SELECT v.id,v.at,v.browser,v.transition,p.url,p.title,p.domain" + sql +
-            " ORDER BY v.at DESC,v.id DESC LIMIT ?", [*args, limit + 1])]
+        sql, args = where(f, conn=conn, cutoff=cutoff)
+        rows = [dict(r) for r in conn.execute(VISIT_FIELDS + sql + VISIT_ORDER, [*args, limit + 1])]
         result = {"rows": rows[:limit], "more": len(rows)>limit, "snapshot": f.snapshot}
         if facets_enabled and not f.before:
-            facets, values = where(f, True, conn)
+            facets, values = where(f, conn, domains=True, cutoff=cutoff)
             result["domains"] = [dict(r) for r in conn.execute(
                 "SELECT p.domain,count(*) AS n" + facets + " GROUP BY p.domain ORDER BY n DESC,p.domain LIMIT 12", values)]
             result["total"] = conn.execute("SELECT count(*)" + sql, args).fetchone()[0]

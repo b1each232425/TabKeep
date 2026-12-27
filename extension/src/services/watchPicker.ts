@@ -1,8 +1,9 @@
+import { counterIntent, readCounter, counterCandidates, type CounterRule, type Candidate } from "./watchCounter"
 import { addVisualChoice, type Example } from "./watchVision"
 
 type RuleColumn = {path:string[]; adjacent:boolean; basis?:""|"label"|"pending"|"user"|"vision"}
 type ListRule = {parent:string[]; item:string; title:RuleColumn; link?:RuleColumn|null; nested?:boolean; prefix?:string; title_label?:string; metrics:Record<string,RuleColumn>}
-type Region = { url:string; selector:string; ignore:string; mode:string; intelligent?:boolean; list_rule?:ListRule|null }
+type Region = { url:string; selector:string; ignore:string; mode:string; counter?:CounterRule|null; intelligent?:boolean; list_rule?:ListRule|null }
 
 function cleanRegion(copy:Element,keepMetadata:boolean) {
   copy.querySelectorAll("script,style,template,noscript,nav,footer,[hidden],#tabkeep-floating-actions-host,[data-tk-watch],.tktranslator-translation").forEach(node=>{
@@ -229,6 +230,10 @@ function readRegion(cfg: Region) {
     root = el.shadowRoot || el
   }
   checkAccess(cfg.url,el!)
+  if(cfg.mode==="counter"){
+    if(!cfg.counter || new URL(cfg.url).pathname!==location.pathname) throw Error("页面或计数条件已变化，请重新选择数字。")
+    return [{text:readCounter(el!,cfg.counter)}]
+  }
   const copy = el!.cloneNode(true) as Element
   cleanRegion(copy,!!cfg.list_rule)
   if (cfg.ignore) copy.querySelectorAll(cfg.ignore).forEach(n=>n.remove())
@@ -292,7 +297,7 @@ export function pickRegion(id = "") {
   const host = document.createElement("div")
   host.dataset.tkWatch = "1"
   const ui = host.attachShadow({mode:"closed"})
-  ui.innerHTML = `<style>:host{all:initial}aside,section{position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #1673c2;background:#1683dd12}section{pointer-events:auto;top:14px;right:16px;width:min(360px,88vw);max-height:86vh;overflow:auto;background:white;color:#172b43;font:14px/1.6 system-ui;padding:16px;border:1px solid #ccdbea;border-radius:12px;box-shadow:0 6px 30px #15396228}button,input,select,textarea{font:inherit;color:inherit;background:white;border:1px solid #cfdeed;border-radius:6px;padding:5px;margin:3px;max-width:95%;box-sizing:border-box}textarea{width:calc(100% - 6px);min-height:58px}button{cursor:pointer}details{margin-top:10px}summary{cursor:pointer}#analyze,#save{color:white;background:#116fba}pre{font:inherit;white-space:pre-wrap;overflow:auto;max-height:150px;background:#f2f7fc;padding:6px}</style><aside></aside><section><b>监控网页变化</b><p>点击网页选择范围。分析时会把选区片段发给已配置的模型。</p>
+  ui.innerHTML = `<style>:host{all:initial}aside,section{position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #1673c2;background:#1683dd12}section{pointer-events:auto;top:14px;right:16px;width:min(360px,88vw);max-height:86vh;overflow:auto;background:white;color:#172b43;font:14px/1.6 system-ui;padding:16px;border:1px solid #ccdbea;border-radius:12px;box-shadow:0 6px 30px #15396228}button,input,select,textarea{font:inherit;color:inherit;background:white;border:1px solid #cfdeed;border-radius:6px;padding:5px;margin:3px;max-width:95%;box-sizing:border-box}textarea{width:calc(100% - 6px);min-height:58px}button{cursor:pointer}details{margin-top:10px}summary{cursor:pointer}#analyze,#save{color:white;background:#116fba}pre{font:inherit;white-space:pre-wrap;overflow:auto;max-height:150px;background:#f2f7fc;padding:6px}</style><aside></aside><section><b>监控网页变化</b><p>点击网页选择范围。监控数值可直接点数字，也可选一片区域。截图需确认后发送，其他智能分析会将选区片段发给已配置的模型。</p>
     <div id="backgroundHint" role="status" hidden style="background:#fff7e7;color:#754809;border-radius:8px;padding:10px;margin-bottom:8px"></div>
     <textarea id="intent" maxlength="1000" placeholder="什么变化值得提醒？例如：这位画师发布新作品"></textarea>
     <style>#minutes[aria-invalid=true]{border-color:#b42318}#intervalError{color:#b42318;font-size:13px}button:disabled{opacity:.55;cursor:not-allowed}</style>
@@ -336,7 +341,7 @@ export function pickRegion(id = "") {
     preview.scrollTop=0
   }
   const box = ui.querySelector("aside")!
-  get("name").value = document.title.slice(0,200)
+  get("name").value = (document.title.trim() || location.hostname).slice(0,200)
   const savedConfigs = new Map<string,any>()
   void chrome.runtime.sendMessage({type:"WATCH_LIST"}).then((items:any[])=>{
     if(!Array.isArray(items)) return
@@ -354,7 +359,7 @@ export function pickRegion(id = "") {
     if(!saved){syncActions();return}
     get("name").value=saved.name
     get("minutes").value=String(saved.minutes)
-    get("mode").value=saved.mode
+    get("mode").value=saved.mode==="counter"?"text":saved.mode
     get("intelligent").checked=Boolean(saved.intelligent)
     get("intent").value=saved.intent || ""
     get("include").value=saved.include
@@ -374,12 +379,15 @@ export function pickRegion(id = "") {
     const r = el.getBoundingClientRect()
     Object.assign(box.style,{top:r.top+"px",left:r.left+"px",width:r.width+"px",height:r.height+"px"})
   }
+  let counter: CounterRule | null = null
+  let choosingCounter=false
+  let counterUrl=""
   let listFields: string[] | null = null
   let listRule: ListRule | null = null
   const config = ()=>({url:location.href,selector:pathFor(selected!),name:get("name").value,
     list_fields:get("intelligent").checked?listFields:null,
     list_rule:get("intelligent").checked?listRule:null,
-    minutes:Number(get("minutes").value),mode:get("mode").value,ignore:get("ignore").value,
+    minutes:Number(get("minutes").value),mode:counter?"counter":get("mode").value,counter,ignore:get("ignore").value,
     include:get("include").value,exclude:get("exclude").value,every:get("every").checked,
     twice:get("twice").checked,notify:get("notify").checked,
     intelligent:get("intelligent").checked,intent:get("intent").value})
@@ -398,11 +406,11 @@ export function pickRegion(id = "") {
   }
   function syncActions(){
     const smart=get("intelligent").checked
-    hint.hidden=!smart || !hint.textContent
+    hint.hidden=!smart || !!counter || !hint.textContent
     get("rules").hidden=smart
     get("intent").hidden=!smart
     get("analyze").hidden=!smart || analyzed
-    get("save").hidden=smart && !analyzed
+    get("save").hidden=smart && (!analyzed || (choosingCounter && !counter))
     if(!smart || !analyzed){
       visuals?.abort()
       choicesPanel.replaceChildren()
@@ -415,7 +423,7 @@ export function pickRegion(id = "") {
       : "请输入 5 到 43200 之间的整数分钟。"
       : ""
     analyze.disabled=analyzing || invalid
-    get("save").disabled=saving || invalid || (smart && !!listRule && Object.values(listRule.metrics).some(col=>col.basis==="pending"))
+    get("save").disabled=saving || analyzing || invalid || (smart && (!analyzed || (choosingCounter && !counter) || (!!listRule && Object.values(listRule.metrics).some(col=>col.basis==="pending"))))
   }
   syncActions()
   void refreshBackground()
@@ -425,6 +433,8 @@ export function pickRegion(id = "") {
     revision++
     finishAnalysis()
     listRule=null
+    counter=null
+    choosingCounter=false
     analyzed=false
     listFields=null
     syncActions()
@@ -489,6 +499,84 @@ export function pickRegion(id = "") {
       if(!current()) return
       if(!original.isConnected || location.href!==pageUrl) throw Error("页面已更新，请重新选择区域。")
       checkAccess(pageUrl,original)
+      const increment=counterIntent(intent)
+      if(increment){
+        const candidates=counterCandidates(original,increment)
+        if(!candidates.length) throw Error("没找到单位匹配的数值。请直接点击数字，并核对价格币种或百分号。")
+        const labeled=candidates.filter(c=>c.signal==="label" && !c.element.closest("del,s"))
+        const initial=labeled.length===1 ? labeled[0] : candidates.length===1 && candidates[0].element.contains(original) ? candidates[0] : null
+        choosingCounter=true
+        analyzed=true
+        const pick=document.createElement("select")
+        pick.setAttribute("aria-label","选择"+increment.label)
+        pick.add(new Option("选择"+increment.label,""))
+        const display=(c:Candidate)=>c.unit==="%" ? c.value+"%" : c.unit+c.value
+        candidates.forEach((c,i)=>pick.add(new Option((i+1)+" · "+display(c),String(i))))
+        let attempt=0
+        const verify=async(target?:Candidate)=>{
+          const number=++attempt
+          counter=null
+          rows=[]
+          selected=target?.element || original
+          if(target){
+            const rect=selected.getBoundingClientRect()
+            if(rect.top<0 || rect.bottom>innerHeight || rect.left<0 || rect.right>innerWidth)
+              selected.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"})
+          }
+          draw(selected)
+          syncActions()
+          if(!target){
+            preview.textContent="请选择对应数字，或直接点击网页上的数字后重新分析。"
+            finishAnalysis()
+            return
+          }
+          const rule={...increment,signal:target.signal,unit:target.unit}
+          try{
+            const proposed={...config(),counter:rule,selector:pathFor(target.element),mode:"counter",
+              list_rule:null,list_fields:null,include:"",exclude:"",every:false}
+            const captured=readRegion(proposed)
+            progress("生成预览…","正在核对数值…")
+            const items=await requestAnalysis<ListRow[]>("WATCH_PREVIEW",{config:proposed,rows:captured})
+            if(!current() || number!==attempt) return
+            if(location.href!==pageUrl || !target.element.isConnected || pathFor(target.element)!==proposed.selector ||
+              items?.[0]?.text!==target.value || target.value!==readCounter(target.element,rule))
+              throw Error("页面数值已变化，请重新选择并预览。")
+            if(!items[0].condition) throw Error("请更新并重启桌面端后重新预览数值条件。")
+            rows=captured
+            counter=rule
+            counterUrl=pageUrl
+            get("mode").value="text"
+            get("include").value=""
+            get("exclude").value=""
+            get("every").checked=false
+            preview.textContent="当前"+rule.label+"："+display(target)+"\n"+items[0].condition+
+              (/[万亿kKmM]/.test(target.raw)?"\n缩写按网页显示值换算，实际数值可能有舍入。":"")+
+              "\n请核对蓝框，选错可直接点击其他数字重新分析。"
+          }catch(error){
+            if(current() && number===attempt) preview.textContent=analysisError(error)
+          }finally{
+            if(current() && number===attempt) finishAnalysis()
+          }
+        }
+        if(candidates.length>1 || !initial){
+          choicesPanel.append(pick)
+          pick.onchange=()=>{if(current() && !saving) void verify(pick.value ? candidates[Number(pick.value)] : undefined)}
+          visuals=new AbortController()
+          if(!/^(数字|数值|计数|百分比)$/.test(increment.label)){
+            const byNode=new Map<Element,Candidate>(candidates.map(c=>[c.element,c]))
+            addVisualChoice(choicesPanel,host,original,increment.label,increment.label,pick,
+              candidates.map(c=>[{node:c.element,value:c.raw,rowId:0,context:true}]),visuals.signal,
+              ()=>current() && !saving && original.isConnected && location.href===pageUrl,node=>{
+                const c=byNode.get(node)!
+                try{return readCounter(node,{...increment,unit:c.unit,signal:c.signal})===c.value ? c.raw : ""}
+                catch{return ""}
+              })
+          }
+        }
+        pick.value=initial ? String(candidates.indexOf(initial)) : ""
+        await verify(initial || undefined)
+        return
+      }
       const elements=new Map<string,Element>()
       const choices:[string,string,Element][]=[["selected","当前选区",original]]
       const nested:[string,string][]=[["ul","列表"],["table","表格"],["[role=feed]","动态列表"],["article","正文"],["main","主要内容"],["[role=main]","主内容"],["#content","content"],["#main","main"]]
@@ -642,7 +730,14 @@ export function pickRegion(id = "") {
     saving=true
     get("save").disabled=true
     try {
-      const result=await chrome.runtime.sendMessage({type:"WATCH_CREATE",payload:{config:config(),rows,id:get("existing").value || id}})
+      const saved=config()
+      if(counter && (location.href!==counterUrl || !selected.isConnected || readRegion(saved)[0].text!==rows[0].text)){
+        counter=null
+        analyzed=false
+        syncActions()
+        throw Error("数值已变化，请重新分析并预览。")
+      }
+      const result=await chrome.runtime.sendMessage({type:"WATCH_CREATE",payload:{config:saved,rows,id:get("existing").value || id}})
       if(result.error) throw Error(result.error)
       preview.textContent="已保存，可在资讯中管理"
       setTimeout(close,1200)

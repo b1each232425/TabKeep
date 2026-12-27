@@ -160,20 +160,23 @@ function Tools({ view }: { view: string }) {
   // 从浏览器切回桌面时同步已唤醒的网页，保留其他选择和筛选条件。
   useEffect(() => {
     if (!later || busy) return
-    let cancelled = false
+    let generation = 0
     const sync = async () => {
+      const request = ++generation
       try {
         const items = await backendRequest<Page[]>("GET", "/read-later")
-        if (cancelled) return
+        // 多次切回窗口时，较早发出的响应不能覆盖新列表或清空新勾选。
+        if (request !== generation) return
+        const available = new Set(items.map(item => item.id))
         setPages(items)
-        setSaved(ids => ids.filter(id => items.some(item => item.id === id)))
+        setSaved(ids => ids.filter(id => available.has(id)))
       } catch {
         // 离线时保留当前列表，用户仍可手动刷新。
       }
     }
     window.addEventListener("focus", sync)
     return () => {
-      cancelled = true
+      generation++
       window.removeEventListener("focus", sync)
     }
   }, [later, busy])

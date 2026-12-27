@@ -3,7 +3,7 @@ import type { MouseEvent } from "react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { Bell, Check, Copy, Folder, ListChecks, Pencil, Pin, X } from "lucide-react"
 
-import { startStickyNoteDragWithOffset } from "../../api/stickyNotes"
+import { saveStickyNote, startStickyNoteDragWithOffset } from "../../api/stickyNotes"
 import type { StickyNote } from "../../types"
 import {
   DEFAULT_STICKY_NOTE_COLOR,
@@ -35,6 +35,9 @@ export function StickyNoteTileSurface({
   onEdit,
   onClose,
 }: StickyNoteTileSurfaceProps) {
+  const [fold, setFold] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState("")
   const theme = useNoteTheme(note?.id ?? "")
   const [copied, setCopied] = useState(false)
   const dragCandidate = useRef<DragCandidate | null>(null)
@@ -147,8 +150,15 @@ export function StickyNoteTileSurface({
 
       {note ? (
         <>
-          <main className="tk-sticky-tile-content">
-            <StickyMarkdownPreview content={note.content} noteId={note.id} />
+          <main className={fold ? "tk-sticky-tile-content tk-hide-done" : "tk-sticky-tile-content"}>
+            {failure && <div role="alert">{failure}</div>}
+            <StickyMarkdownPreview content={note.content} noteId={note.id} onEdit={busy || note.systemKind ? undefined : async content => {
+              setBusy(true)
+              setFailure("")
+              try { await saveStickyNote({ ...note, content }) }
+              catch { setFailure("待办未保存，请重新打开便签后重试") }
+              finally { setBusy(false) }
+            }} />
           </main>
           {(note.category || progress.total > 0 || reminder) && (
             <footer className="tk-sticky-tile-meta">
@@ -159,7 +169,7 @@ export function StickyNoteTileSurface({
                 </span>
               )}
               {progress.total > 0 && (
-                <span title="已完成任务"><ListChecks className="h-3.5 w-3.5" />{progress.completed}/{progress.total}</span>
+                <button type="button" className="flex items-center gap-1" title={fold ? "展开已完成" : "折叠已完成"} aria-pressed={fold} onClick={() => setFold(!fold)}><ListChecks className="h-3.5 w-3.5" />{progress.completed}/{progress.total}</button>
               )}
               {reminder && (
                 <span className={overdue ? "tk-sticky-reminder-overdue" : ""}>

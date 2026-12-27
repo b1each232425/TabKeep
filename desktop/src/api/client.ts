@@ -108,6 +108,10 @@ export async function checkBackendHealth(): Promise<boolean> {
   }
 }
 
+export function openEdgeStore(): Promise<void> {
+  return invoke("open_edge_store")
+}
+
 export async function openExternalTarget(target: string): Promise<void> {
   await invoke("open_external_target", { target })
 }
@@ -136,7 +140,18 @@ export function formatUnknownError(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function isTauriRuntime(): boolean {
+export type ReaderTarget = "window" | "browser"
+
+export function preferredReader(): ReaderTarget {
+  const mode = localStorage.getItem("news.openMode")
+  return (mode === "last" ? localStorage.getItem("news.lastTarget") : mode) === "browser" ? "browser" : "window"
+}
+
+export function openNewsWindow(ticket: string, daily: boolean): Promise<void> {
+  return invoke("open_news_window", { ticket, daily })
+}
+
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 }
 

@@ -22,6 +22,32 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(storage, "get_note_adapter", lambda: self.note))
         bg.initialize()
 
+    async def test_idle_worker_wakes_after_thread_commit(self) -> None:
+        idle = asyncio.Event()
+        handled = asyncio.Event()
+
+        async def check() -> bool:
+            busy = await original()
+            if not busy:
+                idle.set()
+            return busy
+
+        original = bg.step
+        self.config.enabled = True
+        self.enterContext(patch.object(bg, "request_sync"))
+        self.enterContext(patch.object(bg, "step", check))
+        self.enterContext(patch.object(bg, "execute", AsyncMock(side_effect=lambda *_: handled.set())))
+        task = asyncio.create_task(bg.worker())
+        try:
+            await asyncio.wait_for(idle.wait(), 2)
+            await asyncio.to_thread(bg.put, "saved", "test", {})
+            await asyncio.wait_for(handled.wait(), 2)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNone(bg._waiter)
+
     async def drain(self) -> None:
         for _ in range(20):
             if not await bg.step():

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { pollWhileVisible } from "../lib/visiblePolling"
 import { AppWindow, Pin, Plus, RefreshCw, Save } from "lucide-react"
 import { backendRequest } from "../api/client"
 import { Button, Dialog, EmptyState, Notice, SelectMenu, Switch } from "../components"
@@ -116,6 +117,8 @@ export function Workspaces({ initialId = "" }: { initialId?: string }) {
   const [auto, setAuto] = useState(true)
   const active = state?.active
   const [versions, setVersions] = useState<Version[]>([])
+  const lastRefresh = useRef(-Infinity)
+  const [pollError, setPollError] = useState("")
   const [id, setId] = useState(initialId)
   const [revision, setRevision] = useState(0)
   const [loaded, setLoaded] = useState<{ version: Version; windows: WindowData[] }>()
@@ -127,8 +130,15 @@ export function Workspaces({ initialId = "" }: { initialId?: string }) {
   const [error, setError] = useState("")
   const [message, setMessage] = useState("")
   const client = clients.find((c) => c.id === target)
-  const latest = versions.filter((v, i) => versions.findIndex((a) => a.id === v.id) === i)
-  const history = versions.filter((v) => v.id === id)
+  const latest = useMemo(() => {
+    const seen = new Set<string>()
+    return versions.filter(version => {
+      if (seen.has(version.id)) return false
+      seen.add(version.id)
+      return true
+    })
+  }, [versions])
+  const history = useMemo(() => versions.filter(v => v.id === id), [versions, id])
   const current = history[0]
   const selected = history.find((v) => v.revision === revision) || current
   const historical = selected !== current
@@ -157,6 +167,8 @@ export function Workspaces({ initialId = "" }: { initialId?: string }) {
     setClients(connected)
     setTarget((old) => connected.find((c) => c.id === old)?.id || connected[0]?.id || "")
     setVersions(items)
+    lastRefresh.current = performance.now()
+    setPollError("")
     setId(items.find((v) => v.id === preferred)?.id || items[0]?.id || "")
     setRevision(0)
   }
@@ -182,30 +194,26 @@ export function Workspaces({ initialId = "" }: { initialId?: string }) {
 
   useEffect(() => {
     if (!target || op || busy) return
-    let cancelled = false
-    async function poll() {
+    return pollWhileVisible(6000, async current => {
       try {
+        // 刚完成手动刷新或切换工作空间时只需补查扩展状态。
         const [next, items] = await Promise.all([
           tool<WorkspaceState>("workspace-status"),
-          backendRequest<Version[]>("GET", "/workspaces"),
+          performance.now() - lastRefresh.current < 1000 ? null : backendRequest<Version[]>("GET", "/workspaces"),
         ])
-        if (cancelled) return
+        if (!current()) return
+        setPollError("")
         setState(next)
+        if (!items) return
         setVersions((old) => (JSON.stringify(old) === JSON.stringify(items) ? old : items))
         setId((old) => items.find((v) => v.id === old)?.id || items[0]?.id || "")
       } catch (e) {
-        if (!cancelled) {
+        if (current()) {
           setState(undefined)
-          setError(e instanceof Error ? e.message : String(e))
+          setPollError(e instanceof Error ? e.message : String(e))
         }
       }
-    }
-    void poll()
-    const timer = setInterval(() => void poll(), 6000)
-    return () => {
-      cancelled = true
-      clearInterval(timer)
-    }
+    })
   }, [target, op, busy])
 
   async function tool<T>(action: string, data?: WindowData[], extra: Record<string, unknown> = {}) {
@@ -341,7 +349,7 @@ export function Workspaces({ initialId = "" }: { initialId?: string }) {
           」。点击「继续工作」会打开所选工作空间并自动保存进度。
         </Notice>
       )}
-      {error && !op && <Notice tone="warning">{error}</Notice>}
+      {(error || pollError) && !op && <Notice tone="warning">{error || pollError}</Notice>}
       {message && <Notice>{message}</Notice>}
       {!current ? (
         !busy && (

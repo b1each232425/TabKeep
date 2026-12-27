@@ -1,0 +1,17 @@
+.tracking-config { flex: none; }
+.tracking-form { display: grid; gap: 15px; font-size: 14px; overflow-wrap: anywhere; }
+.tracking-form label { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: #233f58; }
+.tracking-form label :is(input:not([type="checkbox"]), select) {
+  flex: 1 1 215px; box-sizing: border-box; min-width: 0; max-width: 100%; border-radius: 7px;
+  padding: 8px 10px; color: #1e3a56; background: white; border: 1px solid var(--reader-border); font: inherit;
+}
+.tracking-form input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--reader-blue); }
+.tracking-form p { margin: 0; color: #546d83; font-size: 13px; }
+.tracking-form [role="alert"] { color: #99421b; }
+.tracking-prices { min-width: 0; padding: 12px; border: 1px solid var(--reader-border); border-radius: 8px; }
+.tracking-prices > strong { display: inline-block; margin-right: 15px; }
+.tracking-prices > span, .tracking-price-dates { color: #546d83; font-size: 13px; }
+.tracking-prices svg { display: block; width: 100%; color: var(--reader-blue-dark); }
+.tracking-price-dates { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.tracking-prices summary { cursor: pointer; color: var(--reader-blue-dark); margin: 8px 0 4px; }
+.tracking-prices details { max-height: 160px; overflow-y: auto; }

@@ -14,12 +14,13 @@ from logger import logger
 from schemas.config import NoteAdapterConfig
 from services import storage
 from services.note.base import NotebookInfo, SaveRequest, SaveResult
-from services.note.formatting import markdown_note
+from services.note.formatting import markdown_note, reserved_filename
+from services.note.markdown_files import AppendedText, append_markdown
 
 # 源码运行默认写到 backend/data/notes；正式版由 TABKEEP_DATA_DIR 定位。
 DATA_DIR = storage.DATA_DIR / "notes"
 _lock = threading.Lock()
-_last_write: tuple[str, int, float] | None = None
+_last_write: tuple[str, AppendedText, float] | None = None
 
 
 def _ensure_dir() -> None:
@@ -32,7 +33,6 @@ class LocalFileAdapter:
 
     def __init__(self, config: NoteAdapterConfig) -> None:
         self.config = config
-        logger.info(f"local adapter init: data_dir={DATA_DIR}")
 
     async def test_connection(self) -> tuple[bool, str | None]:
         """试着在 DATA_DIR 写一个临时文件再删,验证可写性。"""
@@ -40,11 +40,11 @@ class LocalFileAdapter:
             _ensure_dir()
             with TemporaryFile(dir=DATA_DIR) as probe:
                 probe.write(b"ok")
-            logger.info(f"local test ok: {DATA_DIR} 可写")
+            logger.info("local test ok")
             return True, None
         except OSError as e:
             err = f"无法写入 {DATA_DIR}:{e}"
-            logger.warning(f"local test fail: {err}")
+            logger.warning(f"local test fail: {type(e).__name__}")
             return False, err
 
     async def list_notebooks(self) -> list[NotebookInfo]:
@@ -57,31 +57,25 @@ class LocalFileAdapter:
         - target_doc 是文件名(无 .md 后缀自动补);缺省走 inbox.md
         - 多条内容放在同一文件时不重复写 YAML frontmatter
         """
-        _ensure_dir()
         target = req.target_doc or req.notebook_id or "inbox.md"
-        if not target.endswith(".md"):
+        if not target.lower().endswith(".md"):
             target = f"{target}.md"
         path = DATA_DIR / target
-        if path.parent != DATA_DIR or ":" in target or path.is_symlink():
+        if path.parent != DATA_DIR or ":" in target or reserved_filename(path.name) or path.is_symlink():
             return SaveResult(ok=False, error="请使用笔记目录内的 Markdown 文件名")
         body = markdown_note(req.title, req.url, req.content, req.mode, include_frontmatter=False)
         try:
             global _last_write
+            _ensure_dir()
             digest = hashlib.sha256((str(path) + req.model_dump_json()).encode()).hexdigest()
             with _lock:
                 if (_last_write and _last_write[0] == digest and time.monotonic() - _last_write[2] < 5
-                        and path.is_file() and path.stat().st_mtime_ns == _last_write[1]):
+                        and _last_write[1].still_present(path)):
                     return SaveResult(ok=True, duplicate=True, note_id=target)
-                if not path.exists():
-                    path.write_text("# TabKeep 收藏\n\n", encoding="utf-8")
-                with path.open("a", encoding="utf-8") as f:
-                    f.write("\n---\n\n")
-                    f.write(body)
-                    if not body.endswith("\n"):
-                        f.write("\n")
-                _last_write = (digest, path.stat().st_mtime_ns, time.monotonic())
-            logger.info(f"local save ok: {path} chars={len(body)} mode={req.mode}")
+                written = append_markdown(path, "\n---\n\n" + body, header="# TabKeep 收藏\n\n")
+                _last_write = (digest, written, time.monotonic())
+            logger.info("local save ok")
             return SaveResult(ok=True, note_id=target)
-        except OSError as e:
-            logger.exception(f"local save 失败: {e}")
+        except (OSError, ValueError) as e:
+            logger.error(f"local save 失败: {type(e).__name__}")
             return SaveResult(ok=False, error=f"本地 Markdown 写入失败:{e}")

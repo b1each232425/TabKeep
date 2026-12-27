@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 import feedparser
 import httpx
 
+from services.news.feed_retry import retry_read
+
 HF = "https://huggingface.co"
 STEAM = "https://store.steampowered.com"
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
@@ -54,9 +56,10 @@ async def _hub(client, read, url, name):
     author = "/" not in name
     kind = "datasets" if url.startswith(HF + "/datasets/") else "models"
     if author:
-        body = await _get(client, HF + "/api/models", read, author=name, sort="createdAt", direction=-1, limit=30)
+        body = await retry_read(lambda: _get(client, HF + "/api/models", read, author=name,
+                                             sort="createdAt", direction=-1, limit=30))
     else:
-        body = await _get(client, f"{HF}/api/{kind}/{name}/commits/main", read)
+        body = await retry_read(lambda: _get(client, f"{HF}/api/{kind}/{name}/commits/main", read))
     rows = json.loads(body)
     if not isinstance(rows, list):
         raise ValueError("Hugging Face 未返回有效动态。")

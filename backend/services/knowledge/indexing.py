@@ -46,7 +46,7 @@ async def index_saved_note(req: SaveRequest, result: SaveResult) -> None:
             entry_key=entry_key,
         ))
     except Exception as exc:
-        logger.warning(f"知识库索引收藏失败: {type(exc).__name__}: {exc}")
+        logger.warning(f"知识库索引收藏失败: {type(exc).__name__}")
 
 
 async def reindex_all(config: KnowledgeConfig | None = None) -> KnowledgeReindexResponse:
@@ -161,9 +161,10 @@ def index_local(*, source_type: str, title: str, content: str,
                 note_id=note_id,
             )
         except Exception as exc:
-            graph_error = f"知识图谱更新失败: {type(exc).__name__}: {exc}"
+            diagnostic = f"知识图谱更新失败: {type(exc).__name__}"
+            graph_error = f"{diagnostic}: {exc}"
             db.mark_document_error(result.document_id, graph_error)
-            logger.warning(graph_error)
+            logger.warning(diagnostic)
 
     return result, chunks, graph_error
 

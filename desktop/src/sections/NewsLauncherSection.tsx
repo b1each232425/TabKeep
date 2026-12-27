@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
-import { ArrowUpRight, LoaderCircle } from "lucide-react"
+import { isTauriRuntime, type ReaderTarget } from "../api/client"
+import { ArrowUpRight, PanelsTopLeft } from "lucide-react"
 import { listNewsSources } from "../api/news"
 import type { NewsSourceListResponse } from "../types"
 import { PageHeader, StatCard, Skeleton } from "../components"
@@ -14,7 +15,7 @@ export function NewsLauncherSection({
   opening: boolean
   message: string
   error: string
-  onOpen: () => void
+  onOpen: (target: ReaderTarget) => void
 }) {
   const [sources, setSources] = useState<NewsSourceListResponse>()
   const [failed, setFailed] = useState(false)
@@ -44,16 +45,16 @@ export function NewsLauncherSection({
     <section className="space-y-5">
       <PageHeader
         title="资讯"
-        description="在浏览器中管理订阅、阅读文章和查看更新。"
+        description="可在「设置 → 通用」中更改资讯的默认打开方式。"
         actions={
-          <Button type="button" disabled={opening} onClick={onOpen}>
-            {opening ? (
-              <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />
-            ) : (
-              <ArrowUpRight aria-hidden="true" className="h-4 w-4" />
-            )}
-            {opening ? "正在打开…" : "在浏览器中打开资讯"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isTauriRuntime() && <Button type="button" disabled={opening} onClick={() => onOpen("window")}>
+              <PanelsTopLeft aria-hidden="true" className="h-4 w-4" />打开独立窗口
+            </Button>}
+            <Button variant="secondary" type="button" disabled={opening} onClick={() => onOpen("browser")}>
+              <ArrowUpRight aria-hidden="true" className="h-4 w-4" />在浏览器中打开资讯
+            </Button>
+          </div>
         }
       />
       {error ? <Notice tone="warning">{error}</Notice> : message && <Notice tone="success">{message}</Notice>}

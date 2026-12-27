@@ -76,7 +76,31 @@ export async function captureWindows(only?: number[]) {
   return { windows, skipped, windowIds }
 }
 
-export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: number[] = []) {
+// 仅在本次恢复内核对窗口、标签和分组的原生编号。网页正常重定向时标签编号不变。
+export type RestoredWindows = Map<number, Map<number, number>>
+export function restoredState(expected: RestoredWindows, tabs: chrome.tabs.Tab[]) {
+  let remaining = 0
+  let loading = false
+  for (const members of expected.values()) remaining += members.size
+  if (!remaining) return "changed"
+  for (const tab of tabs) {
+    const members = expected.get(tab.windowId)
+    if (!members) continue
+    if (tab.id === undefined || tab.incognito || checking.has(tab.id) ||
+      !members.has(tab.id) || members.get(tab.id) !== tab.groupId)
+      return "changed"
+    const page = originalTab(tab)
+    if (!safeUrl(page.pendingUrl || page.url || "")) loading = true
+    remaining--
+  }
+  return remaining ? "changed" : loading ? "loading" : "ready"
+}
+
+export async function restoreWindows(
+  windows?: WorkspaceWindow[],
+  createdIds: number[] = [],
+  expected: RestoredWindows = new Map(),
+) {
   if (
     !Array.isArray(windows) ||
     !windows.length ||
@@ -84,6 +108,7 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
   )
     throw new Error("工作空间包含无效网页")
   const resolve = restorePlan(await restoreOptions())
+  const groupWindows = new Map<number, number>()
   let focus: number | undefined
   let opened = 0
   let incomplete = 0
@@ -105,15 +130,18 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
       creating.add(creation)
       const created = await creation.finally(() => creating.delete(creation))
       const windowId = created.id
-      if (windowId === undefined) throw new Error()
+      if (windowId === undefined || created.incognito) throw new Error()
       restoringId = windowId
       restoring.add(windowId)
       createdIds.push(windowId)
       opened++
       if (win.focused || focus === undefined) focus = windowId
       const tabs = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index)
-      if (tabs.length !== win.tabs.length || tabs.some((t) => t.id === undefined)) throw new Error()
+      if (tabs.length !== win.tabs.length || tabs.some((t, i) => t.id === undefined || t.windowId !== windowId ||
+        (created.tabs?.length && created.tabs[i]?.id !== t.id))) throw new Error()
       const ids = tabs.map((t) => t.id!)
+      const membersById = new Map(ids.map(id => [id, -1]))
+      expected.set(windowId, membersById)
       const until = Date.now() + 10 * 60_000
       if (active) {
         await chrome.tabs.move(ids[0], { index: active })
@@ -136,12 +164,14 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
       await chrome.tabs.update(ids[active], { active: true })
       for (const [i, group] of win.groups.entries()) {
         const members = ids.filter((_, j) => win.tabs[j].group === i)
-        if (!members.length) continue
+        if (!members.length) throw new Error()
         const id = await chrome.tabs.group({
           tabIds: members as [number, ...number[]],
           createProperties: { windowId },
         })
         await chrome.tabGroups.update(id, { title: group.title, color: group.color, collapsed: group.collapsed })
+        groupWindows.set(id, windowId)
+        for (const member of members) membersById.set(member, id)
       }
     } catch {
       incomplete++
@@ -153,14 +183,14 @@ export async function restoreWindows(windows?: WorkspaceWindow[], createdIds: nu
   // 新窗口刚返回时，部分标签尚未报告网址。确认整套可读后才允许切换收纳原窗口。
   if (!incomplete) {
     for (let attempt = 0; attempt < 25; attempt++) {
-      const snapshot = await captureWindows(createdIds)
-      if (
-        createdIds.every((id, i) => {
-          const win = snapshot.windows[snapshot.windowIds.indexOf(id)]
-          return win?.tabs.length === windows[i].tabs.length && win.groups.length === windows[i].groups.length
-        })
-      )
-        return { opened, incomplete }
+      const status = restoredState(expected, await chrome.tabs.query({ windowType: "normal" }))
+      if (status === "ready") {
+        if (!groupWindows.size) return { opened, incomplete }
+        const groups = await chrome.tabGroups.query({})
+        if (groups.filter(g => groupWindows.get(g.id) === g.windowId).length === groupWindows.size)
+          return { opened, incomplete }
+      }
+      if (status === "changed") break
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     incomplete = 1

@@ -653,6 +653,18 @@ Section Install
 
   IfErrors 0 +2
     Abort "未能写入程序文件，原安装位置已保留。"
+  ; 只压缩随包安装的只读大文件。不支持压缩时仍可正常启动。
+  IfFileExists "$SYSDIR\compact.exe" 0 skip_runtime_compression
+  nsExec::Exec '"$SYSDIR\compact.exe" /C /I /Q /EXE:XPRESS8K "$INSTDIR\backend-runtime\lancedb\_lancedb.pyd" "$INSTDIR\backend-runtime\playwright\driver\node.exe"'
+  Pop $0
+  nsExec::Exec '"$SYSDIR\compact.exe" /C /I /Q /EXE:XPRESS8K "$INSTDIR\backend-runtime\pyarrow\arrow.dll" "$INSTDIR\backend-runtime\pyarrow\arrow_compute.dll"'
+  Pop $0
+  nsExec::Exec '"$SYSDIR\compact.exe" /C /I /Q /EXE:XPRESS8K "$INSTDIR\backend-runtime\pyarrow\arrow_flight.dll" "$INSTDIR\backend-runtime\onnxruntime\capi\onnxruntime.dll"'
+  Pop $0
+  nsExec::Exec '"$SYSDIR\compact.exe" /C /I /Q /EXE:XPRESS8K "$INSTDIR\backend-runtime\onnxruntime\capi\onnxruntime_pybind11_state.pyd" "$INSTDIR\backend-runtime\cryptography\hazmat\bindings\_rust.pyd"'
+  Pop $0
+  skip_runtime_compression:
+  ClearErrors
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
@@ -756,6 +768,13 @@ Function .onInstSuccess
     ClearErrors
     Delete "$OriginalDir\${MAINBINARYNAME}.exe"
     Delete "$OriginalDir\tabkeep-backend.exe"
+    {{#each resources}}
+      Delete "$OriginalDir\\{{this.[1]}}"
+    {{/each}}
+    {{#each resources_ancestors}}
+      IfFileExists "$OriginalDir\\{{this}}\\*.*" 0 +2
+      RMDir "$OriginalDir\\{{this}}"
+    {{/each}}
     Delete "$OriginalDir\uninstall.exe"
     ${If} ${Errors}
       MessageBox MB_ICONINFORMATION "新位置已安装完成。旧程序仍被占用，请退出后检查 $OriginalDir。"

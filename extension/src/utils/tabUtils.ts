@@ -1,7 +1,7 @@
 // 标签页按域名分组的工具。
 //
 // 按职能:
-//   1. extractBaseDomain(url):从 URL 抠 base 域(处理 .co.jp / .co.uk / .io / .gov 等特殊情况)
+//   1. parseWebTabUrl / extractBaseDomain:只处理有效网页，域名规则与桌面概览一致
 //   2. groupTabsByDomain(tabs):把 tab 列表按 base 域分组,只保留 ≥2 个 tab 的组,其他归"其他"
 
 import type { TabData, GroupedTab } from "../types"
@@ -12,30 +12,29 @@ export type { TabData, GroupedTab }
 // ─────────────────────────────────────────────────────────────
 // 1. 域提取
 // ─────────────────────────────────────────────────────────────
-/**
- * 从 URL 抠 base 域。
- * - example.com → example.com
- * - a.example.com → example.com
- * - example.co.jp → example.co.jp(把 .co.jp 当成"注册后缀",往前多取一段)
- * - 解析失败 → 返回原 URL
- */
-function extractBaseDomain(url: string): string {
+export function parseWebTabUrl(value: string): URL | undefined {
+  // URL 构造器会自动补全 https:host 等残缺地址，不将它们作为已访问的网址。
+  if (!/^https?:\/\/[^/\\?#\s]/i.test(value)) return
   try {
-    const urlObj = new URL(url)
-    const hostname = urlObj.hostname
-    const parts = hostname.split(".")
-    if (parts.length >= 2) {
-      // .co.jp / .co.uk / .com.au 等"二级注册后缀":倒数第二段是 co / com
-      // 简单规则:如果倒数第二段是 "co" 或最后一段是 "io" / "gov",多取一段
-      if (parts.length >= 3 && (parts[parts.length - 2] === "co" || parts[parts.length - 1] === "io" || parts[parts.length - 1] === "gov")) {
-        return parts.slice(-3).join(".")
-      }
-      return parts.slice(-2).join(".")
-    }
-    return hostname
-  } catch {
+    const url = new URL(value)
+    if (!url.hostname || url.hostname.startsWith(".") || url.hostname.includes("..")) return
     return url
+  } catch {
+    return
   }
+}
+
+function extractBaseDomain(hostname: string): string {
+  // /tabs/summary 返回的 IPv6 主机名不含方括号，域名已去掉末尾的点。
+  if (hostname.startsWith("[")) return hostname.slice(1, -1)
+  const host = hostname.replace(/\.$/, "")
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return host
+  const parts = host.split(".")
+  if (parts.length < 3) return host
+  const suffix = parts[parts.length - 1]
+  const second = parts[parts.length - 2]
+  const compound = suffix.length === 2 && ["co", "com", "org", "net", "gov", "edu", "ac"].includes(second)
+  return parts.slice(compound || suffix === "io" || suffix === "gov" ? -3 : -2).join(".")
 }
 
 
@@ -54,8 +53,9 @@ export function groupTabsByDomain(tabs: TabData[]): GroupedTab[] {
   const singleTabs: TabData[] = []
 
   for (const tab of tabs) {
-    if (!tab.url) continue
-    const domain = extractBaseDomain(tab.url)
+    const url = parseWebTabUrl(tab.url)
+    if (!url) continue
+    const domain = extractBaseDomain(url.hostname)
     const existing = grouped.get(domain)
     if (existing) {
       existing.push(tab)

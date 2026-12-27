@@ -7,15 +7,21 @@ from sqlite3 import Connection
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import tldextract
 from fastapi import HTTPException
 
 from services import activity, storage
 
 if TYPE_CHECKING:
+    from tldextract import TLDExtract
     from routers.history import Stats
 
-extract = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=True)
+
+@lru_cache(maxsize=1)
+def _extractor() -> "TLDExtract":
+    import tldextract
+    return tldextract.TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=True)
+
+
 RULES = {
     "编程开发": "github.com gitlab.com stackoverflow.com leetcode.cn leetcode.com npmjs.com csdn.net",
     "学习教育": "coursera.org edx.org icourse163.org wikipedia.org",
@@ -30,7 +36,7 @@ DEFAULTS = {d: name for name, domains in RULES.items() for d in domains.split()}
 
 @lru_cache(maxsize=20000)
 def root(host: str) -> str:
-    return extract(host).top_domain_under_public_suffix or host
+    return _extractor()(host).top_domain_under_public_suffix or host
 
 
 def zone(name: str) -> ZoneInfo:

@@ -16,6 +16,7 @@ def initialize(conn: DB) -> None:
         id TEXT PRIMARY KEY, client_id TEXT, browser TEXT, page INTEGER REFERENCES history_pages(id),
         started_at INTEGER, ended_at INTEGER, activity_type TEXT)""",
         "CREATE INDEX IF NOT EXISTS activity_time ON history_activity(started_at,ended_at)",
+        "CREATE INDEX IF NOT EXISTS activity_ended ON history_activity(ended_at)",
         "CREATE INDEX IF NOT EXISTS activity_page ON history_activity(page,browser,started_at)",
         "CREATE INDEX IF NOT EXISTS activity_browser ON history_activity(browser,started_at)",
         "CREATE TABLE IF NOT EXISTS history_categories(domain TEXT PRIMARY KEY,name TEXT)",
@@ -42,11 +43,12 @@ def digest(url: str) -> bytes:
     return hashlib.sha256(url.encode()).digest()
 
 
-def trim(conn: DB, cutoff: str) -> None:
+def trim(conn: DB, cutoff: str) -> int:
     ms = int(datetime.fromisoformat(cutoff).timestamp()*1000)
-    conn.execute("DELETE FROM history_activity WHERE ended_at<=?", (ms,))
+    removed = conn.execute("DELETE FROM history_activity WHERE ended_at<=?", (ms,)).rowcount
     conn.execute("UPDATE history_activity SET started_at=? WHERE started_at<?", (ms, ms))
     conn.execute("DELETE FROM activity_checks WHERE hour<?", (ms//3600000,))
+    return removed
 
 
 def ingest(conn: DB, batch: Batch, rules: tuple[str | None, set[str]]) -> dict:

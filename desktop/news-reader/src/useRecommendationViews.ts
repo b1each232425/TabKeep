@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from "react"
-import { request } from "./api"
+import { NewsApiError, request } from "./api"
 
 // 只记录前台持续可见的条目。点击不足 1.5 秒的条目也计入分母。
 export function useRecommendationViews(root: RefObject<HTMLElement>, surface: "daily" | "feed", enabled: boolean, version: unknown) {
@@ -8,6 +8,8 @@ export function useRecommendationViews(root: RefObject<HTMLElement>, surface: "d
     if (!panel || !enabled) return
     const visible = new Map<HTMLElement, number>()
     const sent = new Set<string>()
+    const retries = new Map<string, { count: number; after: number }>()
+    const controller = new AbortController()
     const observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const el = entry.target as HTMLElement
@@ -22,8 +24,17 @@ export function useRecommendationViews(root: RefObject<HTMLElement>, surface: "d
         eventType: click ? "recommendation_click" : "reader_impression", eventKey: crypto.randomUUID(),
       }))
       if (!events.length) return
-      void request("POST", "/news/interests/events", {events}, {keepalive: true}).catch(() => {
-        for (const el of nodes) sent.delete(el.dataset.recId!)
+      const options = click ? { keepalive: true } : { signal: controller.signal }
+      void request("POST", "/news/interests/events", { events }, options).catch(error => {
+        // 点击与曝光分开处理。仅在临时故障时重试曝光，避免每个可见条目每半秒都重发。
+        if (click || controller.signal.aborted || (error instanceof NewsApiError && error.status < 500)) return
+        for (const el of nodes) {
+          const id = el.dataset.recId!
+          const count = retries.get(id)?.count ?? 0
+          if (count >= 2) continue
+          retries.set(id, { count: count + 1, after: performance.now() + (count ? 8000 : 2000) })
+          sent.delete(id)
+        }
       })
     }
     function reset() {
@@ -32,9 +43,10 @@ export function useRecommendationViews(root: RefObject<HTMLElement>, surface: "d
     const timer = window.setInterval(() => {
       if (document.hidden || !document.hasFocus() || document.querySelector("dialog[open]")) return reset()
       const batch: HTMLElement[] = []
+      const now = performance.now()
       for (const [el, start] of visible) {
         const id = el.dataset.recId!
-        if (performance.now() - start < 1500 || sent.has(id)) continue
+        if (now - start < 1500 || sent.has(id) || now < (retries.get(id)?.after ?? 0)) continue
         sent.add(id)
         batch.push(el)
       }
@@ -49,6 +61,7 @@ export function useRecommendationViews(root: RefObject<HTMLElement>, surface: "d
     window.addEventListener("focus", reset)
     document.addEventListener("visibilitychange", reset)
     return () => {
+      controller.abort()
       observer.disconnect()
       clearInterval(timer)
       panel.removeEventListener("click", clicked, true)

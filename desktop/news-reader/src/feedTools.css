@@ -1,0 +1,40 @@
+.feed-search-row { display:flex; gap:7px; align-items:stretch; margin:4px 0 10px }
+.reader-feed-heading .feed-search-row .tk-search-box { flex:1; min-width:0; margin:0 }
+.feed-filter-trigger, .feed-applied button { display:inline-flex; gap:5px; align-items:center; border:1px solid var(--reader-border); color:#36536c; background:white; border-radius:8px; cursor:pointer; padding:5px 9px; font-size:13px; min-height:34px }
+.feed-filter-trigger[data-filtered=true], .feed-applied button, .feed-filter-trigger:hover { color:var(--reader-blue-dark); background:var(--reader-blue-soft) }
+.feed-applied { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin:-5px 0 9px }
+.feed-applied button { max-width:100%; font-size:12px; min-height:29px; padding:4px 7px; border:0 }
+.feed-applied button span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.feed-applied svg { flex:none }
+.feed-filter-form { display:grid; gap:16px; color:#385573 }
+.feed-filter-form label { display:grid; gap:6px; min-width:0; font-size:13px }
+.feed-filter-form :is(select,input) { font:inherit; color:#213f5a; width:100%; min-width:0; min-height:37px; border-radius:8px; padding:6px; background:white; border:1px solid #c8d8e6 }
+.feed-filter-form [role=alert] { color:#a43d16 }
+.feed-date-presets { display:flex; gap:6px; flex-wrap:wrap }
+.feed-filter-form .feed-date-presets button { padding:6px 8px }
+.feed-date-range { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(142px,100%),1fr)); gap:10px }
+.reader-toasts { position:fixed; bottom:22px; inset-inline:0; z-index:20; display:grid; justify-items:center; gap:8px; pointer-events:none }
+.reader-toasts > div { display:flex; align-items:center; justify-content:center; gap:16px; background:#203e59; color:white; border-radius:10px; padding:9px 16px; width:fit-content; max-width:min(90vw,540px); overflow-wrap:anywhere; font-size:14px; box-shadow:0 4px 12px #173f5a20; pointer-events:auto }
+.reader-toasts button { background:transparent; color:#bde6ff; border:0; font-weight:600; flex:none; padding:5px; cursor:pointer }
+.reader-toasts button:hover { text-decoration:underline }
+.reader-toasts button:focus-visible { outline:2px solid white; outline-offset:1px }
+.reader-feed-heading .feed-keys { margin-left:auto; flex:none; display:flex; justify-content:center; align-items:center; width:30px; height:30px; padding:0; background:none; border:none; border-radius:6px; cursor:pointer; color:#536e86 }
+.reader-feed-heading .feed-keys:hover { background:var(--reader-blue-soft); color:var(--reader-blue-dark) }
+.reader-key-list { display:grid; gap:16px; grid-template-columns:auto minmax(0,1fr); margin:0; align-items:center }
+.reader-key-list dd { margin:0 }
+.reader-key-list kbd { display:inline-block; font:inherit; min-width:28px; text-align:center; background:#f5f9fc; border:1px solid var(--reader-border); border-radius:5px; padding:2px 5px }
+.shelf-line .shelf-open { flex:1; text-align:left; background:none; border:0; color:#18476d; padding:4px 0; font:inherit; min-width:0; cursor:pointer; overflow-wrap:anywhere }
+.shelf-open:hover { text-decoration:underline }
+.shelf-line .shelf-external { display:inline-flex; align-items:center; font-size:13px; flex:none; gap:3px }
+.shelf-line .shelf-open small { font-size:12px }
+.tk-dialog:has(.shelf-article) { width:min(820px,94vw) }
+.tk-dialog:has(.shelf-article) .tk-dialog-content { overflow:hidden; display:flex; flex-direction:column; padding:0 }
+.tk-dialog .shelf-article { max-height:calc(88dvh - 82px); min-height:0; padding:20px clamp(16px,4vw,40px) 30px; overscroll-behavior:contain }
+.tk-dialog .shelf-article .reading-guide nav button { justify-content:flex-start; text-align:left }
+@media (max-width:700px) {
+  .news-library .shelf-line { flex-wrap:wrap }
+  .news-library .shelf-line .shelf-open { flex-basis:100% }
+}
+@media (max-width:860px) {
+  .reader-feed-heading .feed-keys { display:none }
+}

@@ -31,6 +31,13 @@ export function siteTarget(page: URL) {
     return id ? { title: "Civitai 模型 · " + id, url: "https://civitai.com/models/" + id,
       endpoint: "/news/civitai/favorites/subscribe", body: { modelIds: [Number(id)] } } : null
   }
+  if (host === "steamcommunity.com" && /^\/app\/[^/]+\/discussions(?:\/|$)/.test(path)) {
+    // 讨论区归入论坛，商店详情页仍然跟踪游戏动态。单个帖子不能代替整个板块。
+    const match = path.match(/^\/app\/([1-9]\d{0,9})\/discussions(?:\/(\d{1,20}))?\/?$/)
+    if (!match) return null
+    const [, app, board = "0"] = match
+    return source(`Steam 社区 · ${app} / ${board}`, `https://steamcommunity.com/app/${app}/discussions/${board}/`)
+  }
   if (host === "store.steampowered.com") {
     const id = path.match(/^\/(?:news\/)?app\/([1-9]\d{0,9})(?:\/|$)/)?.[1]
     if (id) return source("Steam 游戏 · " + id, "https://store.steampowered.com/app/" + id)

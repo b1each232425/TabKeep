@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from schemas.workspaces import Snapshot
 from services import workspaces
@@ -8,8 +10,8 @@ router = APIRouter(prefix="/workspaces", dependencies=[Depends(require_api_token
 
 
 @router.get("")
-def versions() -> list[dict]:
-    return workspaces.versions()
+def versions(limit: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None) -> list[dict]:
+    return workspaces.versions(limit)
 
 
 @router.get("/{key}/{version}")

@@ -1,7 +1,11 @@
 import asyncio
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
 from unittest.mock import patch
+
+from fastapi import HTTPException
 
 from helpers import IsolatedBackendState
 from routers import history
@@ -79,6 +83,14 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(self.search("Java 面试", sort="frequent").rows[0].url, "https://docs.org/java")
         self.assertEqual(self.search("2026-01-01 下午 Java", tz="Asia/Shanghai").total, 0)
 
+    def test_status_refreshes_links_without_waiting_for_worker(self) -> None:
+        self.assertEqual(service.status()["linked"], 0)
+        kb.upsert_document(source_type="tabkeep_note", title="Paper", content="收藏", url=self.url)
+        self.assertEqual(service.status()["linked"], 1)
+        with kb.connection() as conn:
+            conn.execute("UPDATE documents SET url = ''")
+        self.assertEqual(service.status()["linked"], 0)
+
     def test_combined_evidence(self) -> None:
         kb.upsert_document(source_type="tabkeep_note", title="Paper", content="支持磁贴模式的桌面便签",
                            url=self.url)
@@ -121,12 +133,89 @@ class RecallTests(unittest.TestCase):
         storage._state["modelConfig"] = dict(baseURL="https://example.org", model="example", apiKey="hidden")
         cfg = models.settings()
         self.assertNotIn("hidden", str(cfg))
-        models.settings(Grants(rewrite=cfg["services"]["rewrite"]["token"]))
+        approved = models.settings(Grants(rewrite=cfg["services"]["rewrite"]["token"]))
         with patch.object(models, "request", return_value={"choices":[{"message":{"content":"paper"}}]}) as req:
             self.assertIn("rewrite", self.search("未知", enhanced=True).used)
             req.assert_awaited_once()
         storage._state["modelConfig"]["model"] = "new"
-        self.assertFalse(models.settings()["grants"]["rewrite"])
+        expired = models.settings()
+        self.assertFalse(expired["grants"]["rewrite"])
+        self.assertGreater(expired["revision"], approved["revision"])
+        self.assertEqual(models.settings()["revision"], expired["revision"])
+
+    def test_settings_do_not_restore_a_revoked_grant(self) -> None:
+        from fastapi.testclient import TestClient
+        from main import app
+
+        storage._state["apiToken"] = "recall-test"
+        storage._state["modelConfig"] = dict(baseURL="https://example.invalid", model="example")
+        client = TestClient(app, headers={"X-TabKeep-Token": "recall-test"})
+        path = "/history/recall/settings"
+        self.assertEqual(TestClient(app).put(path + "?revision=0", json={"collections": False}).status_code, 401)
+        self.assertEqual(client.put(path, json={"collections": False}).status_code, 422)
+        initial = client.get(path).json()
+        token = initial["services"]["rewrite"]["token"]
+        enabled = client.post(path, json={"rewrite": token}).json()
+        self.assertGreater(enabled["revision"], initial["revision"])
+
+        def update(revision: int, **change: object) -> int:
+            return client.put(path, params={"revision": revision}, json=change).status_code
+
+        self.assertEqual(update(initial["revision"], collections=False), 409)
+        self.assertEqual(update(enabled["revision"], rewrite=""), 200)
+        self.assertEqual(update(enabled["revision"], rewrite=token), 409)
+        revoked = client.get(path).json()
+        self.assertFalse(revoked["grants"]["rewrite"])
+        self.assertTrue(revoked["grants"]["collections"])
+        self.assertEqual(update(revoked["revision"], rewrite=token, collections=False), 422)
+        self.assertEqual(update(revoked["revision"], rewrite="invalid"), 409)
+        self.assertEqual(update(revoked["revision"], collections=False), 200)
+        self.assertEqual(client.get(path).json()["grants"], Grants(collections=False).model_dump())
+
+    def test_only_one_concurrent_grant_change_at_a_revision(self) -> None:
+        storage._state["modelConfig"] = dict(baseURL="https://example.invalid", model="example")
+        token = models.settings()["services"]["rewrite"]["token"]
+        revision = models.settings(Grants(rewrite=token))["revision"]
+        start = Barrier(2)
+
+        def write(change: Grants) -> int:
+            start.wait(timeout=5)
+            try:
+                models.settings(change, revision=revision)
+            except HTTPException as exc:
+                return exc.status_code
+            return 200
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(write, [Grants(collections=False), Grants(rewrite="")]))
+        self.assertCountEqual(codes, [200, 409])
+        current = models.settings()
+        self.assertEqual(current["revision"], revision + 1)
+        self.assertIn(current["grants"], [
+            Grants().model_dump(), Grants(collections=False, rewrite=token).model_dump()
+        ])
+
+    def test_expired_grant_cleanup_preserves_a_concurrent_revocation(self) -> None:
+        storage._state["modelConfig"] = dict(baseURL="https://example.invalid", model="before")
+        token = models.settings()["services"]["rewrite"]["token"]
+        approved = models.settings(Grants(rewrite=token))
+        storage._state["modelConfig"]["model"] = "after"
+        configs = models.configs
+        revoked = False
+
+        def withdraw_during_read() -> dict:
+            nonlocal revoked
+            if not revoked:
+                # 在读到旧授权后、自动清理前，由另一个窗口关闭收藏检索。
+                revoked = True
+                models.settings(Grants(collections=False))
+            return configs()
+
+        with patch.object(models, "configs", side_effect=withdraw_during_read):
+            latest = models.settings()
+        self.assertEqual(latest["grants"], Grants(collections=False).model_dump())
+        self.assertEqual(latest["revision"], approved["revision"] + 1)
+        self.assertEqual(latest, models.settings())
 
     def test_stable_snapshot_and_removal(self) -> None:
         with db.connect() as conn:

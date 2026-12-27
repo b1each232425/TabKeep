@@ -844,6 +844,8 @@ def search_fts_hits(query: str, limit: int) -> list[FtsSearchHit]:
     if not fts_query:
         return []
     with connection() as conn:
+        # 按 FTS5 的 rank 读取，避免命中大量片段时先关联全部正文再排序。
+        # 仍由外层限制条数，失去来源的索引行不占用结果名额。
         rows = conn.execute(
             """
             SELECT
@@ -857,13 +859,13 @@ def search_fts_hits(query: str, limit: int) -> list[FtsSearchHit]:
                 d.source_type,
                 d.url,
                 d.path,
-                bm25(chunk_fts) AS rank
+                chunk_fts.rank AS rank
             FROM chunk_fts
             JOIN chunks c ON c.id = chunk_fts.chunk_id
             JOIN documents d ON d.id = c.document_id
             LEFT JOIN paragraphs p ON p.id = c.paragraph_id
-            WHERE chunk_fts MATCH ?
-            ORDER BY rank
+            WHERE chunk_fts MATCH ? AND chunk_fts.rank MATCH 'bm25()'
+            ORDER BY chunk_fts.rank
             LIMIT ?
             """,
             (fts_query, max(1, min(limit, 50))),
@@ -1105,6 +1107,11 @@ def index_content_fingerprint() -> str:
     return hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+# chunk_id 在 FTS5 中没有普通索引。一次取出已有编号，避免逐个片段全表扫描。
+# 必须排除损坏索引中的空值，否则 NOT IN 会漏掉全部待补片段。
+_MISSING_FTS = "c.id NOT IN (SELECT chunk_id FROM chunk_fts WHERE chunk_id IS NOT NULL)"
+
+
 def inspect_index_health() -> dict:
     init_db()
     with connection() as conn:
@@ -1137,12 +1144,7 @@ def inspect_index_health() -> dict:
             """
         ).fetchone()["count"]
         missing_fts_rows = conn.execute(
-            """
-            SELECT COUNT(*) AS count
-            FROM chunks c
-            LEFT JOIN chunk_fts f ON f.chunk_id = c.id
-            WHERE f.chunk_id IS NULL
-            """
+            f"SELECT COUNT(*) AS count FROM chunks c WHERE {_MISSING_FTS}"
         ).fetchone()["count"]
         embedding_status_counts = {
             row["embedding_status"]: row["count"]
@@ -1186,8 +1188,8 @@ def repair_fts_index() -> dict[str, int]:
         orphan_deleted = conn.execute(
             """
             DELETE FROM chunk_fts
-            WHERE chunk_id IN (
-                SELECT f.chunk_id
+            WHERE rowid IN (
+                SELECT f.rowid
                 FROM chunk_fts f
                 LEFT JOIN chunks c ON c.id = f.chunk_id
                 WHERE c.id IS NULL
@@ -1195,7 +1197,7 @@ def repair_fts_index() -> dict[str, int]:
             """
         ).rowcount
         missing_rows = conn.execute(
-            """
+            f"""
             SELECT
                 c.id AS chunk_id,
                 c.document_id,
@@ -1205,8 +1207,7 @@ def repair_fts_index() -> dict[str, int]:
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             LEFT JOIN paragraphs p ON p.id = c.paragraph_id
-            LEFT JOIN chunk_fts f ON f.chunk_id = c.id
-            WHERE f.chunk_id IS NULL
+            WHERE {_MISSING_FTS}
             ORDER BY c.document_id, c.chunk_index
             """
         ).fetchall()

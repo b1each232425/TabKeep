@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import socket
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -120,6 +121,44 @@ def asset_file(file_name: str) -> Path | None:
     if resolved.parent != directory or not resolved.is_file():
         return None
     return resolved
+
+
+def accessed_asset(file_name: str) -> Path | None:
+    """仅阅读时推进清理顺序，刷新订阅时的缓存命中不算阅读。"""
+    path = asset_file(file_name)
+    if path:
+        try:
+            if time.time() - path.stat().st_mtime > 3600:
+                os.utime(path)
+        except OSError:
+            pass
+    return path
+
+
+def _original_url(file_name: str) -> str | None:
+    from services.news import db
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT image_url FROM news_items WHERE image_asset=? AND image_url IS NOT NULL LIMIT 1",
+            (file_name,),
+        ).fetchone()
+    url = normalize_image_url(row[0]) if row else None
+    if url and hashlib.sha256(url.encode("utf-8")).hexdigest() == file_name.split(".")[0]:
+        return url
+    return None
+
+
+async def restore_asset(file_name: str) -> Path | None:
+    """只从原条目已验证的图片地址补回被淘汰的缩略图。"""
+    if not _ASSET_NAME.fullmatch(file_name):
+        return None
+    url = await asyncio.to_thread(_original_url, file_name)
+    if not url:
+        return None
+    async with httpx.AsyncClient() as client:
+        if await cache_image(client, url) != file_name:
+            return None
+    return asset_file(file_name)
 
 
 def asset_url(file_name: str | None) -> str | None:

@@ -1,9 +1,15 @@
 """只读取小黑盒公开网页自行加载的帖子和一级评论。"""
+from __future__ import annotations
 import asyncio
 import re
 from urllib.parse import urlencode, urlsplit
 
-from playwright.async_api import BrowserContext, Page, Response, TimeoutError as BrowserTimeout
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, Page, Response
+
+from services.news.browser_runtime import browser_timeout
 
 from services.news.xiaoheihe import _clean_text, _published_at
 from services.news.video_comment_jobs import VideoCommentCollectionError
@@ -117,7 +123,7 @@ async def search(context: BrowserContext, query: str, number: int) -> tuple[list
         if rows:
             try:
                 await page.locator(f'a[href*="/bbs/link/{rows[0]["providerId"]}"]').first.wait_for(state="attached", timeout=1500)
-            except BrowserTimeout:
+            except browser_timeout():
                 pass
             likes = await links.evaluate_all("""els => Object.fromEntries(els.map(e => [
                 e.origin + e.pathname, e.querySelector('.bbs-new-style-bottom__like')?.innerText.trim()
@@ -169,7 +175,7 @@ async def comments(context: BrowserContext, item: dict) -> list[dict]:
         return top_comments(await _read(responses))
     except PublicPageError as exc:
         raise VideoCommentCollectionError(exc.state, str(exc), exc.state != "failed") from exc
-    except (asyncio.TimeoutError, BrowserTimeout) as exc:
+    except (asyncio.TimeoutError, browser_timeout()) as exc:
         raise VideoCommentCollectionError("failed", "小黑盒评论加载超时。") from exc
     finally:
         await page.close()

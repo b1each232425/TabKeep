@@ -27,7 +27,15 @@ export async function saveStickyNote(draft: StickyNoteDraft): Promise<StickyNote
 
 export async function deleteStickyNote(id: string): Promise<void> {
   await invoke("sticky_notes_delete", { id })
-  await themeRecord(id, null).catch(() => undefined)
+}
+
+export function noteArchive(id?: string) {
+  return invoke<StickyNote[]>("sticky_notes_archive", { id: id ?? null })
+}
+
+export async function recoverNote(note: StickyNote, purge: boolean) {
+  await invoke("sticky_notes_recover", { id: note.id, revision: note.revision, purge })
+  if (purge) await themeRecord(note.id, null).catch(() => undefined)
 }
 
 export async function saveStickyNoteImage(id: string, dataUrl: string): Promise<StickyNoteAsset> {
@@ -81,8 +89,8 @@ export async function importStickyNoteMarkdown(path?: string, category?: string)
   return invoke<StickyNote>("sticky_notes_import_markdown", { path, category })
 }
 
-export async function exportStickyNoteMarkdown(id: string, path?: string): Promise<void> {
-  await invoke("sticky_notes_export_markdown", { id, path })
+export async function exportStickyNoteMarkdown(id: string, path?: string, revision?: number): Promise<void> {
+  await invoke("sticky_notes_export_markdown", { id, path, revision })
 }
 
 export async function listStickyNoteCategories(): Promise<string[]> {

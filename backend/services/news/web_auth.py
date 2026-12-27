@@ -31,7 +31,12 @@ def require_news_access(
         if expected
         else "TabKeep API Token 未初始化，请先打开桌面端并完成扩展同步。"
     )
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+    # 平台账号也可能返回 401。只有本机会话失效时，阅读器才应收起内容并停止请求。
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"X-TabKeep-News-Session": "expired", "Cache-Control": "no-store"},
+    )
 
 
 def is_valid_session_exchange_origin(request: Request) -> bool:

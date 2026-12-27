@@ -120,6 +120,7 @@ export function bindRss(menu: HTMLElement, position: () => void) {
         const kind = host.includes("tieba.") ? "要订阅的贴吧首页" :
           host.includes("nga") ? "要订阅的 NGA 板块首页" :
           host === "github.com" ? "具体仓库" :
+          host === "steamcommunity.com" ? "游戏讨论区或子版块首页" :
           host === "store.steampowered.com" ? "游戏商店详情页" :
           host.includes("civitai.") ? "模型详情页" : "模型、数据集或作者主页"
         message.textContent = "请先打开" + kind + "，再点击订阅。"

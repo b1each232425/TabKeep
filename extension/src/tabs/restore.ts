@@ -16,7 +16,7 @@ if (page) {
     opening = true
     const latest = pendingPage(location.href)
     if (!latest || latest.url !== page.url) return
-    if (latest.laterId) {
+    if (latest.laterId || latest.cleanupId) {
       const tab = await current
       if (tab?.id) await bindWaiting(tab.id, latest).catch(() => undefined)
     }

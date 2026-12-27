@@ -43,7 +43,7 @@ class GenerationTests(IsolatedAsyncioTestCase):
                           for m in ("cover", "immersive", "minimal")])
         cfg = ModelConfig(model="vision", baseURL="https://example.invalid", apiKey="test")
         with patch("services.storage.get_model_config", return_value=cfg), \
-                patch("services.llm.AsyncOpenAI") as client, \
+                patch("openai.AsyncOpenAI") as client, \
                 patch("services.chatgpt_plan.complete", new_callable=AsyncMock, return_value=raw) as plan:
             response = MagicMock()
             response.choices[0].message.content = raw

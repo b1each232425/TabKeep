@@ -25,6 +25,8 @@ def snapshot() -> int:
 
 def status() -> dict:
     with connect() as conn:
+        indexing.sync_links(conn)
+        conn.commit()
         pending = conn.execute("SELECT count(*) FROM recall_pending").fetchone()[0]
         where, args = retrieval.scope(conn, Conditions(), Search(q="", snapshot=snapshot()))
         counts = conn.execute("""SELECT count(*),count(DISTINCT l.page)

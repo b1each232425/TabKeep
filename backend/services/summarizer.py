@@ -300,5 +300,5 @@ async def summarize_content(
         messages[0]["content"] += "\n遵循原有模板和篇幅，仅在原文有依据时优先提炼以下内容。" + guidance
     raw = await chat_completion(cfg, messages)
     md = parse_summary_markdown(raw, template, title=title, url=url)
-    logger.info(f"摘要生成 ok title={title!r} md_chars={len(md)}")
+    logger.info(f"摘要生成成功 md_chars={len(md)}")
     return md, raw

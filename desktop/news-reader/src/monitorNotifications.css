@@ -1,0 +1,15 @@
+.watch-notification-options { margin-bottom: 14px }
+.watch-notification-options fieldset { margin: 12px 0; padding: 14px; background: #f6f9fc; border-radius: 8px; gap: 10px }
+.watch-notification-options small { margin: 0 }
+.watch-notification-options .watch-hours { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px }
+.watch-notification-options .watch-hours input { min-width: 100px }
+.watch-notification-fields { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)) }
+.watch-notification-fields label { flex-wrap: wrap }
+.watch-notification-fields select { flex-basis: 100% }
+.watch-notification-options [role=alert] { font-size: 13px; color: #b42318 }
+.watch-batch-list { display: grid; gap: 10px }
+.watch-batch-list button { display: grid; position: relative; text-align: left; justify-content: stretch; gap: 6px; white-space: normal; padding: 14px 34px 14px 14px; font-weight: 400 }
+.watch-batch-list span { overflow-wrap: anywhere; min-width: 0 }
+.watch-batch-list span:first-child { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px }
+.watch-batch-list time { font-size: 12px; color: #526b80 }
+.watch-batch-list button svg { position: absolute; right: 10px; top: calc(50% - 8px) }

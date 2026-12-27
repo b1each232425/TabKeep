@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from sqlite3 import Connection
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -10,6 +11,8 @@ from services.auth import require_api_token
 from services.tab_groups import _connection
 
 router = APIRouter(prefix="/read-later", dependencies=[Depends(require_api_token)])
+PENDING = " FROM read_later WHERE opened IS NULL"
+PENDING_PAGES = "SELECT *" + PENDING + " ORDER BY pinned DESC, saved DESC"
 
 
 class Page(BaseModel):
@@ -23,7 +26,7 @@ class Change(BaseModel):
     action: Literal["pin", "unpin", "opened", "delete"]
 
 
-def init_table(conn):
+def init_table(conn: Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS read_later (
             id TEXT PRIMARY KEY, url TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
@@ -31,15 +34,26 @@ def init_table(conn):
             opened TEXT
         )
     """)
+    conn.execute("""CREATE INDEX IF NOT EXISTS read_later_pending
+                    ON read_later(pinned DESC, saved DESC) WHERE opened IS NULL""")
 
 
 @router.get("")
-def pending_pages():
+def pending_pages() -> list[dict]:
     with _connection() as conn:
         init_table(conn)
-        return [dict(row) for row in conn.execute(
-            "SELECT * FROM read_later WHERE opened IS NULL ORDER BY pinned DESC, saved DESC"
-        )]
+        return [dict(row) for row in conn.execute(PENDING_PAGES)]
+
+
+@router.get("/preview")
+def preview() -> dict[str, list[dict] | int]:
+    with _connection() as conn:
+        init_table(conn)
+        # 用同一个读事务，避免浏览器同时打开或保存网页时计数与预览不一致。
+        conn.execute("BEGIN")
+        items = [dict(row) for row in conn.execute(PENDING_PAGES + " LIMIT 3")]
+        total = conn.execute("SELECT count(*)" + PENDING).fetchone()[0]
+        return {"items": items, "total": total}
 
 
 @router.post("")

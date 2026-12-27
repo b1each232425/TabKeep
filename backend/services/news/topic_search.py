@@ -1,6 +1,9 @@
 """本机话题搜索编排、公开页面适配器与可选浏览器会话。"""
+from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 import base64
 import binascii
 import hashlib
@@ -13,11 +16,13 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError
-from playwright.async_api import async_playwright
+if TYPE_CHECKING:
+    from playwright.async_api import Browser, BrowserContext, Page, Playwright
+
+from services.news.browser_runtime import browser_timeout, async_playwright
 
 from logger import logger
 from services import storage
@@ -126,6 +131,8 @@ class ProviderResult:
     error_code: str | None = None
     request_mode: str = "anonymous"
     authenticated_http_status: int | None = None
+    douyin_search_id: str = ""
+    douyin_page_client: str = ""
 
 
 @dataclass
@@ -134,6 +141,7 @@ class _SearchCursor:
     pages: dict[str, int]
     local_offset: int
     seen_keys: list[str]
+    douyin_search_id: str = ""
 
 
 class _ProviderRequestFailure(Exception):
@@ -172,6 +180,40 @@ class TopicSearchBrowser:
         self._session_errors: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
+        self._anonymous_users = 0
+        self._idle_task: asyncio.Task[None] | None = None
+
+    @contextmanager
+    def anonymous_use(self) -> Iterator[None]:
+        # 从启动到关闭上下文都占用浏览器，取消、超时和并发请求走同一释放路径。
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
+        self._anonymous_users += 1
+        try:
+            yield
+        finally:
+            self._anonymous_users -= 1
+            if not self._anonymous_users and self._playwright is not None:
+                self._idle_task = asyncio.create_task(self._release_idle())
+
+    async def _release_idle(self, delay: float = 180) -> None:
+        await asyncio.sleep(delay)
+        async with self._lock:
+            if self._anonymous_users:
+                return
+            # 从此处开始由锁保护关闭操作，新请求等待关闭完成后再启动。
+            self._idle_task = None
+            try:
+                if self._browser is not None:
+                    await self._browser.close()
+                    self._browser = None
+                if not self._authenticated_contexts and self._playwright is not None:
+                    await self._playwright.stop()
+                    self._playwright = None
+            except Exception as exc:
+                logger.warning("匿名搜索浏览器回收失败 {}", type(exc).__name__)
+
     async def _ensure_browser(self) -> Browser:
         async with self._lock:
             if self._browser is not None and self._browser.is_connected():
@@ -199,8 +241,10 @@ class TopicSearchBrowser:
 
     async def _extension_login(self, provider: str, browser: str | None = None) -> dict[str, Any]:
         if browser is not None:
-            client = await topic_extension.select_client(browser)
+            client = await topic_extension.select_client(browser, self._extension_client(provider))
             reply = await topic_extension.request(client, provider, "start")
+            if provider == "douyin" and reply.get("failure") in topic_extension.DOUYIN_ACCESS_ERRORS:
+                raise RuntimeError(topic_extension.DOUYIN_ACCESS_ERRORS[reply["failure"]])
             if reply["state"] != "pending" or not isinstance(reply.get("tabId"), int):
                 raise RuntimeError(topic_extension.OFFLINE)
             self._pending_tabs[provider] = (client, reply["tabId"], time.monotonic())
@@ -216,6 +260,10 @@ class TopicSearchBrowser:
                 reply = {"state": "offline"}
             if pending != self._pending_tabs.get(provider):
                 return self.status(provider)
+            if provider == "douyin" and reply.get("failure") in topic_extension.DOUYIN_ACCESS_ERRORS:
+                self._pending_tabs.pop(provider, None)
+                return {**self.status(provider), "state": "unavailable", "connected": False,
+                        "message": topic_extension.DOUYIN_ACCESS_ERRORS[reply["failure"]]}
             if reply["state"] == "connected":
                 self._pending_tabs.pop(provider, None)
                 return self._save_login(provider, client)
@@ -308,6 +356,8 @@ class TopicSearchBrowser:
                 return self.status(provider)
             try:
                 result = await topic_extension.request(self._extension_client(provider), provider, "check")
+                if provider == "douyin" and result.get("failure") in topic_extension.DOUYIN_ACCESS_ERRORS:
+                    raise RuntimeError(topic_extension.DOUYIN_ACCESS_ERRORS[result["failure"]])
                 if result["state"] == "connected":
                     self._remember_verified(provider)
                 elif result["state"] == "signedOut":
@@ -543,16 +593,20 @@ class TopicSearchBrowser:
                 pass
 
     async def close(self) -> None:
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
         await qr_auth.close()
         self._login_images.clear()
         for provider in AUTH_PROVIDERS:
             await self._close_provider_contexts(provider)
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        async with self._lock:
+            if self._browser is not None:
+                await self._browser.close()
+                self._browser = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
 
 
 browser_sessions = TopicSearchBrowser()
@@ -571,6 +625,7 @@ def _encode_cursor(cursor: _SearchCursor) -> str:
     raw = json.dumps(
         {
             "q": cursor.query_hash,
+            **({"dy": cursor.douyin_search_id} if cursor.douyin_search_id else {}),
             "p": cursor.pages,
             "o": cursor.local_offset,
             "s": cursor.seen_keys[-CURSOR_KEY_LIMIT:],
@@ -579,6 +634,10 @@ def _encode_cursor(cursor: _SearchCursor) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _douyin_search_id(value: object) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", value) else ""
 
 
 def _decode_cursor(value: str | None, query_hash: str) -> _SearchCursor:
@@ -603,6 +662,7 @@ def _decode_cursor(value: str | None, query_hash: str) -> _SearchCursor:
         return _SearchCursor(
             query_hash=query_hash,
             pages=pages,
+            douyin_search_id=_douyin_search_id(payload.get("dy")),
             local_offset=min(20_000, max(0, int(payload.get("o", 0)))),
             seen_keys=[str(key) for key in raw_seen if isinstance(key, str)][-CURSOR_KEY_LIMIT:],
         )
@@ -643,11 +703,11 @@ def _normalize_page_time(value: str | None) -> str | None:
         return parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
 
     now_utc = datetime.now(timezone.utc)
-    relative_match = re.search(r"(\d+)\s*(分钟|小时|天)前", value)
+    relative_match = re.search(r"(\d+)\s*(秒|分钟|小时|天)前", value)
     if relative_match:
         amount = int(relative_match.group(1))
         unit = relative_match.group(2)
-        duration = timedelta(minutes=amount) if unit == "分钟" else timedelta(hours=amount) if unit == "小时" else timedelta(days=amount)
+        duration = timedelta(seconds=amount * {"秒": 1, "分钟": 60, "小时": 3600, "天": 86400}[unit])
         return (now_utc - duration).isoformat(timespec="seconds").replace("+00:00", "Z")
     if "刚刚" in value:
         return now_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -655,7 +715,9 @@ def _normalize_page_time(value: str | None) -> str | None:
     china_tz = timezone(timedelta(hours=8))
     china_now = now_utc.astimezone(china_tz)
     value = value.lstrip("· ").strip()
-    short_date = re.fullmatch(r"(\d{1,2})月(\d{1,2})日", value)
+    if re.fullmatch(r"(?:\d{4}[./])?\d{1,2}[./]\d{1,2}", value):
+        value = value.replace("/", "-").replace(".", "-")
+    short_date = re.fullmatch(r"(\d{1,2})月(\d{1,2})日", value) or re.fullmatch(r"(\d{1,2})-(\d{1,2})", value)
     if short_date:
         month, day = map(int, short_date.groups())
         year = china_now.year - int((month, day) > (china_now.month, china_now.day))
@@ -663,6 +725,7 @@ def _normalize_page_time(value: str | None) -> str | None:
     value = re.sub(r"^(\d{4})年(\d{1,2})月(\d{1,2})日$", r"\1-\2-\3", value)
     local_value = value.replace("今天", china_now.strftime("%Y-%m-%d"))
     local_value = local_value.replace("昨天", (china_now - timedelta(days=1)).strftime("%Y-%m-%d"))
+    local_value = local_value.replace("前天", (china_now - timedelta(days=2)).strftime("%Y-%m-%d"))
     candidates = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%m-%d %H:%M")
     for pattern in candidates:
         try:
@@ -1016,7 +1079,8 @@ async def _search_page(
             return items, body, final_url, response_status
         except video_topic_search.VideoTopicSearchError as exc:
             if "timeout" in exc.error_code.casefold():
-                raise PlaywrightTimeoutError(exc.message) from exc
+                timeout_error = browser_timeout()
+                raise timeout_error(exc.message) from exc
             raise _ProviderRequestFailure("video_search_api", exc) from exc
     try:
         page = await context.new_page()
@@ -1084,31 +1148,33 @@ async def _anonymous_search(
 ) -> ProviderResult:
     stage = "browser_launch"
     try:
-        browser = await video_topic_search.timed_search_step(provider, request_id, stage, browser_sessions._ensure_browser())
-        stage = "context_create"
-        context = await video_topic_search.timed_search_step(provider, request_id, stage, browser.new_context())
-        try:
-            if provider == "weibo":
-                stage = "weibo_search"
-                return await _search_weibo(context, query, page_number)
-            if provider == "xiaoheihe":
-                stage = "public_post_search"
-                try:
-                    rows, more = await xiaoheihe_search.search(context, query, page_number)
-                except xiaoheihe_search.PublicPageError as exc:
-                    return ProviderResult([], "error", str(exc), diagnostic_stage=stage)
-                except asyncio.TimeoutError:
-                    return ProviderResult([], "timeout", "小黑盒搜索加载超时。", diagnostic_stage=stage)
-                message = "公开帖子" if rows else "没有找到相关帖子。"
-                if page_number == xiaoheihe_search.MAX_PAGES and rows:
-                    message = "已达到本次搜索的 5 页上限。"
-                return ProviderResult(rows, "success" if rows else "empty", message, more, diagnostic_stage=stage)
-            stage = "search_page"
-            items, body, final_url, response_status = await _search_page(
-                provider, query, page_number, context, request_id
-            )
-        finally:
-            await video_topic_search.timed_search_step(provider, request_id, "context_close", context.close())
+        with browser_sessions.anonymous_use():
+            browser = await video_topic_search.timed_search_step(provider, request_id, stage, browser_sessions._ensure_browser())
+            stage = "context_create"
+            context = await video_topic_search.timed_search_step(provider, request_id, stage, browser.new_context())
+            try:
+                if provider == "weibo":
+                    stage = "weibo_search"
+                    return await _search_weibo(context, query, page_number)
+                if provider == "xiaoheihe":
+                    stage = "public_post_search"
+                    try:
+                        rows, more = await xiaoheihe_search.search(context, query, page_number)
+                    except xiaoheihe_search.PublicPageError as exc:
+                        outcome = exc.state if exc.state in {"limited", "login_required"} else "error"
+                        return ProviderResult([], outcome, str(exc), diagnostic_stage=stage)
+                    except asyncio.TimeoutError:
+                        return ProviderResult([], "timeout", "小黑盒搜索加载超时。", diagnostic_stage=stage)
+                    message = "公开帖子" if rows else "没有找到相关帖子。"
+                    if page_number == xiaoheihe_search.MAX_PAGES and rows:
+                        message = "已达到本次搜索的 5 页上限。"
+                    return ProviderResult(rows, "success" if rows else "empty", message, more, diagnostic_stage=stage)
+                stage = "search_page"
+                items, body, final_url, response_status = await _search_page(
+                    provider, query, page_number, context, request_id
+                )
+            finally:
+                await video_topic_search.timed_search_step(provider, request_id, "context_close", context.close())
     except _ProviderRequestFailure as exc:
         state = exc.state if exc.state in {"error", "login_required"} else "error"
         message = exc.message or ("平台页面响应超时。" if exc.error_type == "TimeoutError" else _request_error_message(exc.error_code))
@@ -1119,7 +1185,7 @@ async def _anonymous_search(
             error_code=exc.error_code,
             http_status=exc.http_status if isinstance(exc.http_status, int) else None,
         )
-    except PlaywrightTimeoutError as exc:
+    except browser_timeout() as exc:
         return ProviderResult(
             [], "timeout", "平台页面响应超时。",
             diagnostic_stage=stage, error_type=type(exc).__name__, error_code=_safe_error_code(exc),
@@ -1166,6 +1232,7 @@ async def _search_provider(
     page_number: int,
     use_authenticated: bool,
     request_id: str | None = None,
+    *, time_range: str = "all", search_id: str = "",
 ) -> ProviderResult:
     connected = browser_sessions._is_connected(provider) if provider in AUTH_PROVIDERS else False
     if provider == "douyin" and not (use_authenticated and browser_sessions._has_saved_login(provider)):
@@ -1192,6 +1259,8 @@ async def _search_provider(
                 response = await video_topic_search.timed_search_step(provider, request_id, "extension_lookup", topic_extension.request(
                     browser_sessions._extension_client(provider), provider,
                     "searchBackground" if provider == "douyin" else "searchExisting", query=query, page=page_number,
+                    **({"timeRange": time_range} if provider == "douyin" and time_range in {"24h", "7d"} else {}),
+                    **({"searchId": search_id} if provider == "douyin" and page_number > 1 and search_id else {}),
                 ))
                 if provider == "douyin" and response["state"] != "connected":
                     reason = {"closed": "outdated", "signedOut": "login", "verify": "restricted"}.get(
@@ -1205,6 +1274,7 @@ async def _search_provider(
                         "outdated": "请更新并重新加载 TabKeep 扩展后再搜索。",
                         "login": "请在「管理平台账号」中重新连接抖音。",
                         "restricted": "平台限制了后台搜索，请稍后重试。",
+                        "check_login": "请在「管理平台账号」中检查抖音登录状态。",
                         "risk": "本次后台搜索被抖音风控拦截，请稍后重试。",
                         "verification": "抖音要求安全验证，请先在抖音完成验证。",
                         "rate_limit": "请求过于频繁，请稍后重试。",
@@ -1212,17 +1282,24 @@ async def _search_provider(
                         "timeout": "抖音响应超时，请稍后重试。",
                         "extension_timeout": "扩展响应超时，请检查浏览器连接。",
                         "offline": "请连接浏览器扩展后再搜索。",
-                        "network": "无法连接抖音，请检查网络和扩展权限。",
+                        "network": "扩展未收到抖音响应，请检查浏览器网络或代理设置后重试。",
+                        **topic_extension.DOUYIN_ACCESS_ERRORS,
+                        "redirect": "抖音要求跳转，请在已连接的浏览器中检查抖音登录或验证提示后重试。",
+                        "body_read": "抖音已响应，但读取结果时连接中断，请稍后重试。",
                         "empty_body": "平台返回了空响应，请稍后重试。",
                         "http": "暂时无法访问抖音，请稍后重试。",
                         "format": "暂时无法识别抖音返回的搜索结果。",
                     }
-                    if reason not in messages:
+                    if not isinstance(reason, str) or reason not in messages:
                         reason = "format"
                     state = "login_required" if reason == "login" else (
                         "timeout" if reason in {"timeout", "extension_timeout"} else "error")
                     if reason == "login":
                         await browser_sessions.expire(provider)
+                    elif reason in topic_extension.DOUYIN_ACCESS_ERRORS or reason == "offline":
+                        browser_sessions._session_states[provider] = "unavailable"
+                        browser_sessions._session_errors[provider] = messages[reason]
+                        connected = False
                     code = response.get("code")
                     diagnostic = reason.upper()
                     if type(code) is int and 0 <= code <= 999999:
@@ -1290,6 +1367,7 @@ async def _search_provider(
                 return ProviderResult(items, "success" if items else "empty",
                                       "" if items else "未找到匹配结果。",
                                       has_more,
+                                      douyin_search_id=_douyin_search_id(response.get("searchId")) if provider == "douyin" else "",
                                       connected=True, use_authenticated=True, request_mode="authenticated")
             _context, page = await browser_sessions.authenticated_page(provider)
             if provider == "weibo":
@@ -1352,7 +1430,7 @@ async def _search_provider(
                     raise
                 except _TiebaApiResponseError as exc:
                     api_fallback_reason = exc.stage
-                except (asyncio.TimeoutError, PlaywrightTimeoutError):
+                except (asyncio.TimeoutError, browser_timeout()):
                     api_fallback_reason = "api_timeout"
                 except Exception:
                     api_fallback_reason = "api_request_error"
@@ -1430,7 +1508,7 @@ async def _search_provider(
                 return ProviderResult([], "error", "浏览器搜索未完成，请检查扩展连接后重试。",
                                       diagnostic_stage="douyin_browser_error", request_mode="browser",
                                       error_type=type(exc).__name__)
-            timed_out = isinstance(exc, PlaywrightTimeoutError)
+            timed_out = isinstance(exc, browser_timeout())
             if auth_stage == "context_start":
                 await browser_sessions.mark_unavailable(provider, exc)
             fallback = await _anonymous_search(provider, query, page_number, request_id)
@@ -1475,13 +1553,116 @@ def _local_items(rows: list[dict[str, object]]) -> list[dict[str, Any]]:
     return items
 
 
+def _search_outcome(result: ProviderResult) -> str:
+    """按平台给出的状态和诊断字段区分限制、超时与其他异常。"""
+    if result.state != "error":
+        return result.state
+    code = (result.error_code or "").upper()
+    if result.http_status == 401:
+        return "login_required"
+    if (result.http_status in (403, 412, 429)
+            or result.diagnostic_stage in {"challenge_detection", "authenticated_challenge", "limited", "extension_check"}
+            or code.startswith(("RESTRICTED", "RISK", "VERIFICATION", "RATE_LIMIT"))):
+        return "limited"
+    if result.error_type == "TimeoutError" or "TIMEOUT" in code or result.http_status in (408, 504):
+        return "timeout"
+    return result.state
+
+
+def _douyin_page_card(row: object) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+        return None
+    title = row["title"].strip()[:500]
+    if not title:
+        return None
+    author = str(row.get("author") or "").strip()[:100]
+    url = row.get("url")
+    if isinstance(url, str) and re.fullmatch(r"https://www\.douyin\.com/(?:video|note)/[0-9]{1,24}/?", url):
+        url = url.rstrip("/")
+        provider_id = url.removeprefix("https://www.douyin.com/")
+    elif url in (None, "") and row.get("visibleCard") is True:
+        # 页面只有文字时保留可见卡片，不拼接虚构的原文链接。
+        url = None
+        identity = json.dumps([title, author], ensure_ascii=False).encode("utf-8")
+        provider_id = "card-" + hashlib.sha256(identity).hexdigest()[:24]
+    else:
+        return None
+    try:
+        published = _normalize_page_time(str(row.get("time") or "")[:80])
+    except (OverflowError, ValueError):
+        published = None
+    return {"providerId": provider_id, "title": title, "author": author or None, "url": url,
+            "content": str(row.get("content") or "")[:1200], "publishedAt": published}
+
+
+async def _read_douyin_page(query: str, published_after: str | None) -> ProviderResult:
+    """只读取已绑定浏览器里匹配的搜索页，不更新认证信息或调用搜索接口。"""
+    client = browser_sessions._extension_client("douyin")
+    if not client or not browser_sessions._has_saved_login("douyin") or not storage.get_news_search_preferences().get("douyin"):
+        return ProviderResult([], "login_required", "请先连接抖音并启用「使用账号搜索」。",
+                              diagnostic_stage="douyin_account_required")
+
+    result = ProviderResult([], "error", "请在已配对的浏览器中手动打开同一关键词的抖音搜索结果页，等视频加载后重试。",
+                            diagnostic_stage="douyin_existing_page", request_mode="existing_page",
+                            error_code="PAGE_UNAVAILABLE")
+    try:
+        response = await asyncio.wait_for(
+            topic_extension.request(client, "douyin", "searchExisting", query=query, page=1),
+            timeout=PROVIDER_SEARCH_TIMEOUT_SECONDS,
+        )
+    except (RuntimeError, asyncio.TimeoutError):
+        result.message = "请确认已配对的浏览器扩展在线，并手动打开同一关键词的抖音搜索结果页后重试。"
+        return result
+    state = response.get("state")
+    failure = response.get("failure")
+    if state == "verify":
+        result.state, result.error_code = "limited", "VERIFICATION"
+        result.message = "请在已配对的浏览器中检查抖音验证提示，确认页面可用后重试。"
+        return result
+    if state == "signedOut":
+        result.state, result.error_code = "login_required", "LOGIN"
+        result.message = "请在已配对的浏览器中登录抖音，再打开同一关键词的搜索结果页。"
+        return result
+    if failure:
+        result.error_code = "PAGE_ERROR"
+        if isinstance(failure, str) and failure in topic_extension.DOUYIN_ACCESS_ERRORS:
+            result.message = topic_extension.DOUYIN_ACCESS_ERRORS[failure]
+            result.error_code = failure.upper()
+        return result
+    # 旧扩展在页面上没识别出头像时也可能返回已经显示的公开视频卡片。
+    rows = response.get("items")
+    if state not in ("connected", "unknown") or not isinstance(rows, list):
+        return result
+    cards = [card for row in rows[:20] if (card := _douyin_page_card(row))]
+    if not cards:
+        return result
+    seen: set[str] = set()
+    for item in cards:
+        published = item["publishedAt"]
+        if published_after and (not published or not _within_range(published, published_after)):
+            continue
+        if item["providerId"] not in seen:
+            seen.add(item["providerId"])
+            result.items.append(item)
+    result.error_code = None
+    result.state = "success" if seen else "empty"
+    result.douyin_page_client = client
+    result.message = (f"已从打开的抖音搜索页读取 {len(seen)} 条公开内容。" if seen else
+                      "当前抖音搜索页没有可确认符合时间范围的内容，请选择「不限时间」后重试。")
+    return result
+
+
 async def search_topics(
     query: str,
     providers: list[str],
     time_range: str,
     cursor_value: str | None,
+    *,
+    douyin_existing_page: bool = False,
 ) -> dict[str, Any]:
     """并行检索本地文章和已登记的公开站点适配器。"""
+    if douyin_existing_page and (providers != ["douyin"] or cursor_value):
+        raise ValueError("读取已打开的页面仅支持单独选择抖音，且不能翻页。")
     request_id = secrets.token_hex(4)
     clean_query = " ".join(query.split())
     selected = list(dict.fromkeys(providers))
@@ -1492,6 +1673,7 @@ async def search_topics(
     states: list[dict[str, Any]] = []
     output_items: list[dict[str, Any]] = []
     next_pages = dict(cursor.pages)
+    next_douyin_id = cursor.douyin_search_id
     next_local_offset = cursor.local_offset
     total: int | None = None
     has_more = False
@@ -1555,7 +1737,9 @@ async def search_topics(
     async def run_provider(provider: str) -> tuple[str, ProviderResult]:
         started = time.perf_counter()
         try:
-            if cursor.pages.get(provider, 1) == 0:
+            if douyin_existing_page:
+                result = await _read_douyin_page(clean_query, published_after)
+            elif cursor.pages.get(provider, 1) == 0:
                 result = ProviderResult([], "empty", "该平台结果已全部加载。", diagnostic_stage="pagination_complete")
             else:
                 preference = bool(preferences.get(provider, False))
@@ -1566,10 +1750,11 @@ async def search_topics(
                         cursor.pages.get(provider, 1),
                         preference,
                         request_id,
+                        **({"time_range": time_range, "search_id": cursor.douyin_search_id} if provider == "douyin" else {}),
                     ),
                     timeout=PROVIDER_SEARCH_TIMEOUT_SECONDS,
                 )
-        except (asyncio.TimeoutError, PlaywrightTimeoutError) as exc:
+        except (asyncio.TimeoutError, browser_timeout()) as exc:
             result = ProviderResult(
                 [], "timeout", "平台搜索超过时限，其他来源结果仍可继续使用。",
                 diagnostic_stage="provider_timeout",
@@ -1583,6 +1768,7 @@ async def search_topics(
                 error_type=type(exc).__name__,
                 error_code=_safe_error_code(exc),
             )
+        result.state = _search_outcome(result)
         duration_ms = round((time.perf_counter() - started) * 1000)
         _log_provider_outcome(request_id, provider, result, duration_ms)
         return provider, result
@@ -1596,9 +1782,18 @@ async def search_topics(
             "message": provider_result.message,
             "connected": provider in AUTH_PROVIDERS and browser_sessions._is_connected(provider),
             "useAuthenticated": provider_result.use_authenticated,
+            "canReadExistingPage": bool(
+                provider == "douyin" and preferences.get("douyin")
+                and provider_result.http_status not in (401, 429)
+                and re.fullmatch(r"(?:RESTRICTED|NETWORK|EMPTY_BODY|PAGE_UNAVAILABLE)(?:_\d+)?",
+                                 provider_result.error_code or "")
+                and browser_sessions._has_saved_login("douyin") and browser_sessions._extension_client("douyin")
+            ),
         })
         current_page = cursor.pages.get(provider, 1)
-        if provider_result.state in {"error", "timeout", "login_required", "auth_expired_fallback"}:
+        if provider == "douyin" and provider_result.state in {"success", "empty"}:
+            next_douyin_id = provider_result.douyin_search_id if provider_result.has_more else ""
+        if provider_result.state in {"error", "limited", "timeout", "login_required", "auth_expired_fallback"}:
             next_pages[provider] = current_page
         elif provider_result.has_more and current_page < MAX_CURSOR_PAGE:
             next_pages[provider] = current_page + 1
@@ -1652,48 +1847,187 @@ async def search_topics(
         next_cursor = _encode_cursor(_SearchCursor(
             query_hash=query_hash,
             pages=next_pages,
+            douyin_search_id=next_douyin_id,
             local_offset=next_local_offset,
             seen_keys=[*cursor.seen_keys, *current_keys][-CURSOR_KEY_LIMIT:],
         ))
 
-    async def collect_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
-        if provider == "bilibili" and time.monotonic() < browser_sessions.bilibili_comments_resume_at:
-            raise VideoCommentCollectionError("limited", "B 站暂时限制了评论读取。", True, "BILIBILI_COOLDOWN")
-        try:
-            return await read_video_comments(provider, video_item)
-        except VideoCommentCollectionError as exc:
-            if provider == "bilibili" and exc.state == "limited":
-                browser_sessions.bilibili_comments_resume_at = time.monotonic() + 300
-            raise
+    authenticated = {source for source, result in results if result.use_authenticated}
 
-    async def read_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
-        if provider == "tieba":
-            from services.news.tieba import thread_comments
-            return await thread_comments(video_item.get("url") or "")
-        use_authenticated = (
-            any(source == provider and result.use_authenticated for source, result in results)
-            and storage.get_news_search_preferences().get(provider, False)
-            and browser_sessions._is_connected(provider)
+    async def collect_video_comments(provider: str, video_item: dict[str, Any]) -> list[dict[str, Any]]:
+        return await collect_topic_comments(provider, video_item, authenticated)
+
+    comment_task_id = page_task_id = None
+    if douyin_existing_page:
+        # 仅保留已筛选结果，前端必须单独提交本次读取中的视频键才会启动评论采集。
+        client = next((result.douyin_page_client for source, result in results if source == "douyin"), "")
+        if client and client == _douyin_comment_client():
+            page_task_id = await video_comment_jobs.reserve_douyin_page(deduplicated, client, request_id)
+    else:
+        comment_task_id = await video_comment_jobs.create(
+            deduplicated, collect_video_comments, request_id=request_id,
         )
-        if provider == "douyin":
-            if not use_authenticated:
-                raise VideoCommentCollectionError("login_required", "请连接抖音并启用账号搜索。", True)
+    return {
+        "requestId": request_id,
+        "query": clean_query,
+        "items": deduplicated,
+        "states": states,
+        "nextCursor": next_cursor,
+        "localTotal": total,
+        "commentTaskId": comment_task_id,
+        "douyinPageCommentTaskId": page_task_id,
+    }
+
+
+def _douyin_comment_client() -> str:
+    if storage.get_news_search_preferences().get("douyin") and browser_sessions._is_connected("douyin"):
+        return browser_sessions._extension_client("douyin")
+    return ""
+
+
+def _douyin_visible_text(value: object, limit: int) -> str:
+    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
+def _douyin_visible_comments(video_id: str, url: str, rows: list[Any]) -> list[dict[str, Any]]:
+    comments: dict[str, dict[str, Any]] = {}
+    for row in rows[:60]:
+        if not isinstance(row, dict):
+            continue
+        content = _douyin_visible_text(row.get("content"), 2000)
+        if not content:
+            continue
+        author = _douyin_visible_text(row.get("author"), 100)
+        # 页面文字不一定包含评论编号。排除会变化的时间和点赞数，重复读取时保留同一个键。
+        identity = json.dumps([author, content]).encode("utf-8")
+        key = f"douyin:page:{video_id}:" + hashlib.sha256(identity).hexdigest()[:24]
+        if key in comments:
+            continue
+        try:
+            published = _normalize_page_time(_douyin_visible_text(row.get("time"), 80))
+        except (ValueError, OverflowError):
+            published = None
+        likes = row.get("likeCount")
+        comments[key] = {
+            "key": key, "author": author or None, "content": content, "publishedAt": published,
+            "likeCount": likes if type(likes) is int and 0 <= likes <= 2**53 - 1 else None,
+            "url": url,
+        }
+        if len(comments) == 20:
+            break
+    return list(comments.values())
+
+
+async def read_douyin_page_comments(query: str) -> dict[str, Any]:
+    """只读取已配对浏览器里的可见评论，不请求平台接口或创建评论任务。"""
+    client = _douyin_comment_client()
+    if not client:
+        return {"state": "login_required", "message": "请先连接抖音并启用「使用账号搜索」。"}
+    try:
+        response = await topic_extension.request(client, "douyin", "commentsExisting", query=query)
+    except (RuntimeError, asyncio.TimeoutError):
+        return {"state": "error", "message": topic_extension.OFFLINE}
+    if client != _douyin_comment_client():
+        return {"state": "login_required", "message": "抖音账号连接已变化，请确认后重新读取。"}
+    state = response.get("state")
+    if state == "signedOut":
+        return {"state": "login_required", "message": "请在已配对的浏览器中登录抖音后重新读取。"}
+    if state == "verify":
+        return {"state": "limited", "message": "请先在抖音页面完成验证，再读取评论。"}
+    failure = response.get("failure")
+    empty = {"state": "empty", "message": "请手动展开视频评论区，确保评论文字可见后重新读取。"}
+    if state == "unknown" and failure == "no_comments":
+        return empty
+    video_id, source, rows = response.get("videoId"), response.get("source"), response.get("comments")
+    if (state != "connected" or failure or source not in ("video", "search")
+            or not isinstance(video_id, str) or not re.fullmatch(r"[0-9]{1,24}", video_id)
+            or not isinstance(rows, list)):
+        messages = {
+            "no_video": "请在已配对的浏览器中打开一个抖音视频，并展开评论区。",
+            "multiple_videos": "请选择要读取的抖音视频标签页，或只保留一个视频页面。",
+            "different_query": "抖音搜索页的关键词与当前话题不一致，请在对应搜索页打开视频。",
+            "page_changed": "抖音页面已变化，请确认当前视频后重新读取。",
+            "loading": "抖音视频尚在加载，请等评论显示后重新读取。",
+            "ambiguous": "无法确认评论所属的视频，请只展开当前视频的评论区后重试。",
+            "read_failed": "无法读取抖音视频页面，请确认视频和评论区仍然打开后重试。",
+            **topic_extension.DOUYIN_ACCESS_ERRORS,
+        }
+        message = messages.get(failure) if isinstance(failure, str) else None
+        return {"state": "error", "message": message or "当前扩展未返回可识别的视频信息，请更新并重新加载 TabKeep 扩展。"}
+    url = f"https://www.douyin.com/video/{video_id}"
+    comments = _douyin_visible_comments(video_id, url, rows)
+    if not comments:
+        return empty
+    item = {
+        "key": _result_key("douyin", url, video_id), "url": url,
+        "provider": "douyin", "providerTitle": PROVIDER_TITLES["douyin"],
+        "title": _douyin_visible_text(response.get("title"), 500) or "抖音视频",
+        "author": _douyin_visible_text(response.get("author"), 100) or None,
+    }
+    label = "当前视频" if source == "video" else "搜索页中的视频"
+    return {"state": "success", "source": source, "item": item, "comments": comments,
+            "message": f"已从{label}读取 {len(comments)} 条可见评论。"}
+
+
+async def retry_topic_comments(task_id: str, provider: str, keys: list[str] | None) -> None:
+    if provider == "douyin":
+        await video_comment_jobs.retry(
+            task_id, provider, collect_topic_comments, keys=keys, client=_douyin_comment_client(),
+        )
+    elif keys is not None:
+        raise ValueError("仅支持选择已读取的抖音视频。")
+    else:
+        await video_comment_jobs.retry(task_id, provider, collect_topic_comments)
+
+
+async def collect_topic_comments(
+    provider: str, video_item: dict[str, Any], authenticated: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """初次采集沿用搜索授权，手动补采重新核验当前平台偏好和连接。"""
+    if provider == "bilibili" and time.monotonic() < browser_sessions.bilibili_comments_resume_at:
+        raise VideoCommentCollectionError("limited", "B 站暂时限制了评论读取。", True, "BILIBILI_COOLDOWN")
+    try:
+        return await _read_video_comments(provider, video_item, authenticated)
+    except VideoCommentCollectionError as exc:
+        if provider == "bilibili" and exc.state == "limited":
+            browser_sessions.bilibili_comments_resume_at = time.monotonic() + 300
+        raise
+
+
+async def _read_video_comments(
+    provider: str, video_item: dict[str, Any], authenticated: set[str] | None,
+) -> list[dict[str, Any]]:
+    if provider == "tieba":
+        from services.news.tieba import thread_comments
+        return await thread_comments(video_item.get("url") or "")
+    if provider == "douyin":
+        client = _douyin_comment_client()
+        if (authenticated is not None and provider not in authenticated) or not client:
+            raise VideoCommentCollectionError("login_required", "请连接抖音并启用账号搜索。", True)
+        if video_item.get("boundClient", client) != client:
+            raise VideoCommentCollectionError("login_required", "请连接读取该页面时的抖音账号。", True)
+        return await topic_extension.comments(client, provider, video_item)
+    use_authenticated = (
+        (authenticated is None or provider in authenticated)
+        and storage.get_news_search_preferences().get(provider, False)
+        and browser_sessions._is_connected(provider)
+    )
+    if provider == "zhihu":
+        if not use_authenticated:
+            raise VideoCommentCollectionError("login_required", "请连接知乎并启用账号搜索。", True)
+        return await topic_extension.zhihu_comments(browser_sessions._extension_client(provider), video_item)
+    if use_authenticated:
+        if provider == "weibo":
+            try:
+                context, _ = await browser_sessions.authenticated_page(provider)
+            except _LoginExpired as exc:
+                raise VideoCommentCollectionError(
+                    "login_required", "微博登录已失效，请重新扫码登录。", True,
+                ) from exc
+            return await weibo_search.comments(context, video_item)
+        if provider == "bilibili":
             return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
-        if provider == "zhihu":
-            if not use_authenticated:
-                raise VideoCommentCollectionError("login_required", "请连接知乎并启用账号搜索。", True)
-            return await topic_extension.zhihu_comments(browser_sessions._extension_client(provider), video_item)
-        if use_authenticated:
-            if provider == "weibo":
-                try:
-                    context, _ = await browser_sessions.authenticated_page(provider)
-                except _LoginExpired as exc:
-                    raise VideoCommentCollectionError(
-                        "login_required", "微博登录已失效，请重新扫码登录。", True,
-                    ) from exc
-                return await weibo_search.comments(context, video_item)
-            if provider == "bilibili":
-                return await topic_extension.comments(browser_sessions._extension_client(provider), provider, video_item)
+    with browser_sessions.anonymous_use():
         browser = await browser_sessions._ensure_browser()
         context = await browser.new_context()
         try:
@@ -1704,21 +2038,6 @@ async def search_topics(
             return await video_topic_search.collect_video_comments(provider, video_item, context)
         finally:
             await context.close()
-
-    comment_task_id = await video_comment_jobs.create(
-        deduplicated,
-        collect_video_comments,
-        request_id=request_id,
-    )
-    return {
-        "requestId": request_id,
-        "query": clean_query,
-        "items": deduplicated,
-        "states": states,
-        "nextCursor": next_cursor,
-        "localTotal": total,
-        "commentTaskId": comment_task_id,
-    }
 
 
 async def close() -> None:

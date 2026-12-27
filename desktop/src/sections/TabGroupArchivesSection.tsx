@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
+import { pollWhileVisible } from "../lib/visiblePolling"
 import { Archive, CircleHelp, ExternalLink, Monitor, RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 
 import {
@@ -45,28 +46,30 @@ export function TabGroupArchivesSection() {
   const [deleteCandidate, setDeleteCandidate] = useState<TabGroupArchive | null>(null)
   const [status, setStatus] = useState("")
   const [error, setError] = useState("")
-
-  const refresh = useCallback(async (showLoading = false) => {
-    if (showLoading) setLoading(true)
-    setRefreshing(true)
-    try {
-      const result = await listTabGroupArchives()
-      setArchives(result.items)
-      setBrowsers(result.browsers ?? [])
-      setError("")
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
+  const [pollError, setPollError] = useState("")
+  const [refreshKey, setRefreshKey] = useState(0)
 
   useEffect(() => {
-    void refresh(true)
-    const timer = window.setInterval(() => void refresh(), 3000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    // 归档操作完成后立即读新快照。旧请求即使晚返回也不能恢复已删除的分组。
+    if (busyId) return
+    return pollWhileVisible(3000, async current => {
+      setRefreshing(true)
+      try {
+        const result = await listTabGroupArchives()
+        if (!current()) return
+        setArchives(result.items)
+        setBrowsers(result.browsers ?? [])
+        setPollError("")
+      } catch (err) {
+        if (current()) setPollError(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (current()) {
+          setLoading(false)
+          setRefreshing(false)
+        }
+      }
+    })
+  }, [busyId, refreshKey])
 
   const restore = async (archive: TabGroupArchive, target: TabGroupRestoreTarget) => {
     setBusyId(archive.id)
@@ -84,7 +87,6 @@ export function TabGroupArchivesSection() {
       } else {
         setStatus(`“${archive.title}”的恢复仍在等待浏览器确认；稍后刷新可查看状态。`)
       }
-      window.setTimeout(() => void refresh(), 500)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -104,7 +106,6 @@ export function TabGroupArchivesSection() {
           ? `“${archive.title}”已收纳；归档保留，可随时恢复。`
           : `“${archive.title}”的收纳仍在等待浏览器确认；稍后刷新可查看状态。`,
       )
-      window.setTimeout(() => void refresh(), 500)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -119,7 +120,6 @@ export function TabGroupArchivesSection() {
     setError("")
     try {
       const result = await deleteTabGroupArchive(archive.id)
-      await refresh()
       setDeleteCandidate(null)
       setStatus(
         result.status === "queued"
@@ -140,7 +140,7 @@ export function TabGroupArchivesSection() {
   const [source, setSource] = useState("")
   const term = query.trim().toLowerCase()
   const [selected, setSelected] = useState<Record<string, string>>({})
-  const results = archives.map(group => [group, ...(group.variants ?? [])].filter(
+  const results = useMemo(() => archives.map(group => [group, ...(group.variants ?? [])].filter(
     (group) =>
       (!source || group.browser === source) &&
       (!term ||
@@ -148,7 +148,7 @@ export function TabGroupArchivesSection() {
         group.tabs.some(
           (tab) => (tab.title || "").toLowerCase().includes(term) || tab.url.toLowerCase().includes(term),
         )),
-  )).filter(group => group.length)
+  )).filter(group => group.length), [archives, source, term])
   return (
     <div className="space-y-3">
       <h1 className="sr-only">标签归档</h1>
@@ -166,7 +166,10 @@ export function TabGroupArchivesSection() {
                 { value: "chrome", label: "Chrome" },
               ]}
             />
-            <Button variant="secondary" onClick={() => void refresh()} disabled={refreshing}>
+            <Button variant="secondary" onClick={() => {
+              setError("")
+              setRefreshKey(key => key + 1)
+            }} disabled={refreshing || Boolean(busyId)}>
               <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
               刷新
             </Button>
@@ -181,7 +184,7 @@ export function TabGroupArchivesSection() {
         />
       </FilterBar>
       {status && <Notice tone="success">{status}</Notice>}
-      {error && <Notice tone="warning">{error}</Notice>}
+      {(error || pollError) && <Notice tone="warning">{error || pollError}</Notice>}
 
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
@@ -199,7 +202,7 @@ export function TabGroupArchivesSection() {
         <div className="space-y-3">
           {loading ? (
             <Skeleton label="正在读取本机归档" />
-          ) : error && !archives.length ? null : !archives.length ? (
+          ) : (error || pollError) && !archives.length ? null : !archives.length ? (
             <EmptyState title="还没有标签归档" description={emptyArchiveMessage(browsers)} />
           ) : !results.length ? (
             <EmptyState
@@ -232,7 +235,7 @@ export function TabGroupArchivesSection() {
               />}
               <ArchiveCard
                 archive={archive}
-                busy={busyId === archive.id}
+                busy={Boolean(busyId)}
                 onRestore={(target) => void restore(archive, target)}
                 onStash={() => void stash(archive)}
                 onDelete={() => setDeleteCandidate(archive)}

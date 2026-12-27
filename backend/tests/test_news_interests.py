@@ -32,6 +32,32 @@ class NewsInterestTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.workspace.teardown()
 
+    def test_migration_only_creates_missing_subscription_events(self) -> None:
+        stamp = "2026-10-16T00:00:00Z"
+        for source in ["existing", "missing"]:
+            db.create_source(source, f"https://{source}.example.test/rss", source, stamp)
+        with db.connect() as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_interest_subscription_source")
+            conn.executemany(
+                """INSERT INTO interest_events
+                    (id, origin, event_type, occurred_at, source_id, created_at)
+                    VALUES (?, 'subscription', ?, ?, ?, ?)""",
+                [("old", "subscription_added", stamp, "existing", stamp),
+                 ("other", "reader_select", stamp, "missing", stamp)],
+            )
+        db.init_db()
+        db.init_db()
+        with db.connect() as conn:
+            rows = conn.execute("""
+                SELECT source_id, id, dedupe_key, occurred_at FROM interest_events
+                WHERE event_type='subscription_added' ORDER BY source_id
+            """).fetchall()
+            indexes = {row["name"] for row in conn.execute("PRAGMA index_list(interest_events)")}
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(tuple(rows[0]), ("existing", "old", None, stamp))
+        self.assertEqual(tuple(rows[1])[2:], ("migration:subscription:missing", stamp))
+        self.assertIn("idx_interest_subscription_source", indexes)
+
     def test_outcome_attribution_and_privacy(self):
         from services.news import outcomes
         _, item = self.create_item("Rust 代码优化", "https://example.test/post")

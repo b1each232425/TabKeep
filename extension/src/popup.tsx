@@ -8,6 +8,7 @@ import { originalTab } from "./services/restore"
 //   4. DocTree 递归子组件
 
 import {
+  FolderTree,
   Search,
   ChevronDown,
   ChevronRight,
@@ -19,11 +20,17 @@ import {
 import { useEffect, useRef, useState } from "react"
 
 import { Button } from "./components/ui/button"
+import { WorkspaceMenu } from "./components/WorkspaceMenu"
 import {
   apiFetch,
   saveNote,
   saveMessage,
 } from "./config/api"
+import {
+  dismissDouyinAccessPrompt,
+  needsDouyinAccessPrompt,
+  requestDouyinAccess
+} from "./services/douyinPermission"
 import {
   FLOATING_SAVE_REQUEST_KEY,
   type FloatingSaveRequest
@@ -54,6 +61,49 @@ type Pending = {
 // ─────────────────────────────────────────────────────────────
 // 2. IndexPopup 主组件
 // ─────────────────────────────────────────────────────────────
+function DouyinAccessPrompt() {
+  const [status, setStatus] = useState<"hidden" | "ready" | "requesting" | "denied">("hidden")
+
+  useEffect(() => {
+    let cancelled = false
+    void needsDouyinAccessPrompt().then(needed => {
+      if (!cancelled && needed) setStatus("ready")
+    }).catch(() => {
+      // 无法确认是否缺少权限时，不主动显示授权入口。
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  if (status === "hidden") return null
+  const busy = status === "requesting"
+  const allow = async () => {
+    setStatus("requesting")
+    try {
+      setStatus(await requestDouyinAccess() ? "hidden" : "denied")
+    } catch {
+      setStatus("denied")
+    }
+  }
+
+  return (
+    <div className="mx-4 mb-3 rounded-md bg-blue-50 p-3 text-xs leading-5">
+      <p role="status">{status === "denied"
+        ? "尚未授权。请在浏览器的「管理扩展」中打开 TabKeep 详情，在「站点访问权限」中允许访问 www.douyin.com。"
+        : "搜索抖音和读取评论需要访问 www.douyin.com。允许后请返回话题搜索重试。"}
+      </p>
+      <div className="mt-2 flex items-center gap-2">
+        <Button size="sm" disabled={busy} onClick={allow}>
+          {busy ? "等待授权…" : "允许访问抖音"}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+          setStatus("hidden")
+          void dismissDouyinAccessPrompt()
+        }}>关闭提示</Button>
+      </div>
+    </div>
+  )
+}
+
 function IndexPopup() {
   // 状态
   const [tabs, setTabs] = useState<TabData[]>([])
@@ -185,11 +235,11 @@ function IndexPopup() {
           content = res.content
         } else {
           extractError = res?.error ?? "提取失败"
-          console.warn(`[TabKeep] 提取失败: ${extractError}`)
+          console.warn("[TabKeep] 提取失败")
         }
       } catch (e) {
         extractError = `消息到 background 失败: ${String(e)}(可能扩展需要重新加载)`
-        console.warn(`[TabKeep] ${extractError}`)
+        console.warn("[TabKeep] 无法发送提取请求")
       }
     }
 
@@ -231,8 +281,8 @@ function IndexPopup() {
           return
         }
         void handleSaveRef.current(request.tab, request.mode, true)
-      } catch (error) {
-        console.warn("[TabKeep] 读取页面收藏请求失败:", error)
+      } catch {
+        console.warn("[TabKeep] 读取页面收藏请求失败")
       } finally {
         consuming = false
       }
@@ -282,7 +332,19 @@ function IndexPopup() {
       <header className="flex items-center gap-2 px-4 py-3">
         <h3 className="text-base font-semibold">TabKeep</h3>
         {!loading && <span className="text-xs text-slate-500">{tabs.length} 个标签页</span>}
+        <Button asChild variant="outline" size="sm" className="ml-auto gap-1.5">
+          <a href={chrome.runtime.getURL("tabs/bookmarks.html")} target="_blank" rel="noreferrer">
+            <FolderTree size={15} aria-hidden="true" />整理收藏夹
+          </a>
+        </Button>
       </header>
+      <DouyinAccessPrompt />
+      {backendReady && <WorkspaceMenu onSwitched={async () => {
+        const open = await readOpenTabs()
+        setTabs(open)
+        const ids = new Set(open.map(tab => tab.id))
+        setLaterIds(selected => selected.filter(id => ids.has(id)))
+      }} />}
       {backendReady && needHistory && <div className="mb-2 flex items-center gap-2 rounded-md bg-blue-50 p-2 text-xs">
         <Button size="sm" onClick={async () => {
           if (await chrome.permissions.request({ permissions: ["history"] })) {

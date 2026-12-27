@@ -1,6 +1,15 @@
+const EDGE_ID: &str = "fenaegemljekolljlbldjflpnmafmijh";
+
 pub fn edge_id() -> Option<&'static str> {
-    if cfg!(debug_assertions) {
-        return None;
+    (!cfg!(debug_assertions)).then_some(EDGE_ID)
+}
+
+#[tauri::command]
+pub fn open_edge_store() -> Result<(), String> {
+    let url = format!("https://microsoftedge.microsoft.com/addons/detail/{EDGE_ID}");
+    #[cfg(windows)]
+    if super::open_target_with_system(&format!("microsoft-edge:{url}")).is_ok() {
+        return Ok(());
     }
-    option_env!("TABKEEP_EDGE_EXTENSION_ID").filter(|id| !id.is_empty())
+    super::open_target_with_system(&url)
 }

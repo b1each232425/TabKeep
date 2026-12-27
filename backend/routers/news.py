@@ -3,22 +3,43 @@
 import asyncio
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 
+from routers import news_article_tools, news_chart_trends, news_review, news_tracking_rules
 from schemas.connections import BackgroundPolicy, NewsBackgroundStatus
 from schemas.news import (
     DailyBrief,
     DailyEdition,
     DailySchedule,
+    DouyinPageCommentsRequest,
+    DouyinPageCommentsResponse,
     MonitorRecheckRequest,
     MonitorRecheckResponse,
     NewsItem,
+    NewsItemListQuery,
     NewsItemListResponse,
+    NewsItemProcessingRequest,
+    NewsItemProcessingUpdate,
+    NewsItemSearchRequest,
+    NewsMarkReadRequest,
+    NewsMarkReadResponse,
+    NewsMarkReadUndoRequest,
+    NewsMarkReadUndoResponse,
+    NewsReaderPreferences,
+    NewsReadingProgressRequest,
+    NewsReadingProgressResponse,
+    NewsResumeResponse,
+    NewsShelfArticleRequest,
+    NewsShelfEntry,
+    NewsScheduleRequest,
+    NewsScheduleResponse,
+    NewsSourceBatch,
+    NewsSourceType,
     NewsReadingHistoryItem,
     NewsReadingHistoryResponse,
     NewsBrowserSessionExchangeRequest,
@@ -76,6 +97,7 @@ from schemas.news import (
     TopicSearchPreferencesResponse,
     TopicSearchRequest,
     TopicSearchResponse,
+    TopicSearchCommentRetryRequest,
     TopicSearchCommentTaskResponse,
 )
 from services import storage
@@ -87,6 +109,10 @@ from services.news import automation, clusters, daily, daily_archive, monitors, 
 from services.news import board_store, topic_insights
 
 router = APIRouter(prefix="/news", tags=["资讯"])
+router.include_router(news_article_tools.router)
+router.include_router(news_chart_trends.router)
+router.include_router(news_review.router)
+router.include_router(news_tracking_rules.router)
 
 
 @router.post("/topic-analysis", dependencies=[Depends(require_news_access)])
@@ -147,6 +173,7 @@ def _timestamp() -> str:
 
 def _source_model(row: dict[str, object]) -> NewsSource:
     source_type = str(row.get("source_type") or "rss")
+    next_retry, next_refresh = collector.next_failed_check(row)
     xiaoheihe_section = None
     xiaoheihe_platform = None
     xiaoheihe_topic_id = None
@@ -170,11 +197,16 @@ def _source_model(row: dict[str, object]) -> NewsSource:
         xiaoheihePlatform=xiaoheihe_platform,
         xiaoheiheTopicId=xiaoheihe_topic_id,
         isActive=bool(row["is_active"]),
+        refreshPaused=bool(row.get("refresh_paused")),
+        refreshMinutes=int(row.get("refresh_minutes") or 0),
         createdAt=str(row["created_at"]),
         lastCheckedAt=str(row["last_checked_at"]) if row.get("last_checked_at") else None,
+        nextRetryAt=next_retry,
+        nextRefreshAt=next_refresh,
         lastSuccessAt=str(row["last_success_at"]) if row.get("last_success_at") else None,
         lastError=str(row["last_error"]) if row.get("last_error") else None,
         itemCount=int(row.get("item_count") or 0),
+        unreadCount=int(row.get("unread_count") or 0),
     )
 
 
@@ -434,9 +466,11 @@ def update_news_background(
     summary="列出资讯订阅源",
 )
 def list_sources() -> NewsSourceListResponse:
+    sources, total, total_unread = db.source_overview()
     return NewsSourceListResponse(
-        items=[_source_model(row) for row in db.list_sources()],
-        totalItemCount=db.count_items(),
+        items=[_source_model(row) for row in sources],
+        totalItemCount=total,
+        unreadCount=total_unread,
     )
 
 
@@ -1242,9 +1276,11 @@ def clear_interest_data(response: Response) -> InterestDataClearResponse:
     dependencies=[Depends(require_news_access)],
     summary="读取本地缓存的资讯图片",
 )
-def get_asset(file_name: str) -> FileResponse:
+async def get_asset(file_name: str) -> FileResponse:
     """只提供资讯缓存目录中的受限图片资源。"""
-    path = images.asset_file(file_name)
+    path = await asyncio.to_thread(images.accessed_asset, file_name)
+    if path is None:
+        path = await images.restore_asset(file_name)
     if path is None:
         raise HTTPException(status_code=404, detail="资讯图片不存在")
     return FileResponse(
@@ -1391,12 +1427,33 @@ async def refresh_source(source_id: str) -> NewsSourceMutationResponse:
 async def refresh_all_sources(
     source_types: list[Literal["github", "civitai", "huggingface", "steam"]] | None = Query(default=None, alias="sourceType"),
 ) -> NewsRefreshAllResponse:
+    return await _refresh_subscriptions(set(source_types) if source_types is not None else None)
+
+
+@router.post("/sources/schedule", dependencies=[Depends(require_news_access)])
+def schedule_sources(body: NewsScheduleRequest) -> NewsScheduleResponse:
+    try:
+        return NewsScheduleResponse(updated=db.update_source_schedule(body.sourceIds, body.paused, body.minutes))
+    except ValueError as error:
+        raise HTTPException(409, detail=str(error)) from error
+
+
+@router.post("/sources/retry", dependencies=[Depends(require_news_access)])
+async def retry_sources(body: NewsSourceBatch) -> NewsRefreshAllResponse:
+    return await _refresh_subscriptions(failed_ids=set(body.sourceIds))
+
+
+async def _refresh_subscriptions(
+    selected_types: set[str] | None = None, failed_ids: set[str] | None = None,
+) -> NewsRefreshAllResponse:
     sources = await asyncio.to_thread(db.list_sources)
-    selected_types = set(source_types) if source_types is not None else None
     source_ids = [
         str(row["id"])
         for row in sources
-        if bool(row["is_active"])
+        if bool(row["is_active"]) and not row.get("refresh_paused")
+        and (failed_ids is None or (
+            str(row["id"]) in failed_ids and row.get("last_error") and row["source_type"] != "web_monitor"
+        ))
         and (selected_types is None or str(row.get("source_type") or "rss") in selected_types)
     ]
     results = await collector.refresh_sources(source_ids)
@@ -1441,8 +1498,21 @@ def save_chart_item(platform: str, item_id: str):
 
 
 @router.get("/shelf/{kind}", dependencies=[Depends(require_news_access)])
-def news_shelf(kind: Literal["later", "favorites"]):
-    return board_store.shelf(kind)
+def news_shelf(kind: Literal["later", "favorites"], response: Response) -> list[NewsShelfEntry]:
+    _no_store(response)
+    rows = board_store.shelf(kind)
+    urls = db.shelf_content_urls([row["url"] for row in rows])
+    return [NewsShelfEntry(**row, hasContent=row["url"] in urls) for row in rows]
+
+
+@router.post("/shelf/article", dependencies=[Depends(require_news_access)])
+def shelf_article(body: NewsShelfArticleRequest, response: Response) -> NewsResumeResponse:
+    """仅回读已加入相应清单的本地正文，不请求外部地址。"""
+    _no_store(response)
+    if not any(row["url"] == body.url for row in board_store.shelf(body.kind)):
+        return NewsResumeResponse(item=None)
+    rows, _, _ = db.list_item_page(None, 1, 0, shelf_url=body.url)
+    return NewsResumeResponse(item=_item_model(rows[0]) if rows else None)
 
 
 @router.post("/shelf/{kind}", dependencies=[Depends(require_news_access)])
@@ -1456,101 +1526,196 @@ def remove_from_news_shelf(kind: Literal["later", "favorites"], url: str = Body(
     return board_store.remove(kind, url)
 
 
+@router.get("/daily/item/{item_id}", dependencies=[Depends(require_news_access)])
+def daily_article(item_id: str, response: Response) -> NewsResumeResponse:
+    _no_store(response)
+    rows, _, _ = db.list_item_page(None, 1, 0, item_id=item_id)
+    return NewsResumeResponse(item=_item_model(rows[0]) if rows else None)
+
+
+def _enrichment_fields(row: dict[str, object], *, polling: bool = False) -> dict[str, object]:
+    status = row.get("agent_status")
+    if status not in {"pending", "waiting_model", "processing", "retry", "completed", "failed", "superseded", "skipped"}:
+        status = None
+    fields = {"id": str(row["id"]), "agentStatus": status}
+    if polling and status != "completed":
+        return fields
+    highlights = row.get("agent_highlights")
+    return {
+        **fields,
+        "translatedTitle": row.get("translated_title") or None,
+        "translatedContent": row.get("translated_content"),
+        "agentSummary": row.get("agent_summary") or None,
+        "agentHighlights": [str(value) for value in highlights] if isinstance(highlights, list) else [],
+    }
+
+
+def _item_model(row: dict[str, object]) -> NewsItem:
+    return NewsItem(
+        **_enrichment_fields(row),
+        isRead=bool(row.get("is_read")),
+        readingProgress=float(row.get("reading_progress") or 0),
+        sourceId=str(row["source_id"]),
+        sourceType=row.get("source_type"),
+        sourceTitle=str(row["source_title"]),
+        title=str(row["title"]),
+        url=str(row["url"]) if row.get("url") else None,
+        content=str(row["content"]),
+        imageUrl=images.asset_url(str(row["image_asset"])) if row.get("image_asset") else None,
+        sourceIconUrl=(
+            images.asset_url(str(row["source_icon_asset"]))
+            if row.get("source_icon_asset")
+            else None
+        ),
+        author=str(row["author"]) if row.get("author") else None,
+        publishedAt=str(row["published_at"]) if row.get("published_at") else None,
+        fetchedAt=str(row["fetched_at"]),
+        isHistorical=bool(row.get("is_historical")),
+        recommendationReason=(
+            str(row["recommendation_reason"])
+            if row.get("recommendation_reason")
+            else None
+        ),
+        recommendationTopic=row.get("recommendation_topic"),
+        relatedSources=row.get("related_sources", []),
+        githubActivityDay=(
+            str(row["github_activity_day"]) if row.get("github_activity_day") else None
+        ),
+        githubActivityRepositoryDigest=bool(row.get("github_activity_repository_digest")),
+        githubActivityEventCount=int(row.get("github_activity_event_count") or 0),
+        userFeedback=(
+            str(row["user_feedback"])
+            if row.get("user_feedback") in {"like", "not_interested"}
+            else None
+        ),
+    )
+
+
+def _item_filter(query: str, date_from: date | None, date_to: date | None) -> db.ItemFilter:
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+    return db.ItemFilter(query.strip(), date_from, date_to)
+
+
+@router.post("/mark-read", dependencies=[Depends(require_news_access)])
+def mark_read(body: NewsMarkReadRequest, response: Response) -> NewsMarkReadResponse:
+    _no_store(response)
+    filters = _item_filter(body.q, body.dateFrom, body.dateTo)
+    marked, token = db.mark_items_read(body.sourceId, body.sourceTypes, body.monitorScope, filters)
+    return NewsMarkReadResponse(
+        markedCount=marked, undoToken=token, undoSeconds=db.MARK_READ_UNDO_SECONDS if token else 0,
+    )
+
+
+@router.post("/mark-read/undo", dependencies=[Depends(require_news_access)])
+def undo_mark_read(body: NewsMarkReadUndoRequest, response: Response) -> NewsMarkReadUndoResponse:
+    _no_store(response)
+    count = db.undo_mark_read(body.undoToken)
+    if count is None:
+        raise HTTPException(409, "该操作已撤销或已超过撤销时间")
+    return NewsMarkReadUndoResponse(restoredCount=count)
+
+
+@router.get("/reader-preferences", dependencies=[Depends(require_news_access)])
+def reader_preferences(response: Response) -> NewsReaderPreferences:
+    _no_store(response)
+    return NewsReaderPreferences(**storage.get_news_reader_preferences())
+
+
+@router.put("/reader-preferences", dependencies=[Depends(require_news_access)])
+def save_reader_preferences(body: NewsReaderPreferences, response: Response) -> NewsReaderPreferences:
+    _no_store(response)
+    storage.save_news_reader_preferences(body.model_dump())
+    return body
+
+
+@router.put("/reading-progress/{item_id}", dependencies=[Depends(require_news_access)])
+def save_reading_progress(
+    item_id: str, body: NewsReadingProgressRequest, response: Response,
+) -> NewsReadingProgressResponse:
+    _no_store(response)
+    is_read = db.save_reading_progress(item_id, body.progress, body.markRead)
+    if is_read is None:
+        raise HTTPException(status_code=404, detail="资讯不存在或已删除")
+    return NewsReadingProgressResponse(isRead=is_read, readingProgress=body.progress)
+
+
+@router.get("/reading-progress", dependencies=[Depends(require_news_access)])
+def resume_reading(response: Response) -> NewsResumeResponse:
+    _no_store(response)
+    rows, _, _ = db.list_item_page(None, 1, 0, resume=True)
+    return NewsResumeResponse(item=_item_model(rows[0]) if rows else None)
+
+
 @router.get(
     "/items",
     response_model=NewsItemListResponse,
     dependencies=[Depends(require_news_access)],
     summary="读取已采集的资讯条目",
 )
-async def list_items(
-    source_id: str | None = Query(default=None, alias="sourceId"),
-    source_types: list[Literal["rss", "tieba", "xiaoheihe", "nga", "steam_forum", "coolapk", "github", "civitai", "huggingface", "steam", "web_monitor"]] | None = Query(
-        default=None,
-        alias="sourceType",
-    ),
-    view: str = Query(default="latest", pattern="^(latest|recommended)$"),
-    snapshot: str | None = Query(default=None, max_length=64),
-    limit: int = Query(default=50, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
-    monitor_scope: Literal["current", "stopped"] | None = Query(default=None, alias="monitorScope"),
+async def read_items(options: Annotated[NewsItemListQuery, Query()], response: Response) -> NewsItemListResponse:
+    _no_store(response)
+    return await list_items(**options.model_dump())
+
+
+@router.post("/items/processing", dependencies=[Depends(require_news_access)], response_model_exclude_unset=True)
+def item_processing(body: NewsItemProcessingRequest, response: Response) -> list[NewsItemProcessingUpdate]:
+    """按条目返回摘要状态和刚完成的内容，不改变列表顺序或阅读状态。"""
+    _no_store(response)
+    updates = []
+    for row in db.item_processing_updates(body.ids):
+        fields = _enrichment_fields(row, polling=True)
+        if row.get("fetched_at") is not None:
+            fields.update(content=row["content"], fetchedAt=row["fetched_at"])
+        updates.append(NewsItemProcessingUpdate(**fields))
+    return updates
+
+
+@router.post("/items/search", dependencies=[Depends(require_news_access)])
+async def search_reader_items(
+    options: Annotated[NewsItemListQuery, Query()], body: NewsItemSearchRequest, response: Response,
 ) -> NewsItemListResponse:
+    """将检索词放在请求体中，避免把用户输入写入服务访问日志。"""
+    _no_store(response)
+    return await list_items(**options.model_dump(), query=body.q)
+
+
+async def list_items(
+    source_id: str | None = None,
+    source_types: list[NewsSourceType] | None = None,
+    view: Literal["latest", "recommended"] = "latest",
+    snapshot: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    monitor_scope: Literal["current", "stopped"] | None = None,
+    unread_only: bool = False,
+    read_only: bool = False,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    query: str = "",
+) -> NewsItemListResponse:
+    if read_only and unread_only:
+        raise HTTPException(422, "不能同时只看已读和只看未读")
+    filters = _item_filter(query, date_from, date_to)
     selected_source_types = list(dict.fromkeys(source_types or [])) or None
     if view == "recommended":
         result = await interest.recommended_items(
-            source_id, limit, offset, selected_source_types, snapshot
+            source_id, limit, offset, selected_source_types, snapshot,
+            unread_only=unread_only, read_only=read_only, filters=filters,
         )
         rows = result["items"]
         total = int(result["total"])
+        unread_count = int(result["unread_count"])
         recommendation_state = str(result["recommendation_state"])
     else:
-        rows, total = db.list_items(
-            source_id, limit, offset, source_types=selected_source_types,
-            monitor_scope=monitor_scope if isinstance(monitor_scope, str) else None,
+        rows, total, unread_count = await asyncio.to_thread(
+            db.list_item_page, source_id, limit, offset, source_types=selected_source_types,
+            unread_only=unread_only, read_only=read_only, filters=filters, monitor_scope=monitor_scope,
         )
         recommendation_state = "not_applicable"
-    items = [
-        NewsItem(
-            id=str(row["id"]),
-            sourceId=str(row["source_id"]),
-            sourceType=row.get("source_type"),
-            sourceTitle=str(row["source_title"]),
-            title=str(row["title"]),
-            translatedTitle=(
-                str(row["translated_title"]) if row.get("translated_title") else None
-            ),
-            agentSummary=(
-                str(row["agent_summary"]) if row.get("agent_summary") else None
-            ),
-            agentHighlights=(
-                [str(value) for value in row.get("agent_highlights", [])]
-                if isinstance(row.get("agent_highlights"), list)
-                else []
-            ),
-            agentStatus=(
-                str(row["agent_status"])
-                if row.get("agent_status") in {
-                    "pending", "waiting_model", "processing", "retry", "completed",
-                    "failed", "superseded", "skipped",
-                }
-                else None
-            ),
-            url=str(row["url"]) if row.get("url") else None,
-            content=str(row["content"]),
-            translatedContent=(
-                str(row["translated_content"]) if row.get("translated_content") is not None else None
-            ),
-            imageUrl=images.asset_url(str(row["image_asset"])) if row.get("image_asset") else None,
-            sourceIconUrl=(
-                images.asset_url(str(row["source_icon_asset"]))
-                if row.get("source_icon_asset")
-                else None
-            ),
-            author=str(row["author"]) if row.get("author") else None,
-            publishedAt=str(row["published_at"]) if row.get("published_at") else None,
-            fetchedAt=str(row["fetched_at"]),
-            isHistorical=bool(row.get("is_historical")),
-            recommendationReason=(
-                str(row["recommendation_reason"])
-                if row.get("recommendation_reason")
-                else None
-            ),
-            recommendationTopic=row.get("recommendation_topic"),
-            relatedSources=row.get("related_sources", []),
-            githubActivityDay=(
-                str(row["github_activity_day"]) if row.get("github_activity_day") else None
-            ),
-            githubActivityRepositoryDigest=bool(row.get("github_activity_repository_digest")),
-            githubActivityEventCount=int(row.get("github_activity_event_count") or 0),
-            userFeedback=(
-                str(row["user_feedback"])
-                if row.get("user_feedback") in {"like", "not_interested"}
-                else None
-            ),
-        )
-        for row in rows
-    ]
     return NewsItemListResponse(
-        items=items,
+        items=[_item_model(row) for row in rows],
+        unreadCount=unread_count,
         total=total,
         limit=limit,
         offset=offset,
@@ -1575,55 +1740,7 @@ def list_reading_history(
     rows, total = db.list_reading_history(limit, offset)
     items = [
         NewsReadingHistoryItem(
-            id=str(row["id"]),
-            sourceId=str(row["source_id"]),
-            sourceType=row.get("source_type"),
-            sourceTitle=str(row["source_title"]),
-            title=str(row["title"]),
-            translatedTitle=(
-                str(row["translated_title"]) if row.get("translated_title") else None
-            ),
-            agentSummary=(
-                str(row["agent_summary"]) if row.get("agent_summary") else None
-            ),
-            agentHighlights=(
-                [str(value) for value in row.get("agent_highlights", [])]
-                if isinstance(row.get("agent_highlights"), list)
-                else []
-            ),
-            agentStatus=(
-                str(row["agent_status"])
-                if row.get("agent_status") in {
-                    "pending", "waiting_model", "processing", "retry", "completed",
-                    "failed", "superseded", "skipped",
-                }
-                else None
-            ),
-            url=str(row["url"]) if row.get("url") else None,
-            content=str(row["content"]),
-            translatedContent=(
-                str(row["translated_content"]) if row.get("translated_content") is not None else None
-            ),
-            imageUrl=images.asset_url(str(row["image_asset"])) if row.get("image_asset") else None,
-            sourceIconUrl=(
-                images.asset_url(str(row["source_icon_asset"]))
-                if row.get("source_icon_asset")
-                else None
-            ),
-            author=str(row["author"]) if row.get("author") else None,
-            publishedAt=str(row["published_at"]) if row.get("published_at") else None,
-            fetchedAt=str(row["fetched_at"]),
-            isHistorical=bool(row.get("is_historical")),
-            githubActivityDay=(
-                str(row["github_activity_day"]) if row.get("github_activity_day") else None
-            ),
-            githubActivityRepositoryDigest=bool(row.get("github_activity_repository_digest")),
-            githubActivityEventCount=int(row.get("github_activity_event_count") or 0),
-            userFeedback=(
-                str(row["user_feedback"])
-                if row.get("user_feedback") in {"like", "not_interested"}
-                else None
-            ),
+            **_item_model(row).model_dump(),
             lastOpenedAt=str(row["last_opened_at"]),
             openCount=int(row["open_count"]),
         )
@@ -1646,10 +1763,24 @@ async def search_topic(request: TopicSearchRequest, response: Response) -> Topic
             providers=request.providers,
             time_range=request.timeRange,
             cursor_value=request.cursor,
+            **({"douyin_existing_page": True} if request.douyinExistingPage else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return TopicSearchResponse(**result)
+
+
+@router.post(
+    "/topic-search/douyin-page-comments",
+    response_model=DouyinPageCommentsResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="读取已打开的抖音视频页面中可见的评论",
+)
+async def read_douyin_page_comments(
+    request: DouyinPageCommentsRequest, response: Response,
+) -> DouyinPageCommentsResponse:
+    _no_store(response)
+    return DouyinPageCommentsResponse(**await topic_search.read_douyin_page_comments(request.query))
 
 
 @router.get(
@@ -1668,6 +1799,22 @@ async def get_topic_search_comments(task_id: str, response: Response) -> TopicSe
     if snapshot.get("state") == "expired":
         raise HTTPException(status_code=410, detail="评论采集任务已过期")
     return TopicSearchCommentTaskResponse(**snapshot)
+
+
+@router.post(
+    "/topic-search/comments/{task_id}/retry",
+    response_model=TopicSearchCommentTaskResponse,
+    dependencies=[Depends(require_news_access)],
+    summary="采集已选抖音视频的评论或补采指定平台未完成的评论",
+)
+async def retry_topic_comments(
+    task_id: str, provider: str, response: Response, request: TopicSearchCommentRetryRequest | None = None,
+) -> TopicSearchCommentTaskResponse:
+    try:
+        await topic_search.retry_topic_comments(task_id, provider, request.keys if request else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await get_topic_search_comments(task_id, response)
 
 
 @router.get(

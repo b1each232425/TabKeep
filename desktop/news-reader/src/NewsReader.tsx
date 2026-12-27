@@ -1,6 +1,8 @@
 import { TrackingSearch, type Platform } from "./TrackingSearch"
 import { isTracked } from "./tracking"
-import { SearchBox, SegmentedControl, SelectMenu } from "../../src/components/controls"
+import { ArticleImage } from "./ArticleImage"
+import { AppearanceButton, ArticleBar, useReaderAppearance } from "./ReaderAppearance"
+import { SearchBox, SelectMenu } from "../../src/components/controls"
 import tabkeepIcon from "../../src/assets/tabkeep-icon.png"
 import { SplitPane } from "../../src/components/interaction"
 import { Skeleton } from "../../src/components/data"
@@ -8,20 +10,27 @@ import { ReaderDialog } from "./ReaderDialog"
 import { DailyBriefPanel } from "./DailyBriefPanel"
 import { NewsBoard } from "./NewsBoard"
 import { Market, SaveNews, Shelf } from "./NewsLibrary"
-import { Store, Star, Clock3, ListFilter } from "lucide-react"
+import { SourceManager } from "./SourceManager"
+import { Store, Star, Clock3, ListFilter, Settings2 } from "lucide-react"
 import { DeleteMonitorDialog, MonitorManager } from "./MonitorManager"
 import { useNewsBackground } from "./NewsBackground"
 import { MonitorDetail, ProjectDetail } from "./UpdateDetail"
 import { describeUpdate, projectName } from "./updatePresentation"
 import { useRecommendationViews } from "./useRecommendationViews"
+import { ArticleTools } from "./ArticleTools"
+import { ArticleBody, SourceFailures, useReadingPosition } from "./Reading"
 import { useArticleReading } from "./useArticleReading"
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { FeedSearch, useFeedFilters, useFeedKeys } from "./FeedTools"
+import { TrackingRules } from "./TrackingRules"
 import { useFeedCache } from "./useFeedCache"
+import { useItemProcessing } from "./useItemProcessing"
 import {
   AlertCircle,
   ArrowUpRight,
   CalendarDays,
   LayoutDashboard,
+  Keyboard,
   Check,
   ChevronDown,
   ChevronRight,
@@ -30,7 +39,6 @@ import {
   Boxes,
   GitBranch,
   History as HistoryIcon,
-  ImageOff,
   LoaderCircle,
   MonitorCheck,
   Newspaper,
@@ -46,7 +54,7 @@ import {
   X,
 } from "lucide-react"
 
-import type { GitHubActivityEvent, NewsItem, NewsItemListResponse, NewsSource } from "../../src/types"
+import type { GitHubActivityEvent, NewsItem, NewsSource } from "../../src/types"
 import { InterestManager } from "./InterestManager"
 import { supportsRecommendations, NEWS_COLLECTION_SOURCE_TYPES, useReaderRoute, type NewsCollectionId, type FeedMode } from "./useReaderRoute"
 import { ProviderDialog } from "./ProviderDialog"
@@ -55,6 +63,8 @@ import {
   addNewsSource,
   exchangeNewsWebSession,
   listNewsItems,
+  markNewsRead,
+  undoNewsRead,
   listNewsReadingHistory,
   listNewsSources,
   NewsApiError,
@@ -65,6 +75,7 @@ import {
   listGitHubActivityEvents,
   recordArticleFeedback,
   recordOriginalOpened,
+  watchReaderSession,
 } from "./api"
 
 const PAGE_SIZE = 50
@@ -407,6 +418,7 @@ function GitHubActivityDetails({
 
 function sourceStatus(source: NewsSource): { label: string; className: string } {
   if (!source.isActive) return { label: "已停用", className: "status-muted" }
+  if (source.refreshPaused) return { label: "已暂停", className: "status-muted" }
   if (source.lastError) return { label: "采集异常", className: "status-warning" }
   if (source.lastSuccessAt) return { label: "正常", className: "status-success" }
   return { label: "等待采集", className: "status-neutral" }
@@ -437,7 +449,7 @@ function ticketFromLocation(): string | null {
 }
 
 function clearLocationTicket(): void {
-  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`)
+  window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`)
 }
 
 function FeedModeTabs<T extends string>({ mode, options, label, onChange }: {
@@ -462,17 +474,99 @@ function FeedModeTabs<T extends string>({ mode, options, label, onChange }: {
 }
 
 export function NewsReader() {
+  const [ready, setReady] = useState(false)
+  const [sessionError, setSessionError] = useState<string | null>(null)
+  const pendingTicket = useRef<string | null>(null)
+
+  useLayoutEffect(() => watchReaderSession(error => setSessionError(error.message)), [])
+
+  useLayoutEffect(() => {
+    const ticket = ticketFromLocation()
+    if (ticket) {
+      // 先清除地址栏中的一次性票据，断网和超时时也不能留在历史记录里。
+      pendingTicket.current = ticket
+      clearLocationTicket()
+    }
+    if (!pendingTicket.current) {
+      setReady(true)
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), 12000)
+    // 等本轮挂载结束再兑换，避免严格模式重复挂载时消耗两次票据。
+    queueMicrotask(async () => {
+      if (cancelled || !pendingTicket.current) return
+      const value = pendingTicket.current
+      pendingTicket.current = null
+      try {
+        const result = await exchangeNewsWebSession(value, controller.signal)
+        if (cancelled) return
+        if (!result?.ok) throw new Error()
+        setReady(true)
+      } catch (error) {
+        if (cancelled) return
+        setSessionError(error instanceof NewsApiError ? error.message : "暂时无法验证资讯会话。")
+      } finally {
+        window.clearTimeout(timeout)
+      }
+    })
+    return () => {
+      cancelled = true
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [])
+
+  // 失效后卸载整个阅读区，释放旧正文、弹窗、快捷键和轮询。
+  if (sessionError !== null) {
+    return (
+      <main className="reader-access-state" data-session-expired>
+        <div className="reader-access-icon"><AlertCircle aria-hidden="true" /></div>
+        <h1>无法连接资讯库</h1>
+        <p>{sessionError || "本机资讯会话已失效。"}</p>
+        <p>请确认 TabKeep 正在运行，然后从桌面端点击“资讯”重新打开此页面。</p>
+      </main>
+    )
+  }
+
+  return <ReaderContent ready={ready} onExpired={setSessionError} />
+}
+
+function ReaderContent({ ready, onExpired }: { ready: boolean; onExpired: (message: string) => void }) {
   const addSourceDialogRef = useRef<HTMLDialogElement>(null)
-  const [sessionState, setSessionState] = useState<"checking" | "ready" | "expired">("checking")
-  const background = useNewsBackground(sessionState === "ready")
-  const [sessionError, setSessionError] = useState("")
+  const background = useNewsBackground(ready)
   const [sources, setSources] = useState<NewsSource[]>([])
   const [allItemCount, setAllItemCount] = useState(0)
-  const [expandedContentIds, setExpandedContentIds] = useState<Set<string>>(() => new Set())
+  const [allUnread, setAllUnread] = useState<number>()
+  const appliedReads = useRef(new Set<string>())
+  const [showKeys, setShowKeys] = useState(false)
+  const [saveHint, setSaveHint] = useState("")
+  const [undo, setUndo] = useState<{ token: string; message: string; seconds: number } | null>(null)
+  const [shelfArticle, setShelfArticle] = useState<NewsItem | null>(null)
+  const [launch, setLaunch] = useState<{ query: string; analyze: boolean; id: number }>()
+  const launchId = useRef(0)
+  const [marking, setMarking] = useState(false)
   const [originalTranslationIds, setOriginalTranslationIds] = useState<Set<string>>(() => new Set())
   const { route, navigate } = useReaderRoute()
   const { collection: selectedCollectionId, source: selectedSourceId } = route
   const topicSearchOpen = route.page === "search"
+  const shelfOpen = route.page === "favorites" || route.page === "later" || route.page === "daily"
+  useEffect(() => {
+    if (!topicSearchOpen) setLaunch(undefined)
+    setShelfArticle(null)
+    setShowKeys(false)
+  }, [route.page, topicSearchOpen])
+  useEffect(() => {
+    if (!undo) return
+    const id = window.setTimeout(() => setUndo(null), undo.seconds * 1000)
+    return () => window.clearTimeout(id)
+  }, [undo])
+  useEffect(() => {
+    if (!saveHint) return
+    const id = window.setTimeout(() => setSaveHint(""), 2600)
+    return () => window.clearTimeout(id)
+  }, [saveHint])
   const dailyOpen = route.page === "daily"
   const boardOpen = route.page === "board"
   const standalone = route.page !== "feed" && route.page !== "history"
@@ -490,7 +584,8 @@ export function NewsReader() {
   const [feedUrl, setFeedUrl] = useState("")
   const [xiaoheiheSection, setXiaoheiheSection] = useState<"news" | "discount">("news")
   const [xiaoheihePlatform, setXiaoheihePlatform] = useState<"pc" | "switch" | "psn" | "xbox">("pc")
-  const [loadingMore, setLoadingMore] = useState(false)
+  const [pagingVersion, setPagingVersion] = useState<number | null>(null)
+  const loadingMore = pagingVersion !== null
   const [submitting, setSubmitting] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [refreshingTrackedAi, setRefreshingTrackedAi] = useState(false)
@@ -498,15 +593,36 @@ export function NewsReader() {
   const [feedbackPendingItemId, setFeedbackPendingItemId] = useState<string | null>(null)
   const [pageError, setPageError] = useState("")
   const [serviceDisconnected, setServiceDisconnected] = useState(false)
-  const [notice, updateNotice] = useState({ text: "", warning: false })
-  const setNotice = (text: string, warning = false) => updateNotice({ text, warning })
+  const [notice, updateNotice] = useState({ text: "", warning: false, failedIds: [] as string[] })
+  const setNotice = (text: string, warning = false, failedIds: string[] = []) => updateNotice({ text, warning, failedIds })
+  const [batch, setBatch] = useState<string[]>([])
+  function manageSources(failedIds: string[] = []) {
+    setBatch(failedIds)
+    setNotice("")
+    navigate({ page: "sources", collection: "all", source: null, mode: route.mode })
+    window.scrollTo({ top: 0 })
+  }
   const [reloadVersion, setReloadVersion] = useState(0)
   const sourceScope = JSON.stringify([route.page, selectedCollectionId, selectedSourceId])
   const [sourceSnapshot, setSourceSnapshot] = useState<{ scope: string; version: number } | null>(null)
   const sourcesReady = sourceSnapshot?.version === reloadVersion && sourceSnapshot.scope === sourceScope
-  const feedKey = selectedView + ":" + sourceScope + (monitorScope ?? "")
+  const canFilterUnread = route.page === "feed" && selectedCollectionId !== "web_monitor"
+  const search = useFeedFilters(sourceScope, canFilterUnread)
+  const { filters, q } = search
+  const unreadOnly = filters.read === "unread"
+  const readOnly = filters.read === "read"
+  const filtered = !!(q || filters.sourceId || filters.dateFrom || filters.dateTo)
+  const sourceId = selectedSourceId || filters.sourceId || undefined
+  const scope = {
+    sourceId, sourceTypes: sourceId ? undefined : NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId] ?? undefined,
+    q: q || undefined, dateFrom: filters.dateFrom || undefined, dateTo: filters.dateTo || undefined,
+  }
+  const feedKey = selectedView + ":" + JSON.stringify([sourceScope, monitorScope, q, filters])
+    + (unreadOnly ? ":unread" : "")
   const [query, setQuery] = useState("")
-  const [fontSize, setFontSize] = useState("normal")
+  const appearance = useReaderAppearance(ready)
+  const fontSize = appearance.values.size
+  const [comparison, setComparison] = useState<{ id: string; text: string } | null>(null)
   const [pendingRemoval, setPendingRemoval] = useState<NewsSource | null>(null)
   useEffect(() => setQuery(""), [feedKey])
   const cache = useFeedCache(feedKey)
@@ -544,47 +660,47 @@ export function NewsReader() {
   }, [addSourceDialogOpen])
 
   useEffect(() => {
+    if (!ready) return
     let cancelled = false
-    const ticket = ticketFromLocation()
-    if (!ticket) {
-      setSessionState("ready")
-      return () => {
-        cancelled = true
-      }
-    }
-
-    void exchangeNewsWebSession(ticket)
-      .then(() => {
-        if (cancelled) return
-        clearLocationTicket()
-        setSessionState("ready")
+    let timer: number | undefined
+    // 管理页到达计划时间后只更新来源状态，不触发采集，也不清空用户的选择。
+    async function loadSources() {
+      const response = await listNewsSources().catch((error: unknown) => {
+        if (!cancelled) handleApiError(error)
+        return null
       })
-      .catch((error: unknown) => {
-        if (cancelled) return
-        setSessionError(error instanceof Error ? error.message : String(error))
-        setSessionState("expired")
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  useEffect(() => {
-    if (sessionState !== "ready") return
-    let cancelled = false
-    // 只有切换来源或主动刷新才重新统计。普通分类的列表和侧栏并行读取。
-    listNewsSources().then(response => {
-      if (cancelled) return
+      if (cancelled || !response) return
       setSources(response.items)
       setAllItemCount(response.totalItemCount)
+      setAllUnread(response.unreadCount)
+      appliedReads.current.clear()
       setSourceSnapshot({ scope: sourceScope, version: reloadVersion })
       setServiceDisconnected(false)
-    }).catch((error: unknown) => {
-      if (cancelled) return
-      handleApiError(error)
-    })
-    return () => { cancelled = true }
-  }, [reloadVersion, sessionState, sourceScope])
+      if (route.page !== "sources") return
+      let next = Infinity
+      for (const row of response.items) {
+        const time = Date.parse(row.nextRetryAt || row.nextRefreshAt || "")
+        if (row.lastError && !row.refreshPaused && Number.isFinite(time)) next = Math.min(next, time)
+      }
+      if (Number.isFinite(next)) {
+        const delay = next - Date.now()
+        timer = window.setTimeout(checkIfVisible, delay > 0 ? delay + 1000 : 30000)
+      }
+    }
+    function checkIfVisible() {
+      if (document.hidden) {
+        document.addEventListener("visibilitychange", checkIfVisible, { once: true })
+      } else {
+        void loadSources()
+      }
+    }
+    void loadSources()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      document.removeEventListener("visibilitychange", checkIfVisible)
+    }
+  }, [reloadVersion, ready, sourceScope, route.page])
 
   useEffect(() => {
     setInterestContext(null)
@@ -601,9 +717,9 @@ export function NewsReader() {
     listVersion.current++
     setChosenItemId(null)
     setDismissed(null)
-    setLoadingMore(false)
+    setPagingVersion(null)
     setPageError("")
-    if (sessionState !== "ready" || waitForSources || standalone) return
+    if (!ready || waitForSources || standalone) return
     if (selectedSourceId) {
       if (!sourceType) {
         setNotice("该来源已不在订阅列表中，已返回所属分类。")
@@ -623,75 +739,41 @@ export function NewsReader() {
     void cache.load(() => selectedView === "history"
       ? listNewsReadingHistory({ limit: PAGE_SIZE, offset: 0 })
       : listNewsItems({
-          monitorScope,
-          sourceId: selectedSourceId,
-          sourceTypes: selectedSourceId ? undefined : NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId] ?? undefined,
-          view: selectedView, limit: PAGE_SIZE, offset: 0,
+          ...scope, monitorScope, unreadOnly, readOnly, view: selectedView, limit: PAGE_SIZE, offset: 0,
         }), selectedView === "history" || monitorCount > total)
       .catch((error: unknown) => {
         if (!cancelled) handleApiError(error)
       })
     return () => { cancelled = true }
-  }, [reloadVersion, waitForSources, sourceType, route, navigate, selectedCollectionId, selectedSourceId, selectedView, standalone, sessionState, monitorScope])
+  }, [reloadVersion, waitForSources, sourceType, route, navigate, selectedCollectionId, selectedSourceId, selectedView, standalone, ready, feedKey])
 
-  useEffect(() => {
-    if (
-      sessionState !== "ready"
-      || standalone || loading
-      || selectedView === "history"
-      || !items.some((item) =>
-        item.agentStatus === "pending" || item.agentStatus === "waiting_model"
-        || item.agentStatus === "processing" || item.agentStatus === "retry",
-      )
-    ) return
-    let cancelled = false
-    const pollInterval = items.some((item) => item.agentStatus === "waiting_model") ? 30000 : 8000
-    const timer = window.setInterval(() => {
-      void listNewsItems({
-        monitorScope,
-        snapshot,
-        sourceId: selectedSourceId,
-        sourceTypes: selectedSourceId ? undefined : NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId] ?? undefined,
-        view: selectedView,
-        limit: PAGE_SIZE,
-        offset: 0,
-      })
-        .then((response) => {
-          if (cancelled) return
-          // 后台更新摘要时保留已加载的文章和阅读位置，避免阅读信号触发列表跳动。
-          const updates = new Map(response.items.map((item) => [item.id, item]))
-          updatePage(current => ({
-            ...current, items: current.items.map(item => updates.get(item.id) ?? item),
-          }))
-        })
-        .catch(() => undefined)
-    }, pollInterval)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [items, snapshot, selectedCollectionId, selectedSourceId, selectedView, sessionState, standalone, loading, monitorScope])
+  useItemProcessing(feedKey, ready && !standalone && !loading, cache, handleApiError)
 
-  const activeSourceCount = sources.filter((source) => source.isActive).length
+  const activeSourceCount = sources.filter((source) => source.isActive && !source.refreshPaused).length
   const trackedAiSourceCount = sources.filter(
-    (source) => source.isActive && isTracked(source.sourceType),
+    (source) => source.isActive && !source.refreshPaused && isTracked(source.sourceType),
   ).length
   // 最新列表还可能包含停止订阅后保留的资讯，推荐结果数量则不能当作来源总数。
-  const showingLatest = route.page === "feed" && selectedView === "latest" && sourcesReady && !loading && !pageError
+  const showingLatest = !filtered && !readOnly && !unreadOnly && route.page === "feed" && selectedView === "latest" && sourcesReady && !loading && !pageError
   const itemCount = showingLatest && allSourcesSelected ? total : allItemCount
   const sourceById = new Map(sources.map(source => [source.id, source]))
   const selectedSource = selectedSourceId ? sourceById.get(selectedSourceId) : undefined
   const frontier = route.page === "feed" && (selectedCollectionId === "frontier" || isTracked(selectedCollectionId))
   // 订阅前回溯的版本单独收起。各组沿用服务端排序，翻页仍以原列表为准。
-  const term = query.trim().toLowerCase()
-  const matches = term ? items.filter(item =>
+  const term = canFilterUnread ? "" : query.trim().toLowerCase()
+  const matchesTerm = (item: NewsItem) =>
     [item.title, item.translatedTitle, item.sourceTitle, item.author, item.content, item.translatedContent]
-      .some(value => value?.toLowerCase().includes(term))) : items
-  const updates = frontier && !term ? matches.filter(item => !item.isHistorical) : matches
-  const archive = frontier && !term && updates.length ? items.filter(item => item.isHistorical) : []
+      .some(value => value?.toLowerCase().includes(term))
+  const matches = term ? items.filter(matchesTerm) : items
+  const updates = frontier && !filtered ? matches.filter(item => !item.isHistorical) : matches
+  const archive = frontier && !filtered && updates.length ? items.filter(item => item.isHistorical) : []
   const primary = updates.length ? updates : matches
   const visibleItems = historyExpanded ? [...primary, ...archive] : primary
-  const selectedItem = visibleItems.find(item => item.id === selectedItemId) ?? (loading ? null : visibleItems[0] ?? null)
+  const detached = page?.detached
+  const selectedItem = shelfOpen ? shelfArticle : visibleItems.find(item => item.id === selectedItemId)
+    ?? (detached && detached.id === selectedItemId && (!term || matchesTerm(detached)) ? detached : null)
+    ?? (loading ? null : visibleItems[0] ?? null)
+  useEffect(() => { setComparison(null) }, [selectedItem?.id])
   function itemType(item: NewsItem) {
     const types = NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId]
     return item.sourceType ?? sourceById.get(item.sourceId)?.sourceType ?? (types?.length === 1 ? types[0] : undefined)
@@ -700,19 +782,31 @@ export function NewsReader() {
     const type = itemType(item)
     return !frontier && !!type && supportsRecommendations(type)
   }
-  useRecommendationViews(listPanel, "feed", selectedView === "recommended" && !standalone && !loading,
+  useRecommendationViews(listPanel, "feed", ready && selectedView === "recommended" && !standalone && !loading,
     visibleItems.map(item => item.id).join(","))
   const readingPanel = useArticleReading(
-    !loading && selectedItem && canRecommend(selectedItem) && !standalone && sessionState === "ready" && chosenItemId === selectedItem?.id
+    !loading && selectedItem && canRecommend(selectedItem) && !standalone && ready && chosenItemId === selectedItem?.id
       ? chosenItemId : null,
     (selectedItem?.content ?? "").trim().length < 80,
   )
   useLayoutEffect(() => {
     if (listPanel.current) listPanel.current.scrollTop = cache.position().list
   }, [feedKey])
-  useLayoutEffect(() => {
-    if (readingPanel.current) readingPanel.current.scrollTop = cache.position().detail
-  }, [feedKey, selectedItem?.id, readingPanel])
+  const reading = useReadingPosition(
+    readingPanel, ready && allSourcesSelected, standalone && !shelfOpen ? null : selectedItem,
+    cache.position(), !!selectedItem && (shelfOpen || selectedItemId === selectedItem.id),
+    (item, progress) => {
+      cache.recordReading(item, progress, selectedItem?.id)
+      if (item.isRead !== false || appliedReads.current.has(item.id)) return
+      appliedReads.current.add(item.id)
+      setAllUnread(total => total == null ? total : Math.max(0, total - 1))
+      setSources(previous => previous.map(source => source.id === item.sourceId && source.unreadCount
+        ? { ...source, unreadCount: source.unreadCount - 1 } : source))
+    }, () => setNotice("阅读进度保存失败，请检查本机服务后重试。", true),
+  )
+  const resume = allSourcesSelected && selectedView === "latest" && !filtered && !unreadOnly && !readOnly
+    && reading.last && reading.last.id !== selectedItemId && (reading.last.readingProgress ?? 0) > 0
+    && (reading.last.readingProgress ?? 0) < 1 ? reading.last : null
   const selectedCollectionSourceTypes = selectedSourceId
     ? null
     : NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId]
@@ -746,8 +840,7 @@ export function NewsReader() {
 
   function handleApiError(error: unknown): void {
     if (error instanceof NewsApiError && error.status === 401) {
-      setSessionError(error.message)
-      setSessionState("expired")
+      onExpired(error.message)
       return
     }
     setServiceDisconnected(error instanceof TypeError)
@@ -811,13 +904,14 @@ export function NewsReader() {
     setNotice("")
     try {
       const result = await refreshAllNewsSources()
-      const failed = result.items.filter((item) => item.error).length
+      const failedIds = result.items.filter(item => item.error).map(item => item.sourceId)
+      const failed = failedIds.length
       const historicalNotice = result.historicalItems ? `，回顾 ${result.historicalItems} 条订阅前内容` : ""
       setNotice(
         failed > 0
           ? `刷新完成，新增 ${result.newItems} 条${historicalNotice}；${failed} 个订阅源采集失败。`
           : `刷新完成，新增 ${result.newItems} 条资讯${historicalNotice}。`,
-        failed > 0,
+        failed > 0, failedIds,
       )
       reloadFeeds()
     } catch (error) {
@@ -833,13 +927,14 @@ export function NewsReader() {
     setNotice("")
     try {
       const result = await refreshTrackedAiNewsSources()
-      const failed = result.items.filter((item) => item.error).length
+      const failedIds = result.items.filter(item => item.error).map(item => item.sourceId)
+      const failed = failedIds.length
       const historicalNotice = result.historicalItems ? `，回顾 ${result.historicalItems} 条订阅前内容` : ""
       setNotice(
         failed > 0
           ? `动态追踪检查完成，新增 ${result.newItems} 条${historicalNotice}；${failed} 个订阅源采集失败。`
           : `动态追踪检查完成，新增 ${result.newItems} 条资讯${historicalNotice}。`,
-        failed > 0,
+        failed > 0, failedIds,
       )
       reloadFeeds()
     } catch (error) {
@@ -923,41 +1018,92 @@ export function NewsReader() {
     }
   }
 
-  async function handleLoadMore(): Promise<void> {
-    const version = listVersion.current
+  const rememberIndex = useFeedKeys({
+    enabled: ready && !standalone && !loading && !search.waiting,
+    list: listPanel, panel: readingPanel, selected: selectedItem?.id,
+    scope: feedKey, busy: reading.saving || loadingMore,
+    loadNext: !loadingMore && feedbackPendingItemId === null && nextOffset < total && !term
+      ? () => void handleLoadMore() : undefined,
+  })
+
+  function readInDialog(item: NewsItem) {
+    setShelfArticle(item)
+    reading.open(item)
+  }
+
+  function openItem(item: NewsItem) {
+    rememberIndex(item.id)
     cache.stopRefresh()
-    setLoadingMore(true)
-    setPageError("")
-    try {
-      const result = selectedView === "history"
-        ? await listNewsReadingHistory({ limit: PAGE_SIZE, offset: nextOffset })
-        : await listNewsItems({
-          monitorScope,
-          snapshot,
-          sourceId: selectedSourceId,
-          sourceTypes: selectedSourceId ? undefined : NEWS_COLLECTION_SOURCE_TYPES[selectedCollectionId] ?? undefined,
-          view: selectedView,
-          limit: PAGE_SIZE,
-          offset: nextOffset,
-        })
-      if (version !== listVersion.current) return
-      updatePage(current => {
-        const seen = new Set(current.items.map(item => item.id))
-        return {
-          ...current,
-          items: [...current.items, ...result.items.filter(item => !seen.has(item.id))],
-          total: result.total,
-          nextOffset: result.items.length ? nextOffset + result.items.length : result.total,
-          snapshot: (result as NewsItemListResponse).snapshot ?? null,
-          recommendationState: (result as NewsItemListResponse).recommendationState ?? "not_applicable",
-        }
-      })
-    } catch (error) {
-      if (version === listVersion.current) handleApiError(error)
-    } finally {
-      if (version === listVersion.current) setLoadingMore(false)
+    updatePage(current => ({
+      ...current, selectedId: item.id, detached: current.items.some(row => row.id === item.id) ? undefined : item,
+    }))
+    setChosenItemId(item.id)
+    reading.open(item)
+    if (window.matchMedia("(max-width: 860px)").matches) {
+      window.requestAnimationFrame(() => readingPanel.current?.scrollIntoView({ block: "start" }))
     }
   }
+
+  const markLabel = sources.find(source => source.id === sourceId)?.title ?? selectedCollectionTitle
+  async function markScopeRead() {
+    if (marking || search.waiting || readOnly || selectedView !== "latest" || !canFilterUnread) return
+    setMarking(true)
+    try {
+      const result = await markNewsRead(scope)
+      const message = "「" + markLabel + "」已将 " + result.markedCount + " 条资讯标为已读。"
+      if (result.undoToken) {
+        setUndo({ token: result.undoToken, message, seconds: result.undoSeconds })
+      } else setNotice(message)
+      reloadFeeds()
+    } catch (error) {
+      handleApiError(error)
+    } finally {
+      setMarking(false)
+    }
+  }
+
+  async function undoMarking() {
+    if (marking || !undo) return
+    setMarking(true)
+    try {
+      const result = await undoNewsRead(undo.token)
+      setUndo(null)
+      setSaveHint("已恢复 " + result.restoredCount + " 条未读资讯")
+      reloadFeeds()
+    } catch (error) {
+      if (error instanceof NewsApiError && error.status === 409) setUndo(null)
+      handleApiError(error)
+    } finally {
+      setMarking(false)
+    }
+  }
+
+  function handleLoadMore() {
+    cache.stopRefresh()
+    setPagingVersion(listVersion.current)
+    setPageError("")
+  }
+
+  useEffect(() => {
+    // 翻页时仍可打开文章。写入已读会改变未读列表的偏移和计数，等写完再按新位置续取。
+    if (pagingVersion !== listVersion.current || reading.saving) return
+    let cancelled = false
+    const request = selectedView === "history"
+      ? listNewsReadingHistory({ limit: PAGE_SIZE, offset: nextOffset })
+      : listNewsItems({
+        ...scope, monitorScope, unreadOnly, readOnly, snapshot,
+        view: selectedView, limit: PAGE_SIZE, offset: nextOffset,
+      })
+    void request.then(result => {
+      if (cancelled || pagingVersion !== listVersion.current) return
+      cache.appendPage(result, nextOffset)
+    }).catch((error: unknown) => {
+      if (!cancelled && pagingVersion === listVersion.current) handleApiError(error)
+    }).finally(() => {
+      if (!cancelled && pagingVersion === listVersion.current) setPagingVersion(null)
+    })
+    return () => { cancelled = true }
+  }, [pagingVersion, reading.saving, feedKey, nextOffset, snapshot])
 
   function renderRow(item: NewsItem) {
     const showOriginal = originalTranslationIds.has(item.id)
@@ -967,13 +1113,10 @@ export function NewsReader() {
     const itemTime = selectedView === "history" ? item.lastOpenedAt ?? item.fetchedAt : item.publishedAt ?? item.fetchedAt
     return (
       <article data-rec-id={canRecommend(item) ? item.id : undefined} data-rec-topic={item.recommendationTopic ?? undefined}
-        className={"reader-item-row " + (selectedItem?.id === item.id ? "is-selected" : "")} key={item.id}>
-        <button type="button" className="reader-item-row-button" aria-pressed={selectedItem?.id === item.id} onClick={() => {
-          if (selectedItem?.id !== item.id) cache.position().detail = 0
-          updatePage(current => ({ ...current, selectedId: item.id }))
-          setChosenItemId(item.id)
-        }}>
+        className={"reader-item-row " + (selectedItem?.id === item.id ? "is-selected " : "") + (item.isRead && canFilterUnread ? "is-read" : "")} key={item.id}>
+        <button type="button" data-reader-id={item.id} className="reader-item-row-button" aria-pressed={selectedItem?.id === item.id} onClick={() => openItem(item)}>
           <div className="reader-item-row-meta">
+            {canFilterUnread && item.isRead === false && <span className="reading-dot" role="img" aria-label="未读" />}
             <SourceIcon src={item.sourceIconUrl} label={item.sourceTitle} sourceType={type} />
             <span className="reader-item-source">{update.label}</span>
             {item.isHistorical && <span className="reader-historical-badge" title="该内容发布于订阅之前">订阅前</span>}
@@ -990,22 +1133,104 @@ export function NewsReader() {
     )
   }
 
-  if (sessionState === "checking") {
+  function renderArticle(item: NewsItem) {
+    const parallel = comparison?.id === item.id ? comparison.text : ""
+    const showOriginal = originalTranslationIds.has(item.id)
+    const type = itemType(item)
+    const update = describeUpdate(item, type, showOriginal)
+    const hasTranslation = update.kind !== "monitor" && Boolean(item.translatedTitle || item.translatedContent)
+    const displayTitle = update.title
+    const displayContent = showOriginal ? item.content : item.translatedContent || item.content
+    const showFeedback = !standalone && canRecommend(item)
+    const itemTime = selectedView === "history" ? item.lastOpenedAt ?? item.fetchedAt : item.publishedAt ?? item.fetchedAt
+    return (
+      <article key={item.id} className="reader-detail-article">
+        {update.kind === "article" && displayContent && <ArticleBar appearance={appearance} />}
+        <div className="reader-detail-meta">
+          <SourceIcon src={item.sourceIconUrl} label={item.sourceTitle} sourceType={type} />
+          <span className="reader-item-source">{update.label}</span>
+          {item.isHistorical && <span className="reader-historical-badge" title="该内容发布于订阅之前">订阅前</span>}
+          {item.author && item.author !== "GitHub" && <span>{item.author}</span>}
+          <time dateTime={itemTime}>{formatTime(itemTime)}</time>
+        </div>
+        <h2>{displayTitle}</h2>
+        {update.kind === "article" && displayContent &&
+          <ArticleTools itemId={item.id} translated={item.translatedContent} comparing={!!parallel}
+            onCompare={text => setComparison(text ? { id: item.id, text } : null)} />}
+        {hasTranslation && !parallel && (
+          <button type="button" className="reader-content-toggle" aria-pressed={showOriginal} onClick={() => setOriginalTranslationIds((current) => {
+            const next = new Set(current)
+            if (next.has(item.id)) next.delete(item.id)
+            else next.add(item.id)
+            return next
+          })}>
+            {showOriginal ? "显示中文译文" : "显示原文"}
+          </button>
+        )}
+        {showFeedback && selectedView === "recommended" && <div className="reader-reason-line">
+          {item.recommendationReason && <span>{item.recommendationReason}</span>}
+          <button type="button" onClick={() => setInterestContext({ item })}>调整推荐</button>
+          {item.relatedSources?.filter(s => isSafeWebUrl(s.url)).map(s =>
+            <a key={s.title + s.url} href={s.url} target="_blank" rel="noopener noreferrer">另见 {s.title}</a>)}
+        </div>}
+        {update.kind === "article" && item.agentSummary && (
+          <section className="reader-agent-summary">
+            <strong>Agent 摘要</strong>
+            <p>{item.agentSummary}</p>
+            {item.agentHighlights && item.agentHighlights.length > 0 && (
+              <ul>{item.agentHighlights.map((highlight, index) => <li key={item.id + "-highlight-" + index}>{highlight}</li>)}</ul>
+            )}
+          </section>
+        )}
+        {update.kind === "monitor" && <MonitorDetail change={update.change} />}
+        {(update.kind === "github" || update.kind === "model") && (
+          <ProjectDetail item={item} update={update} original={showOriginal} />
+        )}
+        {item.agentStatus && !["completed", "skipped", "superseded"].includes(item.agentStatus) && (
+          <p className={"reader-detail-agent-status " + (item.agentStatus === "failed" ? "is-error" : "")}>
+            {item.agentStatus === "waiting_model" ? "等待配置模型以生成中文摘要和译文。" : item.agentStatus === "failed" ? "摘要生成失败，可查看原文。" : "正在整理摘要和译文…"}
+          </p>
+        )}
+        {item.imageUrl && <ArticleImage key={item.imageUrl} item={item} title={displayTitle} items={shelfOpen ? [item] : visibleItems} />}
+        {update.kind === "article" && displayContent && (parallel && item.content ?
+          <div className="article-comparison">
+            <section aria-label="原文"><strong>原文</strong><ArticleBody text={item.content} /></section>
+            <section aria-label="中文译文"><strong>中文译文</strong><ArticleBody text={parallel} /></section>
+          </div> : <ArticleBody text={displayContent} />)}
+        {(item.githubActivityRepositoryDigest || item.githubActivityDay) && (item.githubActivityEventCount ?? 0) > 0 && (
+          <GitHubActivityDetails sourceId={item.sourceId} day={item.githubActivityDay} eventCount={item.githubActivityEventCount ?? 0} />
+        )}
+        <div className="reader-item-actions">
+          {isSafeWebUrl(item.url) && <span key={item.id} className="news-save-actions">
+            {route.page !== "later" && <SaveNews id={item.id} kind="later" onResult={standalone ? undefined : setSaveHint}/>}
+            {route.page !== "favorites" && <SaveNews id={item.id} kind="favorites" onResult={standalone ? undefined : setSaveHint}/>}
+          </span>}
+          {showFeedback && <div className="reader-feedback-actions" aria-label="资讯反馈">
+            <button type="button" className={"reader-feedback-button " + (item.userFeedback === "like" ? "is-selected" : "")} aria-label={(item.userFeedback === "like" ? "取消赞 " : "赞 ") + displayTitle} aria-pressed={item.userFeedback === "like"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "like")}>
+              <ThumbsUp aria-hidden="true" /><span>{item.userFeedback === "like" ? "已赞" : "赞"}</span>
+            </button>
+            <button type="button" className={"reader-feedback-button " + (item.userFeedback === "not_interested" ? "is-selected" : "")} aria-label={(item.userFeedback === "not_interested" ? "取消点踩 " : "不感兴趣 ") + displayTitle} aria-pressed={item.userFeedback === "not_interested"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "not_interested")}>
+              <ThumbsDown aria-hidden="true" /><span>{item.userFeedback === "not_interested" ? "已踩" : "踩"}</span>
+            </button>
+          </div>}
+          {isSafeWebUrl(item.url) && (
+            <a className="reader-item-link" href={item.url} target="_blank" rel="noopener noreferrer" onClick={() => {
+              reading.open(item)
+              void recordOriginalOpened(item.id).catch(() => undefined)
+            }}>
+              {selectedView === "history" ? "再次阅读原文" : update.action} <ArrowUpRight aria-hidden="true" />
+            </a>
+          )}
+        </div>
+      </article>
+    )
+  }
+
+  if (!ready) {
     return (
       <main className="reader-access-state">
         <LoaderCircle aria-label="正在验证资讯页面" className="reader-spinner" />
         <p>正在连接 TabKeep 资讯库…</p>
-      </main>
-    )
-  }
-
-  if (sessionState === "expired") {
-    return (
-      <main className="reader-access-state">
-        <div className="reader-access-icon"><AlertCircle aria-hidden="true" /></div>
-        <h1>无法连接资讯库</h1>
-        <p>{sessionError || "本机资讯会话已失效。"}</p>
-        <p>请确认 TabKeep 正在运行，然后从桌面端点击“资讯”重新打开此页面。</p>
       </main>
     )
   }
@@ -1044,36 +1269,39 @@ export function NewsReader() {
           </a>
           {!boardOpen && sourcesReady && <span className="reader-local-state">{sources.length} 个订阅源</span>}
         </div>
-        {!boardOpen && <div className="reader-topbar-actions">
-          {background.trigger}
-          <button
-            className="reader-button reader-button-secondary"
-            type="button"
-            aria-label="全部刷新订阅源"
-            title="刷新全部订阅源"
-            disabled={refreshingAll || refreshingTrackedAi || activeSourceCount === 0}
-            onClick={() => void handleRefreshAll()}>
-            {refreshingAll ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <RefreshCw aria-hidden="true" />}
-            <span>{refreshingAll ? "刷新中" : "全部刷新"}</span>
-          </button>
-          <button
-            className="reader-button reader-button-secondary"
-            type="button"
-            title="检查动态追踪中的所有订阅"
-            aria-label={refreshingTrackedAi ? "正在检查订阅更新" : "检查动态追踪订阅更新"}
-            disabled={refreshingAll || refreshingTrackedAi || trackedAiSourceCount === 0}
-            onClick={() => void handleRefreshTrackedAi()}>
-            {refreshingTrackedAi ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Sparkles aria-hidden="true" />}
-            <span>{refreshingTrackedAi ? "检查中" : "检查订阅更新"}</span>
-          </button>
-          <button className="reader-button reader-button-primary" type="button" title="添加来源" aria-label="添加资讯来源" onClick={() => {
-            setAddSourceError("")
-            setAddSourceDialogOpen(true)
-          }}>
-            <Plus aria-hidden="true" />
-            <span>添加来源</span>
-          </button>
-        </div>}
+        <div className="reader-topbar-actions">
+          <AppearanceButton appearance={appearance} />
+          {!boardOpen && <>
+            {background.trigger}
+            <button
+              className="reader-button reader-button-secondary"
+              type="button"
+              aria-label="全部刷新订阅源"
+              title="刷新全部未暂停的订阅源"
+              disabled={refreshingAll || refreshingTrackedAi || activeSourceCount === 0}
+              onClick={() => void handleRefreshAll()}>
+              {refreshingAll ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <RefreshCw aria-hidden="true" />}
+              <span>{refreshingAll ? "刷新中" : "全部刷新"}</span>
+            </button>
+            <button
+              className="reader-button reader-button-secondary"
+              type="button"
+              title="检查动态追踪中的所有订阅"
+              aria-label={refreshingTrackedAi ? "正在检查订阅更新" : "检查动态追踪订阅更新"}
+              disabled={refreshingAll || refreshingTrackedAi || trackedAiSourceCount === 0}
+              onClick={() => void handleRefreshTrackedAi()}>
+              {refreshingTrackedAi ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Sparkles aria-hidden="true" />}
+              <span>{refreshingTrackedAi ? "检查中" : "检查订阅更新"}</span>
+            </button>
+            <button className="reader-button reader-button-primary" type="button" title="添加来源" aria-label="添加资讯来源" onClick={() => {
+              setAddSourceError("")
+              setAddSourceDialogOpen(true)
+            }}>
+              <Plus aria-hidden="true" />
+              <span>添加来源</span>
+            </button>
+          </>}
+        </div>
       </header>
 
       <main className="reader-content">
@@ -1094,6 +1322,8 @@ export function NewsReader() {
           <div className={`reader-notice reader-notice-${notice.warning ? "error" : "success"}`} role={notice.warning ? "alert" : "status"}>
             {notice.warning ? <AlertCircle aria-hidden="true" /> : <Check aria-hidden="true" />}
             {notice.text}
+            {notice.failedIds.length > 0 && <button type="button" className="reader-retry-button"
+              onClick={() => manageSources(notice.failedIds)}>查看本次失败</button>}
           </div>
         )}
 
@@ -1124,7 +1354,10 @@ export function NewsReader() {
                 aria-pressed={topicSearchOpen} onClick={() => navigate({ page: "search", collection: "all", source: null, mode: route.mode })}>
                 <Search aria-hidden="true" /><span className="reader-source-name">话题搜索</span>
               </button>
-              <MonitorManager changed={handleMonitorChange} background={background.monitor} />
+              <MonitorManager changed={handleMonitorChange} background={background.monitor} onOpenSource={id => {
+                const source = sources.find(row => row.id === id && row.sourceType === "web_monitor")
+                if (source) selectSource(source, "latest")
+              }} />
               <button type="button" className="reader-source-row" onClick={() => setInterestContext({item:null})}>
                 <ListFilter aria-hidden="true"/><span className="reader-source-name">兴趣与屏蔽</span>
               </button>
@@ -1138,6 +1371,12 @@ export function NewsReader() {
             </nav>
             <SourceSearch sources={sources} selectedId={selectedSourceId} onSelect={selectSource}>
             <div className="reader-source-tree">
+              <SourceFailures sources={sources} busy={!!busySourceId || refreshingAll || refreshingTrackedAi}
+                retry={handleRefreshSource} select={selectSource} format={formatTime} />
+              <button type="button" className={"reader-tree-all " + (route.page === "sources" ? "is-selected" : "")}
+                aria-pressed={route.page === "sources"} onClick={() => manageSources()}>
+                <span className="reader-source-icon"><Settings2 size={16} /></span><span className="reader-source-name">管理订阅源</span>
+              </button>
               <button type="button" className={"reader-tree-all " + (route.page==="market"?"is-selected":"")}
                 aria-pressed={route.page==="market"} onClick={()=>navigate({page:"market",collection:"all",source:null,mode:route.mode})}>
                 <span className="reader-source-icon"><Store size={16}/></span><span className="reader-source-name">订阅源市场</span>
@@ -1148,7 +1387,7 @@ export function NewsReader() {
                 aria-pressed={allSourcesSelected}
                 onClick={() => selectCollection("all")}
               >
-                <SourceIcon label="全部资讯" /><span className="reader-source-name">全部来源</span><span className="reader-source-count">{itemCount}</span>
+                <SourceIcon label="全部资讯" /><span className="reader-source-name">全部来源</span><span className="reader-source-count" title={"共 " + itemCount + " 条"}>{unreadOnly && allUnread != null ? allUnread + " 未读" : itemCount}</span>
               </button>
 
               {NEWS_COLLECTION_GROUPS.map((group) => {
@@ -1167,7 +1406,9 @@ export function NewsReader() {
                         <span className="reader-tree-icon" aria-hidden="true">
                           {group.id === "frontier" ? <Sparkles /> : group.id === "web_monitor" ? <MonitorCheck /> : <Rss />}
                         </span>
-                        <span className="reader-source-name">{group.title}</span><span className="reader-source-count">{groupItemCount}</span>
+                        <span className="reader-source-name">{group.title}</span><span className="reader-source-count" title={"共 " + groupItemCount + " 条"}>
+                          {unreadOnly && group.id !== "web_monitor" ? groupSources.reduce((sum, source) => sum + (source.unreadCount ?? 0), 0) + " 未读" : groupItemCount}
+                        </span>
                       </button>
                       <button type="button" className="reader-tree-expand" aria-label={(groupExpanded ? "收起" : "展开") + group.title} aria-expanded={groupExpanded} onClick={() => toggleCollectionExpanded(group.id)}>
                         {groupExpanded ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
@@ -1214,7 +1455,10 @@ export function NewsReader() {
                                         <button type="button" className="reader-tree-leaf-select" aria-pressed={selectedSourceId === source.id} onClick={() => selectSource(source)}>
                                           <SourceIcon src={source.iconUrl} label={source.title} sourceType={source.sourceType} />
                                           <span className="reader-source-name">{source.sourceType === "github" ? projectName(source.title) : source.title}</span>
-                                          <span className="reader-source-count">{showingLatest && selectedSourceId === source.id ? total : source.itemCount}</span>
+                                          <span className="reader-source-count" title={"共 " + source.itemCount + " 条"}>
+                                            {!monitor && source.unreadCount != null ? source.unreadCount + " 未读"
+                                              : showingLatest && selectedSourceId === source.id ? total : source.itemCount}
+                                          </span>
                                         </button>
                                         <div className="reader-tree-leaf-meta">
                                           <span className={"reader-status " + status.className}>{status.label}</span>
@@ -1245,21 +1489,26 @@ export function NewsReader() {
             </SourceSearch>
           </aside>
 
-          {route.page === "market" ? (
+          {route.page === "sources" ? (
+            <SourceManager key={batch.join(",")} sources={sources} batch={batch}
+              busy={!sourcesReady || refreshingAll || refreshingTrackedAi || !!busySourceId} changed={reloadFeeds}
+              select={selectSource} format={formatTime} platform={collectionLabel} onError={handleApiError} />
+          ) : route.page === "market" ? (
             <Market sources={sources} changed={reloadFeeds}/>
           ) : route.page==="favorites" || route.page==="later" ? (
-            <Shelf key={route.page} kind={route.page}/>
+            <Shelf key={route.page} kind={route.page} onRead={readInDialog} />
           ) : boardOpen ? (
-            <NewsBoard key={reloadVersion} onError={handleApiError} />
+            <NewsBoard key={reloadVersion} onError={handleApiError} onSearch={(query, analyze) => {
+              setLaunch({ query, analyze, id: ++launchId.current })
+              navigate({ page: "search", collection: "all", source: null, mode: route.mode })
+              window.scrollTo({ top: 0 })
+            }} />
           ) : dailyOpen ? (
-            <DailyBriefPanel onManageInterests={() => setInterestContext({ item: null })} reloadVersion={reloadVersion}
+            <DailyBriefPanel onRead={readInDialog} onManageInterests={() => setInterestContext({ item: null })} reloadVersion={reloadVersion}
               onFeedback={() => cache.invalidate()} onUnauthorized={handleApiError} />
           ) : topicSearchOpen ? (
             <section className="reader-search-panel" aria-label="话题搜索">
-              <TopicSearchPanel onUnauthorized={(message) => {
-                setSessionError(message)
-                setSessionState("expired")
-              }} />
+              <TopicSearchPanel launch={launch} onUnauthorized={onExpired} />
             </section>
           ) : (
             <SplitPane className="reader-workspace" label="资讯列表宽度" min={30} max={58} initial={42} first={
@@ -1269,8 +1518,11 @@ export function NewsReader() {
                     <h2 title={selectedView === "history" ? undefined : selectedCollectionTitle}>
                       {selectedView === "history" ? "浏览记录" : selectedCollectionTitle}
                     </h2>
-                    {loading ? <span role="status">正在读取…</span>
+                    {loading || search.waiting ? <span role="status">正在读取…</span>
                       : <span aria-live="polite">{term ? matches.length + " / " + items.length : total.toLocaleString("zh-CN") + " 条"}</span>}
+                    {selectedSource && <TrackingRules source={selectedSource} onSaved={reloadFeeds} />}
+                    <button type="button" className="feed-keys" title="阅读快捷键" aria-label="阅读快捷键"
+                      aria-haspopup="dialog" onClick={() => setShowKeys(true)}><Keyboard size={17} aria-hidden="true" /></button>
                     {selectedSource?.sourceType === "steam_forum" && selectedSource.lastError && isSafeWebUrl(selectedSource.url) && (
                       <>
                         <a className="reader-button" href={selectedSource.url} target="_blank" rel="noreferrer">
@@ -1285,8 +1537,21 @@ export function NewsReader() {
                     <FeedModeTabs mode={monitorScope} label="监控来源" options={[["current","当前监控"],["stopped","已停止"]]}
                       onChange={scope => navigate({ ...route, stopped: scope === "stopped" })} />
                   </div>}
-                  {showModes && <div className="reader-feed-toolbar">
-                    <FeedModeTabs<FeedMode> mode={route.mode} options={[["latest","最新"],["recommended","推荐"]]} label="阅读方式" onChange={mode => navigate({ ...route, mode })} />
+                  {canFilterUnread && <div className="reader-feed-toolbar">
+                    {showModes && <FeedModeTabs<FeedMode> mode={route.mode} options={[["latest","最新"],["recommended","推荐"]]} label="阅读方式" onChange={mode => navigate({ ...route, mode })} />}
+                    <div className="reading-actions">
+                      <label><input type="checkbox" checked={readOnly || unreadOnly}
+                        onChange={event => search.apply({ ...filters, read: event.target.checked ? "unread" : "all" })} />
+                        {readOnly ? "仅看已读" : "仅看未读" + (page?.unreadCount != null ? " (" + page.unreadCount.toLocaleString("zh-CN") + ")" : "")}
+                      </label>
+                      {selectedView === "latest" && !readOnly && (
+                        <button type="button" title={"将「" + markLabel + "」" + (filtered ? "匹配的 " : "全部 ") + (page?.unreadCount ?? 0) + " 条未读资讯标为已读，包含未加载的页面"}
+                          disabled={loading || marking || search.waiting || reading.saving || loadingMore || !page?.unreadCount}
+                          onClick={() => void markScopeRead()}>
+                          <Check aria-hidden="true" size={14} />{marking ? "标记中…" : filtered || search.waiting ? "匹配项标为已读" : "全部标为已读"}
+                        </button>
+                      )}
+                    </div>
                     {selectedView === "recommended" && <div className="reader-mode-actions">
                       {dismissed && <button type="button" disabled={loadingMore || feedbackPendingItemId !== null}
                         title={dismissed.title} onClick={() => void handleArticleFeedback(dismissed, dismissed.userFeedback === "like" ? "like" : "clear_feedback")}>
@@ -1297,13 +1562,19 @@ export function NewsReader() {
                       </button>
                     </div>}
                   </div>}
-                  <SearchBox label="搜索已加载的资讯" placeholder="搜索已加载的标题、来源或正文" value={query}
+                  {resume && page && <button type="button" className="reading-resume" title={resume.title} onClick={() => openItem(resume)}>
+                    继续阅读 · {resume.translatedTitle || resume.title}
+                  </button>}
+                  {canFilterUnread ? <FeedSearch key={sourceScope} search={search} sources={selectedCollectionSources}
+                    fixedSource={selectedSource} title={selectedCollectionTitle} />
+                    : <SearchBox label="搜索已加载的资讯" placeholder="搜索已加载的标题、来源或正文" value={query}
                     onChange={value => {
                       setQuery(value)
                       if (listPanel.current) listPanel.current.scrollTop = 0
-                    }} />
+                    }} />}
                 </header>
                 {page?.replacement && <button className="reader-new-feed" type="button" onClick={() => {
+                  setPagingVersion(null)
                   cache.applyReplacement()
                   setChosenItemId(null)
                   if (listPanel.current) listPanel.current.scrollTop = 0
@@ -1316,10 +1587,22 @@ export function NewsReader() {
 
                 {loading ? (
                   <Skeleton rows={5} label="正在读取资讯" />
+                ) : (filtered || readOnly) && !items.length && !total ? (
+                  <div className="reader-empty">
+                    <h3>{readOnly && !filtered ? "暂无已读资讯" : "没有符合条件的资讯"}</h3>
+                    {q && <button type="button" className="reader-button reader-button-secondary" onClick={() => search.search("")}>清空搜索</button>}
+                    {(filters.sourceId || filters.dateFrom || filters.dateTo || readOnly || unreadOnly) &&
+                      <button type="button" className="reader-link-button" onClick={search.reset}>清除所有条件</button>}
+                  </div>
                 ) : term && !matches.length ? (
                   <div className="reader-empty">
                     <h3>已加载的资讯中没有匹配项</h3>
                     <button type="button" className="reader-button reader-button-secondary" onClick={() => setQuery("")}>清空搜索</button>
+                  </div>
+                ) : unreadOnly && items.length === 0 ? (
+                  <div className="reader-empty">
+                    <h3>{total ? "本页已读完" : "暂无未读资讯"}</h3>
+                    <button type="button" className="reader-button reader-button-secondary" onClick={() => search.apply({ ...filters, read: "all" })}>查看全部资讯</button>
                   </div>
                 ) : items.length === 0 ? (
                   <div className="reader-empty">
@@ -1385,7 +1668,7 @@ export function NewsReader() {
 
                 {!loading && nextOffset < total && (
                   <div className="reader-load-more">
-                    <button className="reader-button reader-button-secondary" type="button" disabled={loadingMore || feedbackPendingItemId !== null} onClick={() => void handleLoadMore()}>
+                    <button className="reader-button reader-button-secondary" type="button" disabled={loadingMore || reading.saving || feedbackPendingItemId !== null} onClick={() => void handleLoadMore()}>
                       {loadingMore ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Plus aria-hidden="true" />}
                       <span>{loadingMore ? "正在加载" : "加载更多"}</span>
                     </button>
@@ -1394,13 +1677,12 @@ export function NewsReader() {
                 </div>
               </section>
             }>
-              <section ref={readingPanel} data-size={fontSize} className="reader-detail-panel" aria-label="资讯详情"
-                onScroll={event => { cache.position().detail = event.currentTarget.scrollTop }}>
+              <section ref={readingPanel} data-size={fontSize} className="reader-detail-panel" aria-label="资讯详情">
                 {!selectedItem ? (
                   <div className="reader-detail-empty">
                     {loading
                       ? null
-                      : term ? <p>换个关键词试试</p> : selectedSource?.sourceType === "web_monitor"
+                      : term || filtered || readOnly ? <p>换个关键词或调整筛选条件</p> : unreadOnly ? <p>选择未读资讯查看详情</p> : selectedSource?.sourceType === "web_monitor"
                         ? <>
                             <span><SourceIcon src={selectedSource.iconUrl} label={selectedSource.title} sourceType={selectedSource.sourceType} /></span>
                             <h2>{selectedSource.title}</h2>
@@ -1428,116 +1710,31 @@ export function NewsReader() {
                           </>
                         : <><span><Newspaper aria-hidden="true" /></span><h2>{frontier ? "选择一条动态" : monitorScope ? "选择一条提醒" : "选择一条资讯"}</h2><p>从左侧列表选择内容，查看详情和原文。</p></>}
                   </div>
-                ) : (() => {
-                  const item = selectedItem
-                  const showOriginal = originalTranslationIds.has(item.id)
-                  const type = itemType(item)
-                  const update = describeUpdate(item, type, showOriginal)
-                  const hasTranslation = update.kind !== "monitor" && Boolean(item.translatedTitle || item.translatedContent)
-                  const displayTitle = update.title
-                  const displayContent = showOriginal ? item.content : item.translatedContent || item.content
-                  const preview = previewContent(displayContent || "")
-                  const expanded = expandedContentIds.has(item.id)
-                  const showFeedback = canRecommend(item)
-                  const itemTime = selectedView === "history" ? item.lastOpenedAt ?? item.fetchedAt : item.publishedAt ?? item.fetchedAt
-                  return (
-                    <article key={item.id} className="reader-detail-article">
-                      <div className="reader-detail-meta">
-                        <SourceIcon src={item.sourceIconUrl} label={item.sourceTitle} sourceType={type} />
-                        <span className="reader-item-source">{update.label}</span>
-                        {item.isHistorical && <span className="reader-historical-badge" title="该内容发布于订阅之前">订阅前</span>}
-                        {item.author && item.author !== "GitHub" && <span>{item.author}</span>}
-                        <time dateTime={itemTime}>{formatTime(itemTime)}</time>
-                        {update.kind === "article" && displayContent && <SegmentedControl label="正文字号" value={fontSize}
-                          options={[{ value: "normal", label: "标准" }, { value: "large", label: "大字" }]} onChange={setFontSize} />}
-                      </div>
-                      <h2>{displayTitle}</h2>
-                      {hasTranslation && (
-                        <button type="button" className="reader-content-toggle" aria-pressed={showOriginal} onClick={() => setOriginalTranslationIds((current) => {
-                          const next = new Set(current)
-                          if (next.has(item.id)) next.delete(item.id)
-                          else next.add(item.id)
-                          return next
-                        })}>
-                          {showOriginal ? "显示中文译文" : "显示原文"}
-                        </button>
-                      )}
-                      {showFeedback && selectedView === "recommended" && <div className="reader-reason-line">
-                        {item.recommendationReason && <span>{item.recommendationReason}</span>}
-                        <button type="button" onClick={() => setInterestContext({ item })}>调整推荐</button>
-                        {item.relatedSources?.filter(s => isSafeWebUrl(s.url)).map(s =>
-                          <a key={s.title + s.url} href={s.url} target="_blank" rel="noopener noreferrer">另见 {s.title}</a>)}
-                      </div>}
-                      {update.kind === "article" && item.agentSummary && (
-                        <section className="reader-agent-summary">
-                          <strong>Agent 摘要</strong>
-                          <p>{item.agentSummary}</p>
-                          {item.agentHighlights && item.agentHighlights.length > 0 && (
-                            <ul>{item.agentHighlights.map((highlight, index) => <li key={item.id + "-highlight-" + index}>{highlight}</li>)}</ul>
-                          )}
-                        </section>
-                      )}
-                      {update.kind === "monitor" && <MonitorDetail change={update.change} />}
-                      {(update.kind === "github" || update.kind === "model") && (
-                        <ProjectDetail item={item} update={update} original={showOriginal} />
-                      )}
-                      {item.agentStatus && !["completed", "skipped", "superseded"].includes(item.agentStatus) && (
-                        <p className={"reader-detail-agent-status " + (item.agentStatus === "failed" ? "is-error" : "")}>
-                          {item.agentStatus === "waiting_model" ? "等待配置模型以生成中文摘要和译文。" : item.agentStatus === "failed" ? "摘要生成失败，可查看原文。" : "正在整理摘要和译文…"}
-                        </p>
-                      )}
-                      {item.imageUrl && (
-                        <div className="reader-detail-image">
-                          <CachedImage
-                            src={item.imageUrl}
-                            alt={displayTitle + " 的配图"}
-                            className="reader-detail-image-content"
-                            fallback={<span className="reader-item-thumbnail-fallback" aria-label="图片无法显示"><ImageOff aria-hidden="true" /></span>}
-                          />
-                        </div>
-                      )}
-                      {update.kind === "article" && displayContent && (
-                        <>
-                          <p className="reader-item-content">{expanded ? displayContent : preview.text}</p>
-                          {preview.truncated && (
-                            <button type="button" className="reader-content-toggle" aria-expanded={expanded} onClick={() => setExpandedContentIds((current) => {
-                              const next = new Set(current)
-                              if (next.has(item.id)) next.delete(item.id)
-                              else next.add(item.id)
-                              return next
-                            })}>{expanded ? "收起" : "展开全部"}</button>
-                          )}
-                        </>
-                      )}
-                      {(item.githubActivityRepositoryDigest || item.githubActivityDay) && (item.githubActivityEventCount ?? 0) > 0 && (
-                        <GitHubActivityDetails sourceId={item.sourceId} day={item.githubActivityDay} eventCount={item.githubActivityEventCount ?? 0} />
-                      )}
-                      <div className="reader-item-actions">
-                        {isSafeWebUrl(item.url) && <span key={item.id} className="news-save-actions">
-                          <SaveNews id={item.id} kind="later"/><SaveNews id={item.id} kind="favorites"/>
-                        </span>}
-                        {showFeedback && <div className="reader-feedback-actions" aria-label="资讯反馈">
-                          <button type="button" className={"reader-feedback-button " + (item.userFeedback === "like" ? "is-selected" : "")} aria-label={(item.userFeedback === "like" ? "取消赞 " : "赞 ") + displayTitle} aria-pressed={item.userFeedback === "like"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "like")}>
-                            <ThumbsUp aria-hidden="true" /><span>{item.userFeedback === "like" ? "已赞" : "赞"}</span>
-                          </button>
-                          <button type="button" className={"reader-feedback-button " + (item.userFeedback === "not_interested" ? "is-selected" : "")} aria-label={(item.userFeedback === "not_interested" ? "取消点踩 " : "不感兴趣 ") + displayTitle} aria-pressed={item.userFeedback === "not_interested"} disabled={loading || loadingMore || feedbackPendingItemId !== null} onClick={() => void handleArticleFeedback(item, "not_interested")}>
-                            <ThumbsDown aria-hidden="true" /><span>{item.userFeedback === "not_interested" ? "已踩" : "踩"}</span>
-                          </button>
-                        </div>}
-                        {isSafeWebUrl(item.url) && (
-                          <a className="reader-item-link" href={item.url} target="_blank" rel="noopener noreferrer" onClick={() => void recordOriginalOpened(item.id).catch(() => undefined)}>
-                            {selectedView === "history" ? "再次阅读原文" : update.action} <ArrowUpRight aria-hidden="true" />
-                          </a>
-                        )}
-                      </div>
-                    </article>
-                  )
-                })()}
+                ) : renderArticle(selectedItem)}
               </section>
             </SplitPane>
           )}
         </div>
       </main>
+      {(undo || saveHint) && <div className="reader-toasts" aria-live="polite">
+        {undo && <div><span>{undo.message}</span>
+          <button type="button" aria-label="撤销批量已读" onClick={() => void undoMarking()} disabled={marking}>撤销</button>
+        </div>}
+        {saveHint && <div>{saveHint}</div>}
+      </div>}
+      {shelfOpen && shelfArticle && <ReaderDialog title={dailyOpen ? "智能日报" : route.page === "favorites" ? "我的收藏" : "稍后再看"}
+        onClose={() => setShelfArticle(null)}>
+        <section ref={readingPanel} data-size={fontSize} className="reader-detail-panel shelf-article" aria-label="资讯详情">
+          {renderArticle(shelfArticle)}
+        </section>
+      </ReaderDialog>}
+      {showKeys && <ReaderDialog compact title="阅读快捷键" onClose={() => setShowKeys(false)}>
+        <dl className="reader-key-list">
+          <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>上一篇、下一篇</dd>
+          <dt><kbd>F</kbd></dt><dd>收藏当前资讯</dd>
+          <dt><kbd>L</kbd></dt><dd>加入稍后再看</dd>
+        </dl>
+      </ReaderDialog>}
       {background.dialog}
       {pendingRemoval?.sourceType === "web_monitor" ? (
         <DeleteMonitorDialog target={pendingRemoval} onClose={() => setPendingRemoval(null)}
@@ -1658,7 +1855,7 @@ export function NewsReader() {
         open={providerDialogOpen}
         onClose={() => { setProviderDialogOpen(false); setAccountPlatform(undefined) }}
         onSubscribed={(addedSources, _newItems, notice) => {
-          const lastAdded = addedSources.at(-1)
+          const lastAdded = addedSources[addedSources.length - 1]
           if (lastAdded) {
             selectSource(lastAdded, "latest")
           }

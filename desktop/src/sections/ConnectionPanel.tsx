@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
-import { backendRequest, formatUnknownError } from "../api"
+import { backendRequest, formatUnknownError, openEdgeStore } from "../api"
 import { Button, Notice } from "../components"
+import { pollWhileVisible } from "../lib/visiblePolling"
 
 type Browser = { id: string; browser: "edge" | "chrome"; code: string; online: boolean }
 type Connections = {
@@ -20,13 +21,12 @@ export function ConnectionPanel({ onHistory, onRefresh }: {
   const [connectionIssue, setConnectionIssue] = useState("")
   const [busy, setBusy] = useState(false)
   useEffect(() => {
-    let stopped = false
-    let timer: number
+    if (busy) return
     let previous = data
-    const load = async () => {
+    return pollWhileVisible(3000, async current => {
       try {
         const state = await backendRequest<Connections>("GET", "/connections")
-        if (stopped) return
+        if (!current()) return
         setConnectionIssue("")
         setData(state)
         const justConnected = previous && state.browsers.some(b =>
@@ -34,15 +34,12 @@ export function ConnectionPanel({ onHistory, onRefresh }: {
         previous = state
         if (justConnected) void onRefresh()
       } catch (e) {
-        if (!stopped) {
+        if (current()) {
           setData(undefined)
           setConnectionIssue("无法核对浏览器授权，请确认桌面端和本机服务均已更新并刷新。" + formatUnknownError(e))
         }
       }
-      if (!stopped) timer = window.setTimeout(load, 3000)
-    }
-    void load()
-    return () => { stopped = true; clearTimeout(timer) }
+    })
   }, [busy])
 
 
@@ -65,6 +62,14 @@ export function ConnectionPanel({ onHistory, onRefresh }: {
         await backendRequest("POST", "/connections/" + b.id + "/approve")
       })}>允许连接</Button>
     </div>)}
+    {import.meta.env.PROD && data && !data.browsers.some(b => b.browser === "edge" && b.online) && (
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => act(openEdgeStore)}>
+          安装 Edge 扩展
+        </Button>
+        <span className="text-muted-foreground">已安装？打开扩展，点击「连接桌面端」。</span>
+      </div>
+    )}
     <details>
       <summary className="cursor-pointer py-1 font-medium">连接与隐私 · {data ? connected ? "扩展已连接" : "扩展未连接" : "暂未确认连接"}</summary>
       <div className="space-y-3 py-2">

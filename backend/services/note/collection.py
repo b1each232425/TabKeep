@@ -12,6 +12,7 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from schemas.collection import CollectionSettings
 from services.note.base import SaveRequest, SaveResult
 from services.note.formatting import markdown_note, safe_filename
+from services.note.markdown_files import create_markdown, normalized_lines
 
 GUIDES = {
     "开源项目": "说明项目用途、技术栈、核心能力、安装和最小使用示例。区分已实现能力和路线图。",
@@ -147,6 +148,14 @@ def recommend_notes(settings: CollectionSettings, title: str, url: str, content:
     info = plan(settings, title, url, choices)
     rules = preferences(settings, choices)
     text = (title + "\n" + content[:12000]).casefold()
+    # 明确规则优先于整理偏好，两者都不依赖笔记内容。仅在需要关联链接时继续扫描。
+    if not info["folder"]:
+        for keys, target in rules:
+            if any(contains(text, k) for k in keys):
+                info.update(folder=target, reason="符合整理偏好", create=target not in choices)
+                break
+    if info["folder"] and not settings.related:
+        return dict(info, links=[])
     query = terms(text)
     headline = terms(title)
     ranked = []
@@ -166,9 +175,6 @@ def recommend_notes(settings: CollectionSettings, title: str, url: str, content:
     info["links"] = [rel for _, rel, _ in ranked if not re.search(r"[\[\]#|^]", rel)][:3] if settings.related else []
     if info["folder"]:
         return info
-    for keys, target in rules:
-        if any(contains(text, k) for k in keys):
-            return dict(info, folder=target, reason="符合整理偏好", create=target not in choices)
     for _, rel, learned in ranked:
         if learned and "/" in rel:
             return dict(info, folder=rel.rsplit("/", 1)[0], reason="参考上次手动选择的目录")
@@ -245,6 +251,37 @@ def metadata(file: Path, modified: int, size: int) -> tuple[str,str]:
         return "", ""
 
 
+def _saved_body_matches(file: Path, body: str, url: str) -> bool:
+    """仅对摘要相同的候选核验正文，避免把截断的旧文件当成已成功保存。"""
+    try:
+        with file.open("r", encoding="utf-8-sig") as stream:
+            if stream.readline(5) != "---\n":
+                return False
+            # 跳过属性与来源信息。末尾的相关笔记、后续追加和个人批注不参与比较。
+            remaining = 32768
+            separators = 0
+            while remaining and separators < 2:
+                line = stream.readline(remaining)
+                if not line:
+                    return False
+                remaining -= len(line)
+                if line == "---\n":
+                    separators += 1
+            if separators != 2 or stream.readline(2) != "\n":
+                return False
+            if not body:
+                link = re.fullmatch(r"- \[.*?\]\((.+)\)", stream.readline(16384).rstrip("\n"))
+                return bool(link and canonical(link[1]) == canonical(url))
+            expected = normalized_lines(body)
+            for start in range(0, len(expected), 8192):
+                chunk = expected[start:start + 8192]
+                if stream.read(len(chunk)) != chunk:
+                    return False
+            return stream.read(1) in ("", "\n")
+    except (OSError, ValueError):
+        return False
+
+
 def save_organized(vault: Path, default: Path, req: SaveRequest, settings: CollectionSettings) -> SaveResult:
     paths = directories(vault)
     choices = [p.relative_to(vault).as_posix() for p in paths if p!=vault]
@@ -270,10 +307,8 @@ def save_organized(vault: Path, default: Path, req: SaveRequest, settings: Colle
                     continue
                 stat = file.stat()
                 existing, saved = metadata(file,stat.st_mtime_ns,stat.st_size)
-                rel = file.relative_to(vault).as_posix()
-                if existing==key:
-                    if saved == fingerprint:
-                        return SaveResult(ok=True,note_id=rel,duplicate=True)
+                if existing == key and saved == fingerprint and _saved_body_matches(file, body, req.url):
+                    return SaveResult(ok=True, note_id=file.relative_to(vault).as_posix(), duplicate=True)
     text = markdown_note(req.title,req.url,body,req.mode,include_frontmatter=True)
     props = ["type: "+info["kind"],"tabkeep_key: "+key,"tabkeep_body: "+fingerprint]
     if settings.learn and req.manual_folder and destination and destination != info["folder"]:
@@ -283,14 +318,5 @@ def save_organized(vault: Path, default: Path, req: SaveRequest, settings: Colle
     text = text.replace("\n---\n","\n"+"\n".join(props)+"\n---\n",1)
     if candidates:
         text += "\n## 相关笔记\n\n" + "".join("- [["+name+"]]\n" for name in candidates)
-    folder.mkdir(parents=True,exist_ok=True)
-    stem = safe_filename(req.title)
-    index = 1
-    while True:
-        target = folder/(stem + (f"-{index}" if index>1 else "") + ".md")
-        try:
-            with target.open("x",encoding="utf-8") as stream:
-                stream.write(text)
-            return SaveResult(ok=True,note_id=target.relative_to(vault).as_posix())
-        except FileExistsError:
-            index += 1
+    target = create_markdown(folder / f"{safe_filename(req.title)}.md", text)
+    return SaveResult(ok=True, note_id=target.relative_to(vault).as_posix())

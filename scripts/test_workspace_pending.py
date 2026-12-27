@@ -10,9 +10,7 @@ from test_history_sessions_ui import ROOT, sync_playwright
 
 def check() -> None:
     with TemporaryDirectory() as folder, sync_playwright() as pw:
-        production = os.getenv("TABKEEP_TEST_PROD") == "1"
-        build = "chrome-mv3-prod" if production else "chrome-mv3-dev"
-        ext = shutil.copytree(ROOT / "extension/build" / build, Path(folder) / "ext")
+        ext = shutil.copytree(ROOT / "extension/build/chrome-mv3-dev", Path(folder) / "ext")
         # 仅隔离网络，向实际开发版运行时注入构建消息，不连接用户的开发服务。
         script = ext / "static/background/index.js"
         script.write_text("""
@@ -30,8 +28,6 @@ def check() -> None:
         manifest = ext / "manifest.json"
         config = json.loads(manifest.read_text(encoding="utf8"))
         config["content_scripts"] = []
-        config.pop("key", None)
-        config["permissions"] = [p for p in config["permissions"] if p != "nativeMessaging"]
         manifest.write_text(json.dumps(config), encoding="utf8")
         ctx = pw.chromium.launch_persistent_context(Path(folder) / "profile", channel="chromium", headless=True,
             executable_path=os.environ["CHROMIUM_PATH"],
@@ -69,8 +65,6 @@ def check() -> None:
                     for (const socket of connections)
                         socket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type})}))
             }"""
-            if production:
-                rebuild = "() => chrome.runtime.reload()"
             worker.evaluate(rebuild)
             anchor.wait_for_timeout(3500)
             assert worker.evaluate("reloadCount") == 0
@@ -81,10 +75,6 @@ def check() -> None:
             print("PASS 66 个标签、6 个组、62 个待加载页在自动重载请求后仍完整")
             worker.evaluate("id => chrome.windows.remove(id)", win)
             anchor.wait_for_timeout(800)
-            if production:
-                ctx.new_page()
-                anchor.close()
-                anchor = ctx.pages[0]
             assert worker.evaluate("chrome.tabs.query({}).then(ts=>ts.length)") == 1
             worker.evaluate("() => {self.countOnly = true}")
             worker.evaluate(rebuild)

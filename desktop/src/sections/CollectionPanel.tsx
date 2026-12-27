@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Check, FolderCheck, FolderInput } from "lucide-react"
-import { backendRequest } from "../api/client"
+import { BackendRequestError, backendRequest } from "../api/client"
 import type { NoteAdapterConfig } from "../types"
 import { Button, Checkbox, Disclosure, FormRow, Notice, TagInput, SelectMenu, Switch } from "../components"
 
@@ -19,15 +19,85 @@ type Settings = {
   related: boolean
   rules: Rule[]
 }
-type Config = { settings: Settings; kinds: string[]; folders: string[]; obsidian: boolean; siyuan?: boolean }
+type Config = { settings: Settings; kinds: string[]; folders: string[]; obsidian: boolean; siyuan?: boolean; revision?: string }
 const path = "/notes/collection"
+const version = (data?: Config) => data?.revision ? "?revision=" + encodeURIComponent(data.revision) : ""
+
+type Preview = { folder: string; reason: string; create?: boolean; needsConfirmation?: boolean; kind: string }
+
+function CollectionPreview({ data, conflict }: { data: Config; conflict: () => void }) {
+  const [title, setTitle] = useState("")
+  const [url, setUrl] = useState("")
+  const [result, setResult] = useState<Preview>()
+  const [error, setError] = useState("")
+  const [waiting, setWaiting] = useState(false)
+  const request = useRef(0)
+
+  // 改过示例或任一设置后，之前的推荐不再对应当前表单。
+  useEffect(() => {
+    setResult(undefined)
+    setError("")
+    setWaiting(false)
+    return () => { request.current++ }
+  }, [title, url, data])
+
+  async function preview() {
+    const id = ++request.current
+    setWaiting(true)
+    setError("")
+    setResult(undefined)
+    try {
+      const info = await backendRequest<Preview>("POST", path + "/preview" + version(data), {
+        settings: data.settings, title: title.trim(), url: url.trim(),
+      })
+      if (id === request.current) setResult(info)
+    } catch (err) {
+      if (id !== request.current) return
+      if (err instanceof BackendRequestError && err.status === 409) conflict()
+      else setError(err instanceof Error ? err.message : "暂时无法预览，请重试。")
+    } finally {
+      if (id === request.current) setWaiting(false)
+    }
+  }
+
+  return (
+    <Disclosure title="预览整理效果" className="border-t border-border pt-4 text-sm">
+      <form className="mt-3 space-y-3" onSubmit={event => { event.preventDefault(); if (!waiting) void preview() }}>
+        <p className="text-xs leading-5 text-slate-500">
+          使用当前设置，不会打开网页或写入笔记。
+          {data.settings.similar && "主模型和语义检索均开启时，标题和候选目录名可能会发送给已配置的模型。"}
+        </p>
+        <div className="grid min-w-0 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+          <label className="grid min-w-0 gap-1">网页标题
+            <input className="tk-input" value={title} maxLength={1024} placeholder="例如 Java 面试题" onChange={e => setTitle(e.target.value)} />
+          </label>
+          <label className="grid min-w-0 gap-1">网页地址
+            <input type="url" required className="tk-input" value={url} maxLength={8192} placeholder="https://example.org/" onChange={e => setUrl(e.target.value)} />
+          </label>
+          <Button type="submit" variant="secondary" disabled={waiting || !url.trim()}>{waiting ? "预览中…" : "预览"}</Button>
+        </div>
+        <div aria-live="polite">
+          {error && <Notice tone="warning">{error}</Notice>}
+          {result && <div className="space-y-1 break-words rounded-md bg-slate-50 px-3 py-2">
+            <p className="font-medium">{result.folder
+              ? (result.create ? "将新建目录" : "保存目录") + "　" + result.folder
+              : data.siyuan ? "收藏时选择笔记本或父文档" : "按日期保存"}</p>
+            <p className="text-xs text-slate-600">{[result.kind, result.reason, result.needsConfirmation && "保存前会请你确认"].filter(Boolean).join(" · ")}</p>
+          </div>}
+        </div>
+      </form>
+    </Disclosure>
+  )
+}
 
 export function CollectionPanel({
   note,
   active,
+  reloadLocation,
 }: {
   active: boolean
   note: NoteAdapterConfig | null
+  reloadLocation: () => Promise<void>
 }) {
   const needsSetup = !note || (note.provider === "obsidian" && !note.vault?.trim())
   const provider =
@@ -40,22 +110,30 @@ export function CollectionPanel({
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState<Settings>()
   const [error, setError] = useState("")
+  const [changed, setChanged] = useState(false)
+  const running = useRef(false)
   const options = data?.settings
 
   const dirty = options !== saved
 
-  async function request(action: "load" | "save") {
+  async function request(action: "load" | "save" | "reload") {
+    if (running.current) return
+    running.current = true
     setBusy(true)
     setError("")
     try {
+      if (action === "reload") await reloadLocation()
       const result = action === "save"
-        ? await backendRequest<Config>("POST", path, options)
+        ? await backendRequest<Config>("POST", path + version(data), options)
         : await backendRequest<Config>("GET", path)
       setData(result)
       setSaved(result.settings)
+      setChanged(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (err instanceof BackendRequestError && err.status === 409) setChanged(true)
+      else setError(err instanceof Error ? err.message : String(err))
     } finally {
+      running.current = false
       setBusy(false)
     }
   }
@@ -88,8 +166,14 @@ export function CollectionPanel({
       </div>
       <div className="tk-panel-body space-y-3">
         {error && <Notice tone="warning">{error}</Notice>}
+        {changed && <Notice tone="warning">
+          收藏位置或归档设置已更改。{dirty && "请先复制要保留的内容。"}
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => request("reload")}>
+            {dirty ? "放弃本次修改并重新加载" : "重新加载"}
+          </Button>
+        </Notice>}
         {!data && busy && <p className="text-sm text-slate-500">正在读取归档位置…</p>}
-        {!data && !busy && <Button onClick={() => request("load")}>重新加载</Button>}
+        {!data && !busy && !changed && <Button onClick={() => request("load")}>重新加载</Button>}
         {data && options && (
           <>
             {needsSetup && (
@@ -167,6 +251,7 @@ export function CollectionPanel({
                         </div>
                       </div>
                     </Disclosure>
+                    {!changed && <CollectionPreview data={data} conflict={() => setChanged(true)} />}
                   </>
                 ) : (
                   <Checkbox label="按网页类型调整摘要重点" checked={options.templates} onChange={templates => change({ templates })} />
@@ -248,7 +333,7 @@ export function CollectionPanel({
       </div>
       {dirty && saved && (
         <div className="tk-command-bar">
-          <Button disabled={busy} onClick={() => request("save")}>
+          <Button disabled={busy || changed} onClick={() => request("save")}>
             {busy ? "处理中…" : "保存归档设置"}
           </Button>
           <Button

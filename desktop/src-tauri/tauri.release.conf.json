@@ -5,7 +5,8 @@
   },
   "bundle": {
     "resources": {
-      "../../extension/build/chrome-mv3-prod/": "browser-extension/"
+      "../../extension/build/chrome-mv3-prod/": "browser-extension/",
+      "../../.release/backend/dist/tabkeep-backend/backend-runtime/": "backend-runtime/"
     },
     "externalBin": [
       "binaries/tabkeep-backend"

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { MonitorCheck, Plus, Trash2 } from "lucide-react"
 import { NewsApiError, request } from "./api"
 import { ReaderDialog } from "./ReaderDialog"
+import { MonitorNotificationBatch, MonitorNotificationSettings } from "./MonitorNotifications"
 import type { MonitorBackground } from "./NewsBackground"
 import "./monitors.css"
 
@@ -139,7 +140,11 @@ export function DeleteMonitorDialog({target,onClose,onDeleted}:{
   </ReaderDialog>
 }
 
-export function MonitorManager({changed,background}:{changed:(removedId?:string)=>void;background:MonitorBackground}){
+export function MonitorManager({changed,background,onOpenSource}:{
+  changed:(removedId?:string)=>void
+  background:MonitorBackground
+  onOpenSource:(id:string)=>void
+}){
   const intentInput=useRef<HTMLTextAreaElement>(null)
   const [formOpen,setFormOpen]=useState(false)
   const [remove,setRemove]=useState<Task|null>(null)
@@ -288,6 +293,7 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
   const blocked=busy || !!intervalError
   const pending=Object.values(cfg.list_rule?.metrics || {}).some(c=>c.basis==="pending")
   return <>
+    <MonitorNotificationBatch onOpenSource={onOpenSource}/>
     <button type="button" className="reader-source-row" aria-haspopup="dialog" onClick={()=>{open(true);say("");setListError("");setFormOpen(false)}}>
       <MonitorCheck size={17} aria-hidden="true"/><span className="reader-source-name">管理网页监控</span>
     </button>
@@ -307,13 +313,14 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
       {(busy || message) && <div role="status">{busy?"处理中…":message}</div>}
       {formOpen ?
       <fieldset disabled={busy}>
-        {cfg.intelligent && (background.mode==="off" || background.unavailable) &&
+        {cfg.intelligent && cfg.mode!=="counter" && (background.mode==="off" || background.unavailable) &&
           <div className="watch-background-hint" role="status">
             <span>{background.unavailable ? "暂时无法确认后台处理状态。" : "后台处理已暂停。仍会检查网页并提醒变化，但不会用 AI 筛选提醒。"}</span>
             <button type="button" onClick={background.open}>设置后台处理</button>
           </div>}
         <label>网页地址<input disabled={!newBase || !!cfg.client} value={cfg.url} placeholder="https://" onChange={e=>update({url:e.target.value})}/></label>
-        {cfg.intelligent && <label className="watch-intent">关注内容<textarea ref={intentInput} value={cfg.intent} maxLength={1000} placeholder="例如：画师发布新作品时提醒我，忽略粉丝数变化" onChange={e=>update({intent:e.target.value})}/></label>}
+        {cfg.mode==="counter" && <p>{cfg.intent}。如需更换数字或提醒条件，请在原网页用悬浮球重新选择。</p>}
+        {cfg.intelligent && cfg.mode!=="counter" && <label className="watch-intent">关注内容<textarea ref={intentInput} value={cfg.intent} maxLength={1000} placeholder="例如：画师发布新作品时提醒我，忽略粉丝数变化" onChange={e=>update({intent:e.target.value})}/></label>}
         <div className="watch-schedule">
         <label>检查间隔（分钟）<input type="number" min="5" max="43200" step="1" required list="intervals" aria-invalid={!!intervalError} aria-describedby="watch-interval-error" value={cfg.minutes || ""} onChange={e=>update({minutes:Number(e.target.value)})}/></label>
         <datalist id="intervals">{[5,15,30,60,360,720,1440].map(n=><option key={n} value={n}/>)}</datalist>
@@ -321,7 +328,7 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
         </div>
         <div id="watch-interval-error" role="alert">{intervalError}</div>
         <details key={editing || "new"} ><summary>{cfg.intelligent?"更多选项":"手动设置"}</summary>
-        <label><input type="checkbox" checked={cfg.intelligent} onChange={e=>update({intelligent:e.target.checked,...(e.target.checked?{exclude:"",every:false,include:cfg.mode==="keyword"?cfg.include:"",...(newBase?{ignore:""}:{})}:{})})}/>智能判断是否值得提醒</label>
+        {cfg.mode!=="counter" && <label><input type="checkbox" checked={cfg.intelligent} onChange={e=>update({intelligent:e.target.checked,...(e.target.checked?{exclude:"",every:false,include:cfg.mode==="keyword"?cfg.include:"",...(newBase?{ignore:""}:{})}:{})})}/>智能判断是否值得提醒</label>}
         <label>名称<input placeholder={cfg.intelligent?"自动生成":"请填写名称"} value={cfg.name} onChange={e=>update({name:e.target.value})}/></label>
         {!cfg.intelligent && <>
         <label>提醒条件<select disabled={!newBase} value={cfg.mode} onChange={e=>update({mode:e.target.value})}>
@@ -335,7 +342,7 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
         </>}
         {editing && !cfg.client && !reset && <button onClick={()=>rebuild(true)}>重新分析监控范围</button>}
         </details>
-        {cfg.intelligent && <small>点击「分析并预览」会将内容片段发给已配置的模型。登录或动态网页请用悬浮球选择区域。</small>}
+        {cfg.intelligent && cfg.mode!=="counter" && <small>点击「分析并预览」会将内容片段发给已配置的模型。登录或动态网页请用悬浮球选择区域。</small>}
         {editing && reset && <small>保存后将以本次预览为起点，重建监控版本。</small>}
         {cfg.client && cfg.intelligent && <small>如需更换跟踪的条目或字段，请在原网页用悬浮球重新分析选区。</small>}
         {rows.length>0 && <strong>{cfg.name} · {cfg.mode==="list"?`识别到 ${rows.length} 条`:cfg.mode==="keyword"?"匹配关键词":"跟踪文字变化"}</strong>}
@@ -354,6 +361,7 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
         {rows.length>0 && <pre>{previewRows(rows,cfg)}</pre>}
       </fieldset>
       : <>
+      <MonitorNotificationSettings/>
       {listError && <div className="watch-background-hint" role="alert">
         <span>{listError}</span>
         <button type="button" disabled={busy} onClick={()=>{setListError("");setRefresh(v=>v+1)}}>重新加载</button>
@@ -406,7 +414,7 @@ export function MonitorManager({changed,background}:{changed:(removedId?:string)
           <small>{date(event.created_at)} · {event.summary || event.reason || "等待判断"}</small>
           {event.reason && event.summary && <small>判断依据 · {event.reason}</small>}
           {event.status==="notified" && /^https?:\/\//i.test(event.url) && <a href={event.url} target="_blank" rel="noreferrer">打开原网页</a>}
-          {t.config.intelligent && event.status==="notified" && <button disabled={busy} onClick={()=>refine(t,event)}>以后忽略类似变化…</button>}
+          {t.config.intelligent && t.config.mode!=="counter" && event.status==="notified" && <button disabled={busy} onClick={()=>refine(t,event)}>以后忽略类似变化…</button>}
         </div>)}
         {versionId===t.id && history.map(v=><details key={v.stamp}><summary>{v.stamp?"变更前 · "+date(v.stamp*1000):"当前版本"}</summary><pre>{previewRows(v.rows,t.config)}</pre></details>)}
       </article>})}

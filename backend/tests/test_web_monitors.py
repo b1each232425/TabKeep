@@ -41,6 +41,109 @@ class WebMonitorTests(unittest.TestCase):
     def count(self):
         return db.list_items(None, 100, 0, ["web_monitor"])[1]
 
+    def start_counter(self, **kwargs):
+        cfg = monitors.Config(
+            url="https://example.org/model", name="模型", mode="counter", client="edge",
+            selector="#downloads", intelligent=True, intent="下载量每增加20就提醒一次",
+            counter={"label": "下载量", "step": 20, "signal": "label"}, **kwargs,
+        )
+        setup = monitors.Setup(config=cfg, rows=[{"text": "116"}])
+        self.assertEqual(monitors.preview_selection(setup)[0]["text"], "116")
+        self.id = monitors.create(setup)["id"]
+        self.client = cfg.client
+
+    def test_price_crossing_and_reentry(self) -> None:
+        cfg = monitors.Config(
+            url="https://example.org/game", name="游戏", mode="counter", client="edge",
+            selector="#price", intelligent=True, intent="价格低于99.9元提醒我",
+            counter={"label": "价格", "step": 99.9, "signal": "manual", "unit": "¥", "op": "lt"},
+        )
+        setup = monitors.Setup(config=cfg, rows=[{"text": "120.50"}])
+        self.assertIn("低于¥99.9", monitors.preview_selection(setup)[0]["condition"])
+        self.id = monitors.create(setup)["id"]
+        self.client = cfg.client
+        for value, count in [("99.9", 0), ("99.89", 1), ("80", 1), ("100", 1), ("98", 2)]:
+            self.submit(value)
+            self.assertEqual(self.count(), count)
+        self.assertTrue(all(e["model"] == "local-metric" for e in monitors.events(self.id)))
+
+    def test_decimal_steps_and_thresholds(self) -> None:
+        cfg = monitors.Config(url="https://example.org/", mode="counter", twice=True,
+                              counter={"label": "好评率", "step": 0.1, "signal": "label", "unit": "%", "op": "down"})
+        before = {"text": "90.3"}
+        now = {"text": "89.99"}
+        self.assertEqual(monitors._counter_change(cfg, before, now, []), (True, []))
+        _, events = monitors._counter_change(cfg, before, now, [{"text": "90.1"}])
+        self.assertEqual(now["milestone"], "90.1")
+        self.assertIn("90%", events[0]["content"])
+        for op, hits in [("ge", True), ("le", True), ("gt", False), ("lt", False)]:
+            cfg.counter.op = op
+            old = {"text": "0" if op in ("ge", "gt") else "1"}
+            self.assertEqual(monitors._counter_change(cfg, old, {"text": "0.1"}, []), (hits, []))
+            _, events = monitors._counter_change(cfg, old, {"text": "0.1"}, [{"text": "0.1"}])
+            self.assertEqual(bool(events), hits)
+
+    def test_counter_remembers_milestones_between_checks(self):
+        self.start_counter()
+        for value in ("119", "134", "135", "1.2K"):
+            self.submit(value)
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(monitors.checks(self.id)["current"]["samples"][0]["values"], {"下载量": "135", "下次提醒": "136"})
+        self.submit("136")
+        self.assertEqual(self.count(), 1)
+        for value in ("136", "100", "136", "155"):
+            self.submit(value)
+        self.assertEqual(self.count(), 1)
+        self.submit("181")
+        self.assertEqual(self.count(), 2)
+        self.submit("195")
+        self.assertEqual(self.count(), 2)
+        self.submit("196")
+        self.assertEqual(self.count(), 3)
+        self.assertTrue(all(e["model"] == "local-metric" for e in monitors.events(self.id)))
+        with db.connect() as c:
+            messages = [row[0] for row in c.execute("SELECT message FROM watch_notices ORDER BY rowid")]
+            self.assertEqual(len(messages), 3)
+            self.assertIn("136", messages[0])
+            self.assertIn("196", messages[1])
+            self.assertFalse(c.execute("SELECT 1 FROM news_agent_tasks WHERE source_id=?", (self.id,)).fetchone())
+
+    def test_counter_requires_confirmed_integer_and_keeps_notification_preference(self):
+        self.start_counter(twice=True, notify=False)
+        self.submit("136")
+        self.submit("130")
+        self.submit("136", "156")
+        self.assertEqual(self.count(), 0)
+        self.submit("137")
+        self.assertEqual(self.count(), 0)
+        self.submit("142")
+        self.assertEqual(self.count(), 1)
+        with db.connect() as c:
+            self.assertFalse(c.execute("SELECT 1 FROM watch_notices").fetchone())
+        cfg = monitors.Config(**monitors.listing()[0]["config"])
+        cfg.intent = "下载量每增加100就提醒一次"
+        with self.assertRaises(monitors.HTTPException):
+            monitors.control(self.id, "edit", cfg)
+
+    def test_counter_needs_consecutive_samples_after_failed_check(self) -> None:
+        self.start_counter(twice=True)
+        self.submit("137")
+        self.submit("141")
+        self.assertEqual(len(monitors.poll("edge")["notices"]), 1)
+        self.submit("156")
+        self.assertTrue(monitors.listing()[0]["confirming"])
+
+        monitors.complete(self.next_job(), error="页面未能稳定加载")
+        self.assertFalse(monitors.listing()[0]["confirming"])
+        self.assertEqual(monitors.checks(self.id)["current"]["samples"][0]["values"]["下次提醒"], "156")
+        self.submit("157")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(monitors.poll("edge")["notices"], [])
+        self.submit("160")
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(len(monitors.poll("edge")["notices"]), 1)
+        self.assertEqual(monitors.checks(self.id)["current"]["samples"][0]["values"]["下次提醒"], "176")
+
     def test_checks_keep_values_separate_from_decisions_and_old_logs(self) -> None:
         self.create(client="edge", intelligent=True, mode="list", intent="Work 12 浏览量超过10",
                     list_fields=["field:浏览量"])
@@ -210,6 +313,59 @@ class WebMonitorTests(unittest.TestCase):
         self.assertTrue(monitors.listing()[0]["paused"])
         self.assertEqual(monitors.versions(self.id)[0]["rows"][0]["text"], "original")
         monitors.complete(job, [{"text": "stale"}])
+        self.assertEqual(self.count(), 0)
+
+    def test_interrupted_confirmation_after_manual_pause(self) -> None:
+        self.create(client="edge", twice=True)
+        self.submit("changed")
+        monitors.control(self.id, "pause")
+        monitors.control(self.id, "resume")
+        monitors.complete(monitors.lease("edge")[0], [{"text": "changed"}])
+        self.assertEqual(self.count(), 0)
+        self.submit("changed")
+        self.assertEqual(self.count(), 1)
+
+    def test_interrupted_confirmation_after_lost_job(self) -> None:
+        self.create(client="edge", twice=True)
+        self.submit("changed")
+        lost = self.next_job()
+        # 浏览器断线时可能根本没有提交结果，新一轮不能沿用此前待确认的样本。
+        with patch.object(monitors.time, "time", return_value=monitors.listing()[0]["expires"] + 1):
+            retry, = monitors.lease("edge")
+            monitors.complete(lost, [{"text": "stale"}])
+            monitors.complete(retry, [{"text": "changed"}])
+            self.assertEqual(self.count(), 0)
+            self.assertTrue(monitors.listing()[0]["confirming"])
+            self.submit("changed")
+            self.assertEqual(self.count(), 1)
+
+    def test_empty_public_region_retries_without_pausing_or_replacing_baseline(self) -> None:
+        self.create()
+        url = "https://example.org/"
+        fetch = AsyncMock(return_value=((b"<body></body>", url), {}))
+        with patch.object(monitors, "download", fetch):
+            asyncio.run(monitors.check_public([self.next_job()]))
+            task, = monitors.listing()
+            self.assertFalse(task["paused"])
+            self.assertTrue(task["last_error"])
+            self.assertEqual(monitors.poll("edge")["notices"], [])
+            self.assertEqual(monitors.versions(self.id)[0]["rows"][0]["text"], "original")
+            fetch.return_value = ((b"<body>recovered</body>", url), {})
+            with patch.object(monitors.time, "time", return_value=task["due"] + 1):
+                retry, = monitors.lease("")
+                asyncio.run(monitors.check_public([retry]))
+                self.assertEqual(len(monitors.poll("edge")["notices"]), 1)
+        self.assertIsNone(monitors.listing()[0]["last_error"])
+        self.assertEqual(self.count(), 1)
+
+    def test_explicit_login_page_still_pauses_immediately(self) -> None:
+        self.create()
+        login = (b'<body><input type="password"></body>', "https://example.org/")
+        with patch.object(monitors, "download", AsyncMock(return_value=(login, {}))):
+            asyncio.run(monitors.check_public([self.next_job()]))
+        self.assertTrue(monitors.listing()[0]["paused"])
+        notice, = monitors.poll("edge")["notices"]
+        self.assertIn("登录", notice["notice"])
         self.assertEqual(self.count(), 0)
 
     def test_confirmation_and_stop_retains_or_removes_feed_items(self):

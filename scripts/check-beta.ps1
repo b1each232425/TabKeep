@@ -59,7 +59,8 @@ try {
     Invoke-TabKeepCheck "pnpm" @("--dir", "extension", "build")
     $manifest = Get-Content -Raw extension/build/chrome-mv3-prod/manifest.json | ConvertFrom-Json
     if ($manifest.version -ne $version -or $manifest.incognito -ne "not_allowed" -or
-        $manifest.permissions -contains "history" -or $manifest.optional_permissions -notcontains "history") {
+        $manifest.permissions -contains "history" -or $manifest.optional_permissions -notcontains "history" -or
+        $manifest.permissions -contains "bookmarks" -or $manifest.optional_permissions -notcontains "bookmarks") {
         throw "Unexpected production extension version or permissions"
     }
     Write-Output "TabKeep $version checks passed. No installer was built."

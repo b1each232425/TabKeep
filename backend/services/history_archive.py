@@ -1,12 +1,13 @@
 """浏览历史与兴趣事件共用写入事务，独立保存和清理。"""
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from services import activity
 from services.history_recall import indexing
 
 
-def initialize(conn):
+def initialize(conn: sqlite3.Connection) -> None:
     for sql in (
         """CREATE TABLE IF NOT EXISTS history_pages(
             id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, title TEXT NOT NULL, domain TEXT NOT NULL)""",
@@ -32,7 +33,7 @@ def initialize(conn):
                 FROM interest_events WHERE event_type='history_visit'
                 AND origin IN ('browser_extension','browser_history') ORDER BY occurred_at"""):
             record(conn, dict(row), (None, set()))
-    expire(conn, policy(conn)[0])
+    expire(conn, policy(conn)[0], check_orphans=True)
 
 
 def policy(conn):
@@ -43,11 +44,13 @@ def policy(conn):
     return cutoff, set(json.loads(blocked))
 
 
-def expire(conn, cutoff):
+def expire(conn: sqlite3.Connection, cutoff: str | None, *, check_orphans: bool = False) -> None:
     if cutoff:
-        activity.trim(conn, cutoff)
-        conn.execute("DELETE FROM history_visits WHERE at < ?", (cutoff,))
-        prune(conn)
+        removed_activity = activity.trim(conn, cutoff)
+        removed_visits = conn.execute("DELETE FROM history_visits WHERE at < ?", (cutoff,)).rowcount
+        # 启动时仍清理旧库遗留的孤立页面。日常检查只在移除引用后扫描页面。
+        if check_orphans or removed_activity or removed_visits:
+            prune(conn)
 
 
 def prune(conn):

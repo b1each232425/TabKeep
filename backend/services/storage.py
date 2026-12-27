@@ -5,7 +5,7 @@
   1. 路径常量
   2. 内存状态 + 文件锁
   3. 初始化 init():从 data/config.json 读
-  4. 私有 _persist():把内存状态写回 config.json
+  4. 私有 _save_changes():配置写回成功后更新内存
   5. getter:get_model_config / get_tab_categories / get_note_adapter / get_api_token
   6. sync_config():合并式同步,只覆盖前端实际传的字段
 
@@ -15,9 +15,9 @@ import json
 import os
 import threading
 import secrets
+from hashlib import sha256
 from pathlib import Path
 
-from logger import logger
 from services import config_vault
 from schemas.knowledge import DEFAULT_EMBEDDING_BASE_URL
 from schemas.config import ModelConfig, NoteAdapterConfig, SyncConfigRequest, TabCategory
@@ -43,6 +43,7 @@ CONFIG_FILE = DATA_DIR / "config.json"
 # 模块级内存状态(单例)
 # ─────────────────────────────────────────────────────────────
 _lock = threading.Lock()
+_SEARCH_PROVIDERS = ("tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou")
 _state: dict = {
     "modelConfig": None,
     "tabCategories": [],
@@ -50,14 +51,8 @@ _state: dict = {
     "knowledgeConfig": None,
     "summaryTemplate": None,
     "apiToken": None,
-    "newsSearchPreferences": {
-        "tieba": False,
-        "zhihu": False,
-        "weibo": False,
-        "douyin": False,
-        "bilibili": False,
-        "kuaishou": False,
-    },
+    "newsReaderPreferences": {},
+    "newsSearchPreferences": dict.fromkeys(_SEARCH_PROVIDERS, False),
 }
 
 
@@ -72,58 +67,60 @@ def init() -> None:
     - 配置或凭据读取失败时保留原文件并中止初始化
     """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not CONFIG_FILE.exists():
-        return
-    try:
-        with CONFIG_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        migrate = config_vault.restore(data)
-        _state["legacyEmbeddingKey"] = data.get("legacyEmbeddingKey")
-        _state["credentials"] = data.get("credentials", {})
-        _state["modelConfig"] = data.get("modelConfig")
-        _state["tabCategories"] = data.get("tabCategories", [])
-        _state["noteAdapter"] = data.get("noteAdapter")
-        _state["knowledgeConfig"] = data.get("knowledgeConfig")
-        knowledge = _state["knowledgeConfig"]
-        if knowledge:
-            emb = knowledge.get("embedding") or {}
-            if not emb.get("customEndpoint") and (emb.get("baseURL") or DEFAULT_EMBEDDING_BASE_URL).rstrip("/") != DEFAULT_EMBEDDING_BASE_URL:
-                # 旧供应商的密钥和资料都不能自动发送到新地址。
-                if emb.get("apiKey"):
-                    _state["legacyEmbeddingKey"] = emb["apiKey"]
-                emb.update(enabled=False, apiKey="")
-                migrate = True
-            _state["knowledgeConfig"] = KnowledgeConfig(**knowledge).model_dump()
-        _state["summaryTemplate"] = data.get("summaryTemplate")
-        _state["collection"] = data.get("collection")
-        _state["siyuanCollection"] = data.get("siyuanCollection")
-        _state["apiToken"] = data.get("apiToken")
-        _state["pairedBrowsers"] = data.get("pairedBrowsers", {})
-        preferences = data.get("newsSearchPreferences")
-        _state["newsSearchPreferences"] = {
-            "tieba": bool(preferences.get("tieba", False)) if isinstance(preferences, dict) else False,
-            "zhihu": bool(preferences.get("zhihu", False)) if isinstance(preferences, dict) else False,
-            "weibo": bool(preferences.get("weibo", False)) if isinstance(preferences, dict) else False,
-            "douyin": bool(preferences.get("douyin", False)) if isinstance(preferences, dict) else False,
-            "bilibili": bool(preferences.get("bilibili", False)) if isinstance(preferences, dict) else False,
-            "kuaishou": bool(preferences.get("kuaishou", False)) if isinstance(preferences, dict) else False,
-        }
-        if migrate:
-            config_vault.persist(CONFIG_FILE, _state, {})
-    except (ValueError, OSError, RuntimeError) as error:
-        # 禁止在读取失败时以空配置继续运行，避免下次同步覆盖旧文件。
-        raise RuntimeError("无法读取配置或迁移 Windows 凭据，请检查本机配置与凭据管理器") from error
+    with _lock:
+        if not CONFIG_FILE.exists():
+            return
+        try:
+            with CONFIG_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("配置格式错误")
+            _state.update(_restore_config(data))
+        except (ValueError, OSError, RuntimeError) as error:
+            # 禁止在读取失败时以空配置继续运行，避免下次同步覆盖旧文件。
+            raise RuntimeError("无法读取配置或迁移 Windows 凭据，请检查本机配置与凭据管理器") from error
+
+
+def _restore_config(data: dict) -> dict:
+    """先在独立配置中恢复和迁移，全部成功后再由调用方更新运行状态。"""
+    migrate = config_vault.restore(data)
+    loaded = {
+        "legacyEmbeddingKey": data.get("legacyEmbeddingKey"),
+        "credentials": data.get("credentials", {}),
+        "modelConfig": data.get("modelConfig"),
+        "tabCategories": data.get("tabCategories", []),
+        "noteAdapter": data.get("noteAdapter"),
+        "knowledgeConfig": data.get("knowledgeConfig"),
+        "summaryTemplate": data.get("summaryTemplate"),
+        "collection": data.get("collection"),
+        "siyuanCollection": data.get("siyuanCollection"),
+        "apiToken": data.get("apiToken"),
+        "pairedBrowsers": data.get("pairedBrowsers", {}),
+        "newsReaderPreferences": data.get("newsReaderPreferences", {}),
+        "newsSearchPreferences": _search_preferences(data.get("newsSearchPreferences")),
+    }
+    knowledge = loaded["knowledgeConfig"]
+    if knowledge:
+        emb = knowledge.get("embedding") or {}
+        url = (emb.get("baseURL") or DEFAULT_EMBEDDING_BASE_URL).rstrip("/")
+        if not emb.get("customEndpoint") and url != DEFAULT_EMBEDDING_BASE_URL:
+            # 旧供应商的密钥和资料都不能自动发送到新地址。
+            if emb.get("apiKey"):
+                loaded["legacyEmbeddingKey"] = emb["apiKey"]
+            knowledge = {**knowledge, "embedding": {**emb, "enabled": False, "apiKey": ""}}
+            migrate = True
+        loaded["knowledgeConfig"] = KnowledgeConfig(**knowledge).model_dump()
+    if migrate:
+        # 混合新旧格式时复用已验证的凭据引用，只为待迁移的密钥新建条目。
+        config_vault.persist(CONFIG_FILE, loaded, data)
+    return loaded
 
 
 # ─────────────────────────────────────────────────────────────
 # 私有:落盘
 # ─────────────────────────────────────────────────────────────
-def _persist() -> None:
-    """把当前 _state 写回 config.json。调用方需已持有 _lock。"""
-    config_vault.persist(CONFIG_FILE, _state, _state)
-
-
 def _save_changes(changes: dict) -> None:
+    """持有 _lock 时调用，写入失败不应影响当前配置或后续无关的保存。"""
     updated = {**_state, **changes}
     config_vault.persist(CONFIG_FILE, updated, _state)
     _state.update(updated)
@@ -223,37 +220,35 @@ def get_api_token() -> str | None:
     return str(token) if token else None
 
 
+def get_news_reader_preferences() -> dict[str, str]:
+    with _lock:
+        values = _state.get("newsReaderPreferences")
+        return dict(values) if isinstance(values, dict) else {}
+
+
+def save_news_reader_preferences(values: dict[str, str]) -> None:
+    with _lock:
+        _save_changes({"newsReaderPreferences": dict(values)})
+
+
+def _search_preferences(values: object) -> dict[str, bool]:
+    preferences = values if isinstance(values, dict) else {}
+    return {key: bool(preferences.get(key, False)) for key in _SEARCH_PROVIDERS}
+
+
 def get_news_search_preferences() -> dict[str, bool]:
     """读取话题搜索的逐平台授权搜索偏好，默认均关闭。"""
-    preferences = _state.get("newsSearchPreferences")
-    if not isinstance(preferences, dict):
-        return {
-            "tieba": False,
-            "zhihu": False,
-            "weibo": False,
-            "douyin": False,
-            "bilibili": False,
-            "kuaishou": False,
-        }
-    return {
-        "tieba": bool(preferences.get("tieba", False)),
-        "zhihu": bool(preferences.get("zhihu", False)),
-        "weibo": bool(preferences.get("weibo", False)),
-        "douyin": bool(preferences.get("douyin", False)),
-        "bilibili": bool(preferences.get("bilibili", False)),
-        "kuaishou": bool(preferences.get("kuaishou", False)),
-    }
+    return _search_preferences(_state.get("newsSearchPreferences"))
 
 
 def set_news_search_preference(provider: str, use_authenticated: bool) -> dict[str, bool]:
     """保存单个平台的授权搜索偏好，不接触登录凭据。"""
-    if provider not in {"tieba", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"}:
+    if provider not in _SEARCH_PROVIDERS:
         raise ValueError("该平台不支持授权搜索偏好")
     with _lock:
         preferences = get_news_search_preferences()
         preferences[provider] = bool(use_authenticated)
-        _state["newsSearchPreferences"] = preferences
-        _persist()
+        _save_changes({"newsSearchPreferences": preferences})
         return dict(preferences)
 
 
@@ -278,17 +273,35 @@ def get_collection() -> CollectionSettings:
     return CollectionSettings.model_validate(_state.get(_collection_key()) or {})
 
 
-def set_collection(options: CollectionSettings) -> None:
+class CollectionChanged(RuntimeError):
+    """目录检查期间，另一个操作切换了笔记库或保存了归档设置。"""
+
+
+def _collection_revision(note: NoteAdapterConfig | None, options: CollectionSettings) -> str:
+    # 版本仅用于检测过期编辑，凭据不参与标记，也不回传笔记库路径。
+    target = note.model_dump_json(exclude={"token"}) if note else ""
+    return sha256((target + "\n" + options.model_dump_json()).encode("utf-8")).hexdigest()
+
+
+def collection_snapshot() -> tuple[NoteAdapterConfig | None, CollectionSettings, str]:
     with _lock:
-        _state[_collection_key()] = options.model_dump()
-        _persist()
+        note, options = get_note_adapter(), get_collection()
+        return note, options, _collection_revision(note, options)
+
+
+def set_collection(options: CollectionSettings, expected_revision: str | None = None) -> str:
+    with _lock:
+        note = get_note_adapter()
+        if expected_revision is not None and _collection_revision(note, get_collection()) != expected_revision:
+            raise CollectionChanged
+        _save_changes({_collection_key(): options.model_dump()})
+        return _collection_revision(note, options)
 
 
 def set_summary_template(template: SummaryTemplateOptions) -> None:
     """保存网页摘要模板，供桌面端和浏览器扩展共用。"""
     with _lock:
-        _state["summaryTemplate"] = template.model_dump()
-        _persist()
+        _save_changes({"summaryTemplate": template.model_dump()})
 
 
 def set_knowledge_config(config: KnowledgeConfig) -> None:
@@ -312,7 +325,7 @@ def sync_config(req: SyncConfigRequest) -> None:
         sent = req.model_fields_set
         changes = {}
         if "modelConfig" in sent:
-            model = req.modelConfig
+            model = req.modelConfig.model_copy() if req.modelConfig else None
             old = _saved_model_config()
             if model:
                 if old and "enabled" not in model.model_fields_set:
@@ -322,14 +335,13 @@ def sync_config(req: SyncConfigRequest) -> None:
         if "tabCategories" in sent:
             changes["tabCategories"] = [c.model_dump() for c in (req.tabCategories or [])]
         if "noteAdapter" in sent:
-            note = req.noteAdapter
+            note = req.noteAdapter.model_copy() if req.noteAdapter else None
             if note:
                 note.token = resolve_note_token(note)
             changes["noteAdapter"] = note.model_dump() if note else None
-        if "knowledgeConfig" in sent:
-            changes["knowledgeConfig"] = _knowledge_data(req.knowledgeConfig) if req.knowledgeConfig else None
         if req.embedding is not None:
-            knowledge = get_knowledge_config()
-            knowledge.embedding = req.embedding
-            changes["knowledgeConfig"] = _knowledge_data(knowledge)
+            knowledge = req.knowledgeConfig or get_knowledge_config()
+            changes["knowledgeConfig"] = _knowledge_data(knowledge.model_copy(update={"embedding": req.embedding}))
+        elif "knowledgeConfig" in sent:
+            changes["knowledgeConfig"] = _knowledge_data(req.knowledgeConfig) if req.knowledgeConfig else None
         _save_changes(changes)

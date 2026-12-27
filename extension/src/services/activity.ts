@@ -18,10 +18,12 @@ const key = "tkForegroundActivity"
 const alarm = "tkActivityCheck"
 let state: State
 let verified = false
+// 标签编号只在本次后台进程有效，不写入历史或上传。
+let foregroundTabId: number | undefined
 const offlineLimit = 15 * 60_000
 let chain = Promise.resolve()
 
-async function sample(at: number, available: boolean): Promise<Point | undefined> {
+async function sample(at: number, available: boolean): Promise<{ tabId: number; point: Point } | undefined> {
   if (!available || !state.options.enabled) return
   const win = await chrome.windows.getLastFocused()
   if (!win.focused || win.incognito || win.state === "minimized" || win.id == null) return
@@ -41,7 +43,7 @@ async function sample(at: number, available: boolean): Promise<Point | undefined
     })
     if (!result?.result) return
   }
-  return { url: tab.url, media: idle === "idle", start: at }
+  return { tabId: tab.id, point: { url: tab.url, media: idle === "idle", start: at } }
 }
 
 function enqueue(work: () => Promise<void>) {
@@ -67,7 +69,7 @@ async function upload(available: boolean) {
   }
 }
 
-function check(sync = false, reset = false) {
+function check(sync = false, reset = false, departedTabId?: number) {
   const at = Date.now()
   enqueue(async () => {
     if (!state) {
@@ -76,6 +78,9 @@ function check(sync = false, reset = false) {
       }
     }
     if (!verified && !sync) return
+    // 等先到的激活、换窗事件处理完再判断。只有明确离开的是后台页才跳过采样。
+    if (departedTabId !== undefined && state.last && foregroundTabId !== undefined &&
+        departedTabId !== foregroundTabId && chrome.idle) return
     const refresh = sync || !verified || (state.segments.length >= 50 && at - (state.verifiedAt ?? 0) < 60000)
     let online = false
     if (refresh) {
@@ -120,13 +125,15 @@ function check(sync = false, reset = false) {
       return
     }
     verified = true
-    const available = !!chrome.idle && await chrome.permissions.contains({ permissions: ["idle"] })
+    const available = !!chrome.idle && await chrome.permissions.contains({ permissions: ["idle"] }).catch(() => false)
     if (available) chrome.idle.setDetectionInterval(state.options.idle * 60)
     const last = state.last
-    if (!reset && last && at > last.start && at - last.start <= 120000) {
+    if (available && !reset && last && at > last.start && at - last.start <= 120000) {
       state.segments.push({ ...last, end: at, id: crypto.randomUUID() })
     }
-    state.last = await sample(at, available).catch(() => undefined)
+    const sampled = await sample(at, available).catch(() => undefined)
+    foregroundTabId = sampled?.tabId
+    state.last = sampled?.point
     if (available && state.options.enabled && (sync || state.last)) state.checks.push(at)
     // 限制离线缓存体积，优先保留最近的片段。
     state.checks = state.checks.slice(-4320)
@@ -147,7 +154,9 @@ chrome.tabs.onActivated.addListener(() => check())
 chrome.tabs.onUpdated.addListener((_, change, tab) => {
   if (tab.active && (change.url || change.audible !== undefined)) check()
 })
-chrome.tabs.onRemoved.addListener(() => check())
+chrome.tabs.onRemoved.addListener(id => check(false, false, id))
+chrome.tabs.onDetached?.addListener(id => check(false, false, id))
+chrome.tabs.onAttached?.addListener(() => check())
 chrome.windows.onFocusChanged.addListener(() => check())
 chrome.windows.onRemoved.addListener(() => check())
 chrome.idle?.onStateChanged.addListener(() => check())

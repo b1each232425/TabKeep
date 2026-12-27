@@ -3,6 +3,7 @@
 import argparse
 import multiprocessing
 from multiprocessing.connection import Connection
+import os
 from pathlib import Path
 import threading
 import time
@@ -20,6 +21,7 @@ def serve(port: int, control: Connection, sessions: dict[str, tuple[float, bool]
         "dev_app:app",
         host="127.0.0.1",
         port=port,
+        access_log=False,
         loop="asyncio:ProactorEventLoop",
         timeout_graceful_shutdown=10,
     )
@@ -42,17 +44,30 @@ def serve(port: int, control: Connection, sessions: dict[str, tuple[float, bool]
         pass
 
 
-def source_versions() -> dict[Path, int]:
-    # 只监视运行代码，避免修改测试或写入数据触发服务重启。
-    root = Path(__file__).parent
-    files = list(root.glob("*.py"))
-    for directory in ("routers", "schemas", "services", "models", "evaluation"):
-        files.extend((root / directory).rglob("*.py"))
-    versions: dict[Path, int] = {}
-    for path in files:
+def source_versions() -> dict[str, tuple[int, int]]:
+    # Windows 的目录项已包含时间和大小，无需每半秒重新打开每个文件查询。
+    root = str(Path(__file__).parent)
+    watched = {"routers", "schemas", "services", "models", "evaluation"}
+    versions: dict[str, tuple[int, int]] = {}
+    pending = [root]
+    while pending:
+        directory = pending.pop()
         try:
-            versions[path] = path.stat().st_mtime_ns
-        except FileNotFoundError:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name == "__pycache__" or (directory == root and entry.name not in watched):
+                            continue
+                        if hasattr(entry, "is_junction") and entry.is_junction():
+                            continue
+                        pending.append(entry.path)
+                    elif entry.name.lower().endswith(".py") and entry.is_file(follow_symlinks=False):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue  # 编辑器刚刚替换了文件，下次扫描会读到新版本。
+                        versions[entry.path] = (info.st_mtime_ns, info.st_size)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
     return versions
 

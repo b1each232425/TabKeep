@@ -15,7 +15,9 @@ $ReleaseDir = Join-Path $Root.Path ".release\backend"
 $WorkDir = Join-Path $ReleaseDir "build"
 $DistDir = Join-Path $ReleaseDir "dist"
 $SpecPath = Join-Path $BackendDir "tabkeep_backend.spec"
-$ExecutablePath = Join-Path $DistDir "tabkeep-backend.exe"
+$PackageDir = Join-Path $DistDir "tabkeep-backend"
+$ExecutablePath = Join-Path $PackageDir "tabkeep-backend.exe"
+$RuntimeDir = Join-Path $PackageDir "backend-runtime"
 
 . (Join-Path $PSScriptRoot "resolve-python.ps1")
 
@@ -102,7 +104,7 @@ function Invoke-BackendSmokeTest {
   } finally {
     $stopwatch.Stop()
     if ($process -and -not $process.HasExited) {
-      # The onefile launcher starts a child that owns the HTTP listener.
+      # 同时回收冒烟测试期间创建的子进程。
       $process.Kill($true)
       $process.WaitForExit()
     }
@@ -158,12 +160,20 @@ if (-not (Test-Path -LiteralPath $ExecutablePath)) {
   throw "Backend build completed without producing $ExecutablePath"
 }
 
+foreach ($resource in @("base_library.zip", "web_static\index.html", "ocr-components\manifest.json", "package.json")) {
+  if (-not (Test-Path -LiteralPath (Join-Path $RuntimeDir $resource) -PathType Leaf)) {
+    throw "Missing backend runtime resource: $resource"
+  }
+}
+
 if (-not $SkipSmokeTest) {
+  # 运行库可以放在联接目录，迁移测试必须使用独立、未重定向的数据目录。
+  $smokeData = Join-Path $Root.Path (".tmp\release-smoke-" + [guid]::NewGuid().ToString("N") + "\backend\data")
   Invoke-BackendSmokeTest `
     -Executable $ExecutablePath `
-    -DataDir (Join-Path $ReleaseDir "smoke-data\backend\data") `
+    -DataDir $smokeData `
     -TimeoutSeconds $SmokeTimeoutSeconds
-  if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir "smoke-data\backend\data\data-version.json"))) {
+  if (-not (Test-Path -LiteralPath (Join-Path $smokeData "data-version.json"))) {
     throw "Packaged backend did not run the release data migration."
   }
 }
@@ -174,6 +184,6 @@ $TauriBinary = Join-Path $TauriBinaryDir "tabkeep-backend-$TargetTriple.exe"
 New-Item -ItemType Directory -Force -Path $TauriBinaryDir | Out-Null
 Copy-Item -LiteralPath $ExecutablePath -Destination $TauriBinary -Force
 
-$sizeMb = [Math]::Round((Get-Item -LiteralPath $ExecutablePath).Length / 1MB, 1)
+$sizeMb = [Math]::Round((Get-ChildItem -LiteralPath $PackageDir -File -Recurse | Measure-Object Length -Sum).Sum / 1MB, 1)
 Write-Host "[TabKeep] Backend built: $ExecutablePath ($sizeMb MB)" -ForegroundColor Green
 Write-Host "[TabKeep] Tauri sidecar: $TauriBinary" -ForegroundColor Green

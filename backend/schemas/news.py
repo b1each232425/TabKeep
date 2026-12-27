@@ -1,8 +1,8 @@
 """资讯订阅 API 的请求与响应模型。"""
 
 import re
-from datetime import datetime, timedelta, timezone
-from typing import Literal
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -40,26 +40,57 @@ class NewsSourceCreateRequest(BaseModel):
         return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query, ""))
 
 
+NewsSourceType = Literal[
+    "rss", "tieba", "xiaoheihe", "nga", "steam_forum", "coolapk",
+    "github", "civitai", "huggingface", "steam", "web_monitor",
+]
+
+
+class NewsSourceBatch(BaseModel):
+    sourceIds: list[str] = Field(min_length=1, max_length=500)
+
+
+class NewsScheduleRequest(NewsSourceBatch):
+    paused: bool | None = Field(default=None, strict=True)
+    minutes: Literal[0, 30, 60, 120, 360, 720, 1440, 4320, 10080] | None = None
+
+    @model_validator(mode="after")
+    def require_update(self) -> "NewsScheduleRequest":
+        if self.paused is None and self.minutes is None:
+            raise ValueError("请选择刷新状态或频率。")
+        return self
+
+
+class NewsScheduleResponse(BaseModel):
+    updated: int
+
+
 class NewsSource(BaseModel):
     id: str
     url: str
     title: str
     iconUrl: str | None = None
-    sourceType: Literal["rss", "tieba", "xiaoheihe", "nga", "steam_forum", "coolapk", "github", "civitai", "huggingface", "steam", "web_monitor"] = "rss"
+    sourceType: NewsSourceType = "rss"
     xiaoheiheSection: Literal["news", "discount", "topic"] | None = None
     xiaoheihePlatform: Literal["pc", "switch", "psn", "xbox"] | None = None
     xiaoheiheTopicId: str | None = None
     isActive: bool
     createdAt: str
     lastCheckedAt: str | None = None
+    nextRetryAt: str | None = None
+    nextRefreshAt: str | None = None
+    refreshPaused: bool = False
+    refreshMinutes: int = 0
     lastSuccessAt: str | None = None
     lastError: str | None = None
     itemCount: int = 0
+    unreadCount: int = 0
 
 
 class NewsSourceListResponse(BaseModel):
     items: list[NewsSource]
     totalItemCount: int = 0
+    unreadCount: int = 0
 
 
 class GitHubStarredRepository(BaseModel):
@@ -249,21 +280,35 @@ class DailyEdition(DailySchedule):
     modelAvailable: bool = False
 
 
-class NewsItem(BaseModel):
-    sourceType: str | None = None
+class NewsItemProcessingRequest(BaseModel, extra="forbid"):
+    ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(min_length=1, max_length=100)
+
+
+class NewsItemEnrichment(BaseModel):
     id: str
-    sourceId: str
-    sourceTitle: str
-    title: str
     translatedTitle: str | None = None
+    translatedContent: str | None = None
     agentSummary: str | None = None
     agentHighlights: list[str] = Field(default_factory=list)
     agentStatus: Literal[
         "pending", "waiting_model", "processing", "retry", "completed", "failed", "superseded", "skipped"
     ] | None = None
+
+
+class NewsItemProcessingUpdate(NewsItemEnrichment):
+    content: str | None = None
+    fetchedAt: str | None = None
+
+
+class NewsItem(NewsItemEnrichment):
+    isRead: bool = False
+    readingProgress: float = 0
+    sourceType: str | None = None
+    sourceId: str
+    sourceTitle: str
+    title: str
     url: str | None = None
     content: str = ""
-    translatedContent: str | None = None
     imageUrl: str | None = None
     sourceIconUrl: str | None = None
     author: str | None = None
@@ -299,6 +344,7 @@ class GitHubActivityEventListResponse(BaseModel):
 
 
 class NewsItemListResponse(BaseModel):
+    unreadCount: int = 0
     snapshot: str | None = None
     items: list[NewsItem]
     total: int
@@ -308,21 +354,87 @@ class NewsItemListResponse(BaseModel):
     recommendationState: Literal["not_applicable", "ready", "warming_up", "no_matches", "keyword_fallback"] = "not_applicable"
 
 
+class NewsItemListQuery(BaseModel, populate_by_name=True):
+    source_id: str | None = Field(default=None, alias="sourceId")
+    source_types: list[NewsSourceType] | None = Field(default=None, alias="sourceType")
+    view: Literal["latest", "recommended"] = "latest"
+    snapshot: str | None = Field(default=None, max_length=64)
+    limit: int = Field(default=50, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    monitor_scope: Literal["current", "stopped"] | None = Field(default=None, alias="monitorScope")
+    unread_only: bool = Field(default=False, alias="unreadOnly")
+    read_only: bool = Field(default=False, alias="readOnly")
+    date_from: date | None = Field(default=None, alias="dateFrom")
+    date_to: date | None = Field(default=None, alias="dateTo")
+
+
+class NewsItemSearchRequest(BaseModel, extra="forbid"):
+    q: str = Field(default="", max_length=200, pattern=r"^[^\x00]*$")
+
+
+class NewsMarkReadRequest(NewsItemSearchRequest):
+    sourceId: str | None = Field(default=None, min_length=1, max_length=128)
+    sourceTypes: list[NewsSourceType] | None = Field(default=None, min_length=1, max_length=32)
+    monitorScope: Literal["current", "stopped"] | None = None
+    dateFrom: date | None = None
+    dateTo: date | None = None
+
+
+class NewsMarkReadResponse(BaseModel):
+    markedCount: int
+    undoToken: str | None
+    undoSeconds: int
+
+
+class NewsMarkReadUndoRequest(BaseModel, extra="forbid"):
+    undoToken: str = Field(min_length=1, max_length=64)
+
+
+class NewsMarkReadUndoResponse(BaseModel):
+    restoredCount: int
+
+
+class NewsShelfEntry(BaseModel):
+    url: str
+    title: str
+    hasContent: bool
+
+
+class NewsShelfArticleRequest(BaseModel, extra="forbid"):
+    kind: Literal["later", "favorites"]
+    url: str = Field(min_length=1, max_length=8192)
+
+
+class NewsReaderPreferences(BaseModel, extra="forbid"):
+    theme: Literal["system", "light", "dark"] = "system"
+    size: Literal["normal", "large", "larger"] = "normal"
+    family: Literal["sans", "serif"] = "sans"
+    spacing: Literal["compact", "normal", "loose"] = "normal"
+    width: Literal["narrow", "normal", "wide"] = "normal"
+
+
+class NewsReadingProgressRequest(BaseModel, extra="forbid"):
+    progress: float = Field(ge=0, le=1, allow_inf_nan=False)
+    markRead: bool = False
+
+
+class NewsReadingProgressResponse(BaseModel):
+    isRead: bool
+    readingProgress: float
+
+
+class NewsResumeResponse(BaseModel):
+    item: NewsItem | None
+
+
 TopicCommentProvider = Literal["douyin", "bilibili", "kuaishou", "xiaoheihe", "weibo", "tieba", "zhihu"]
 TopicSearchProvider = Literal[
     "local", "tieba", "xiaoheihe", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"
 ]
 
 
-class TopicSearchRequest(BaseModel):
+class TopicSearchQuery(BaseModel):
     query: str = Field(min_length=1, max_length=160)
-    providers: list[TopicSearchProvider] = Field(
-        default_factory=lambda: ["local", "tieba", "xiaoheihe", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"],
-        min_length=1,
-        max_length=8,
-    )
-    timeRange: Literal["all", "24h", "7d", "30d"] = "all"
-    cursor: str | None = Field(default=None, max_length=24000)
 
     @field_validator("query")
     @classmethod
@@ -331,6 +443,21 @@ class TopicSearchRequest(BaseModel):
         if not clean:
             raise ValueError("请输入话题关键词")
         return clean
+
+
+class DouyinPageCommentsRequest(TopicSearchQuery, extra="forbid"):
+    """只接受当前话题，不允许指定待操作的标签、地址或视频编号。"""
+
+
+class TopicSearchRequest(TopicSearchQuery):
+    providers: list[TopicSearchProvider] = Field(
+        default_factory=lambda: ["local", "tieba", "xiaoheihe", "zhihu", "weibo", "douyin", "bilibili", "kuaishou"],
+        min_length=1,
+        max_length=8,
+    )
+    timeRange: Literal["all", "24h", "7d", "30d"] = "all"
+    cursor: str | None = Field(default=None, max_length=24000)
+    douyinExistingPage: bool = False
 
     @field_validator("providers")
     @classmethod
@@ -365,6 +492,7 @@ class TopicSearchProviderState(BaseModel):
         "unsupported",
         "login_required",
         "auth_expired_fallback",
+        "limited",
         "timeout",
         "error",
         "not_selected",
@@ -372,6 +500,7 @@ class TopicSearchProviderState(BaseModel):
     message: str = ""
     connected: bool = False
     useAuthenticated: bool = False
+    canReadExistingPage: bool = False
 
 
 class TopicSearchResponse(BaseModel):
@@ -382,6 +511,11 @@ class TopicSearchResponse(BaseModel):
     states: list[TopicSearchProviderState]
     nextCursor: str | None = None
     commentTaskId: str | None = None
+    douyinPageCommentTaskId: str | None = None
+
+
+class TopicSearchCommentRetryRequest(BaseModel):
+    keys: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 
 class TopicSearchComment(BaseModel):
@@ -391,6 +525,14 @@ class TopicSearchComment(BaseModel):
     publishedAt: str | None = Field(default=None, max_length=100)
     likeCount: int | None = Field(default=None, ge=0)
     url: str | None = Field(default=None, max_length=2048)
+
+
+class DouyinPageCommentsResponse(BaseModel):
+    state: Literal["success", "empty", "error", "limited", "login_required"]
+    message: str
+    source: Literal["search", "video"] | None = None
+    item: TopicSearchItem | None = None
+    comments: list[TopicSearchComment] = Field(default_factory=list, max_length=20)
 
 
 TopicSearchCommentState = Literal[

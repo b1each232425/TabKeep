@@ -18,11 +18,11 @@ def package() -> Path:
             or manifest["manifest_version"] != 3 or manifest.get("incognito") != "not_allowed"
             or not manifest.pop("key", None) or "update_url" in manifest):
         raise ValueError("请先检查生产扩展的版本与清单")
-    if (set(manifest["permissions"]) != PERMISSIONS or manifest["optional_permissions"] != ["history"]
+    if (set(manifest["permissions"]) != PERMISSIONS or set(manifest["optional_permissions"]) != {"history", "bookmarks"}
             or manifest["host_permissions"] != ["<all_urls>"] or manifest.get("optional_host_permissions")):
         raise ValueError("权限与申报材料不一致")
     required = {manifest["background"]["service_worker"], manifest["action"]["default_popup"],
-                "tabs/restore.html", *manifest["icons"].values()}
+                "tabs/restore.html", "tabs/bookmarks.html", *manifest["icons"].values()}
     for group in manifest["content_scripts"]:
         if not all(p.startswith(("http://", "https://")) for p in group["matches"]):
             raise ValueError("内容脚本超出普通网页范围")

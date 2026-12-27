@@ -1,5 +1,6 @@
 import { trackedTypes } from "./tracking"
 import type {
+  NewsItem,
   NewsItemListResponse,
   NewsReadingHistoryResponse,
   NewsRefreshAllResponse,
@@ -20,7 +21,18 @@ export class NewsApiError extends Error {
   }
 }
 
-const pendingSessionExchanges = new Map<string, Promise<{ ok: boolean }>>()
+type ReaderSession = { expire: (error: NewsApiError) => void; reads: AbortController }
+let readerSession: ReaderSession | undefined
+
+// 每个阅读器窗口独立处理本机会话，旧页面迟到的错误不能影响新页面。
+export function watchReaderSession(expire: ReaderSession["expire"]) {
+  const session = { expire, reads: new AbortController() }
+  readerSession = session
+  return () => {
+    session.reads.abort()
+    if (readerSession === session) readerSession = undefined
+  }
+}
 
 export interface XiaoheiheLogin {
   loginId: string
@@ -128,8 +140,9 @@ export type VideoTopicSearchProviderId = "douyin" | "bilibili" | "kuaishou"
 export type TopicSearchProviderId = "local" | "tieba" | "xiaoheihe" | "zhihu" | "weibo" | VideoTopicSearchProviderId
 export type TopicSearchProviderState = {
   provider: TopicSearchProviderId
+  canReadExistingPage?: boolean
   title: string
-  state: "success" | "empty" | "unsupported" | "login_required" | "auth_expired_fallback" | "timeout" | "error" | "not_selected"
+  state: "success" | "empty" | "unsupported" | "login_required" | "auth_expired_fallback" | "limited" | "timeout" | "error" | "not_selected"
   message: string
   connected: boolean
   useAuthenticated: boolean
@@ -157,6 +170,7 @@ export type TopicSearchResponse = {
   states: TopicSearchProviderState[]
   nextCursor: string | null
   commentTaskId: string | null
+  douyinPageCommentTaskId?: string | null
 }
 export type TopicSearchCommentState = "queued" | "running" | "completed" | "partial" | "failed" | "login_required" | "limited"
 export type TopicSearchCommentTaskState = "queued" | "running" | "completed" | "partial" | "failed" | "expired"
@@ -167,6 +181,13 @@ export type TopicSearchComment = {
   publishedAt: string | null
   likeCount?: number | null
   url: string | null
+}
+export type DouyinPageComments = {
+  item: TopicSearchItem | null
+  source: "video" | "search" | null
+  comments: TopicSearchComment[]
+  state: "success" | "empty" | "limited" | "login_required" | "error"
+  message: string
 }
 export type TopicSearchVideoComments = {
   key: string
@@ -214,18 +235,22 @@ export type TopicSearchPreferences = {
 }
 
 export async function request<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   body?: unknown,
   options: { keepalive?: boolean; signal?: AbortSignal } = {},
 ): Promise<T> {
+  const session = readerSession
+  session?.reads.signal.throwIfAborted()
+  // 失效时中断未完成的查询；保留独立的取消信号和用户已经发出的写操作。
+  const signal = options.signal ?? (method === "GET" ? session?.reads.signal : undefined)
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
     keepalive: options.keepalive,
-    signal: options.signal,
+    signal,
   })
   let payload: unknown
   try {
@@ -233,27 +258,25 @@ export async function request<T>(
   } catch {
     payload = null
   }
+  signal?.throwIfAborted()
   if (!response.ok) {
     const detail =
       payload && typeof payload === "object" && "detail" in payload && typeof payload.detail === "string"
         ? payload.detail
         : `请求失败（HTTP ${response.status}）`
-    throw new NewsApiError(detail, response.status)
+    const error = new NewsApiError(detail, response.status)
+    if (response.status === 401 && response.headers.get("X-TabKeep-News-Session") === "expired"
+        && session && session === readerSession && !session.reads.signal.aborted) {
+      session.reads.abort(error)
+      session.expire(error)
+    }
+    throw error
   }
   return payload as T
 }
 
-export function exchangeNewsWebSession(ticket: string): Promise<{ ok: boolean }> {
-  const pending = pendingSessionExchanges.get(ticket)
-  if (pending) return pending
-
-  const exchange = request<{ ok: boolean }>("POST", "/news/browser-session/exchange", { ticket }).finally(() => {
-    if (pendingSessionExchanges.get(ticket) === exchange) {
-      pendingSessionExchanges.delete(ticket)
-    }
-  })
-  pendingSessionExchanges.set(ticket, exchange)
-  return exchange
+export function exchangeNewsWebSession(ticket: string, signal: AbortSignal): Promise<{ ok: boolean }> {
+  return request("POST", "/news/browser-session/exchange", { ticket }, { signal })
 }
 
 export function listNewsSources(): Promise<NewsSourceListResponse> {
@@ -333,11 +356,44 @@ export function refreshTrackedAiNewsSources(): Promise<NewsRefreshAllResponse> {
   return request("POST", `/news/refresh?${params.toString()}`)
 }
 
-export function listNewsItems(options: {
-  monitorScope?: "current" | "stopped"
-  snapshot?: string | null
+type NewsScope = {
   sourceId?: string | null
   sourceTypes?: NewsSource["sourceType"][]
+  q?: string
+  dateFrom?: string
+  dateTo?: string
+}
+
+export function markNewsRead(scope: NewsScope) {
+  return request<{ markedCount: number; undoToken: string | null; undoSeconds: number }>("POST", "/news/mark-read", scope)
+}
+
+export function undoNewsRead(undoToken: string) {
+  return request<{ restoredCount: number }>("POST", "/news/mark-read/undo", { undoToken })
+}
+
+export function lastNewsReading() {
+  return request<{ item: NewsItem | null }>("GET", "/news/reading-progress")
+}
+
+export function saveNewsReading(id: string, progress: number) {
+  return request<{ isRead: boolean; readingProgress: number }>(
+    "PUT", "/news/reading-progress/" + encodeURIComponent(id), { progress, markRead: true }, { keepalive: true },
+  )
+}
+
+export type ProcessingUpdate = Pick<NewsItem, "id" | "agentStatus" | "agentSummary" | "agentHighlights"
+  | "translatedTitle" | "translatedContent"> & { content?: string | null; fetchedAt?: string | null }
+
+export function listProcessingUpdates(ids: string[], signal: AbortSignal) {
+  return request<ProcessingUpdate[]>("POST", "/news/items/processing", { ids }, { signal })
+}
+
+export function listNewsItems(options: NewsScope & {
+  unreadOnly?: boolean
+  readOnly?: boolean
+  monitorScope?: "current" | "stopped"
+  snapshot?: string | null
   view?: "latest" | "recommended"
   limit?: number
   offset?: number
@@ -347,6 +403,10 @@ export function listNewsItems(options: {
     offset: String(options.offset ?? 0),
     view: options.view ?? "latest",
   })
+  if (options.unreadOnly) params.set("unreadOnly", "true")
+  if (options.readOnly) params.set("readOnly", "true")
+  if (options.dateFrom) params.set("dateFrom", options.dateFrom)
+  if (options.dateTo) params.set("dateTo", options.dateTo)
   if (options.view === "recommended" && options.snapshot) params.set("snapshot", options.snapshot)
   if (options.sourceId) {
     params.set("sourceId", options.sourceId)
@@ -356,7 +416,9 @@ export function listNewsItems(options: {
       params.append("sourceType", sourceType)
     }
   }
-  return request("GET", `/news/items?${params.toString()}`)
+  // 关键字不写入 URL 和访问日志。
+  if (options.q) return request("POST", "/news/items/search?" + params, { q: options.q })
+  return request("GET", "/news/items?" + params)
 }
 
 export function listNewsReadingHistory(options: { limit?: number; offset?: number } = {}): Promise<NewsReadingHistoryResponse> {
@@ -404,8 +466,8 @@ export function createXiaoheiheLoginQr(): Promise<XiaoheiheLogin> {
   return request("POST", "/news/xiaoheihe/login/qr", {})
 }
 
-export function getXiaoheiheLoginStatus(loginId: string): Promise<XiaoheiheLogin> {
-  return request("GET", `/news/xiaoheihe/login/${encodeURIComponent(loginId)}`)
+export function getXiaoheiheLoginStatus(loginId: string, signal: AbortSignal): Promise<XiaoheiheLogin> {
+  return request("GET", `/news/xiaoheihe/login/${encodeURIComponent(loginId)}`, undefined, { signal })
 }
 
 export function cancelXiaoheiheLogin(loginId: string): Promise<{ ok: boolean }> {
@@ -433,12 +495,17 @@ export function searchNewsTopics(options: {
   providers: TopicSearchProviderId[]
   timeRange: "all" | "24h" | "7d" | "30d"
   cursor?: string | null
+  douyinExistingPage?: boolean
 }, signal?: AbortSignal): Promise<TopicSearchResponse> {
   return request("POST", "/news/topic-search", options, { signal })
 }
 
 export function getTopicSearchComments(taskId: string): Promise<TopicSearchCommentTaskResponse> {
   return request("GET", `/news/topic-search/comments/${encodeURIComponent(taskId)}`)
+}
+
+export function readDouyinPageComments(query: string, signal: AbortSignal): Promise<DouyinPageComments> {
+  return request("POST", "/news/topic-search/douyin-page-comments", { query }, { signal })
 }
 
 export function getTopicSearchPreferences(): Promise<TopicSearchPreferences> {

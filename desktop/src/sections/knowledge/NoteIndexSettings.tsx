@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { pollWhileVisible } from "../../lib/visiblePolling"
 import { backendRequest } from "../../api"
 import { Button, Notice, SettingsGroup, Switch } from "../../components"
 
@@ -19,19 +20,15 @@ export function NoteIndexSettings() {
   const [unavailable, setUnavailable] = useState(false)
 
   useEffect(() => {
-    let stopped = false
     if (busy) return
-    const refresh = async () => {
+    return pollWhileVisible(5000, async current => {
       try {
         const next = await backendRequest<Status>("GET", "/knowledge/background")
-        if (!stopped) { setState(next); setUnavailable(false) }
+        if (current()) { setState(next); setUnavailable(false) }
       } catch {
-        if (!stopped) { setState(undefined); setUnavailable(true) }
+        if (current()) { setState(undefined); setUnavailable(true) }
       }
-    }
-    void refresh()
-    const timer = window.setInterval(refresh, 5000)
-    return () => { stopped = true; window.clearInterval(timer) }
+    })
   }, [busy])
 
   const update = async (query = "") => {

@@ -36,6 +36,10 @@ use tower_http::cors::{Any, CorsLayer};
 
 #[cfg(windows)]
 mod native_pair;
+mod news_window;
+mod tray_quit;
+mod webview_memory;
+mod tray_sleep;
 mod ocr;
 mod region;
 mod selection;
@@ -430,10 +434,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if _argv.iter().any(|arg| arg == "--autostart") { return; }
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            tray_sleep::show(app, false);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -453,6 +454,7 @@ pub fn run() {
         .manage(BackendSidecar::default())
         .manage(StickyReminderTrayItem::default())
         .manage(StickyNoteSurfaceState::default())
+        .manage(tray_quit::QuitState::default())
         .setup(move |app| {
             #[cfg(windows)]
             if native_pair::register(app.path().app_local_data_dir()?).is_err() {
@@ -489,7 +491,7 @@ pub fn run() {
             if let Err(err) = setup_sticky_notification_identity(&app.handle()) {
                 log::warn!("初始化 TabKeep 通知身份失败: {err}");
             }
-            setup_close_to_hide(app);
+            tray_sleep::setup(app);
             setup_selection_hotkey(app, state.clone());
             setup_sticky_note_hotkey(app);
             setup_sticky_note_reminder_scheduler(app.handle().clone());
@@ -522,6 +524,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            tray_sleep::sleep_main,
+            tray_quit::finish_sticky_quit,
             startup::startup_setting,
             updates::check_update,
             updates::install_update,
@@ -554,11 +558,15 @@ pub fn run() {
             set_selection_translate_config,
             trigger_selection_translate,
             get_latest_selection_translate_result,
+            extension_setup::open_edge_store,
             open_external_target,
+            news_window::open_news_window,
             sticky_notes_list,
             sticky_notes_get,
             sticky_notes_save,
             sticky_notes_delete,
+            sticky_notes_archive,
+            sticky_notes_recover,
             sticky_notes_save_image,
             sticky_notes_load_image,
             open_sticky_note_window,
@@ -587,6 +595,10 @@ pub fn run() {
         .build(context)
         .expect("error while building TabKeep")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code: None, ref api, .. } = event {
+                // 主窗口休眠后仍保留托盘和后端，显式退出仍由 app.exit 处理。
+                api.prevent_exit();
+            }
             if let tauri::RunEvent::Exit = event {
                 stop_backend_sidecar(app);
             }
@@ -740,34 +752,6 @@ fn stop_backend_sidecar(app: &tauri::AppHandle) {
     }
 }
 
-fn setup_close_to_hide(app: &tauri::App) {
-    // Keep the result WebView alive. Creating WebView2 during capture teardown
-    // can re-enter the Windows message loop while handling IPC.
-    if let Some(win) = app.get_webview_window("ocr-result") {
-        let result = win.clone();
-        win.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = result.hide();
-                let state = result.state::<DesktopState>();
-                if let Ok(mut latest) = state.latest_ocr_result.lock() {
-                    *latest = None;
-                }
-                let _ = result.emit_to("ocr-result", "ocr-result-updated", ());
-            }
-        });
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let win_clone = win.clone();
-        win.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = win_clone.hide();
-            }
-        });
-    }
-}
-
 #[tauri::command]
 fn open_external_target(target: String) -> Result<(), String> {
     let target = target.trim();
@@ -798,6 +782,18 @@ fn sticky_notes_save(
     let note = sticky_notes::save_note(&app, draft)?;
     emit_sticky_notes_changed(&app, "save", Some(&note.id));
     Ok(note)
+}
+
+#[tauri::command]
+fn sticky_notes_archive(app: tauri::AppHandle, id: Option<String>) -> Result<Vec<sticky_notes::StickyNote>, String> {
+    sticky_notes::archive(&app, id)
+}
+
+#[tauri::command]
+fn sticky_notes_recover(app: tauri::AppHandle, id: String, revision: u64, purge: bool) -> Result<(), String> {
+    sticky_notes::recover(&app, &id, revision, purge)?;
+    emit_sticky_notes_changed(&app, "save", Some(&id));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1014,8 +1010,9 @@ fn sticky_notes_export_markdown(
     app: tauri::AppHandle,
     id: String,
     path: Option<String>,
+    revision: Option<u64>,
 ) -> Result<(), String> {
-    sticky_notes::export_markdown_file(&app, &id, path)
+    sticky_notes::export_markdown_file(&app, &id, path, revision)
 }
 
 #[tauri::command]
@@ -1780,11 +1777,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
             ) {
                 let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                tray_sleep::show(app, false);
             }
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -1793,22 +1786,9 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     log::warn!("托盘新建便签失败: {err}");
                 }
             }
-            "sticky-reminders" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                if let Err(err) = app.emit(SHOW_STICKY_REMINDERS_EVENT, ()) {
-                    log::warn!("打开便签提醒列表失败: {err}");
-                }
-            }
-            "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-            "quit" => app.exit(0),
+            "sticky-reminders" => tray_sleep::show(app, true),
+            "show" => tray_sleep::show(app, false),
+            "quit" => tray_quit::request(app),
             _ => {}
         });
 
@@ -2839,6 +2819,7 @@ async fn cancel_screen_selection(
     };
 
     let _ = close_capture_window(&app);
+    discard_hidden_ocr_result(&app);
     let config = ocr::load_config(&app);
     let provider = pending
         .request
@@ -3197,6 +3178,10 @@ async fn start_ocr_flow(
     let screenshot = tauri::async_runtime::spawn_blocking(move || {
         ocr::capture_primary_screen(&capture_app)
     }).await.map_err(|err| format!("截图任务中断: {err}"))??;
+    // 框选前在后台线程创建，避免在截图窗口销毁的 IPC 回调中重入 WebView2。
+    let result_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || prepare_ocr_result(&result_app))
+        .await.map_err(|err| format!("准备识别窗口失败: {err}"))??;
     let (sender, receiver) = oneshot::channel();
     let capture_id = uuid::Uuid::new_v4();
     {
@@ -3217,13 +3202,18 @@ async fn start_ocr_flow(
     }
 
     if let Err(err) = open_capture_window(&app, &state, capture_id) {
+        discard_hidden_ocr_result(&app);
         let _ = take_pending_ocr_optional(&state);
         return Err(err);
     }
 
-    receiver
-        .await
-        .map_err(|_| "截图 OCR 流程已中断".to_string())
+    receiver.await.map_err(|_| {
+        // Alt+F4 直接销毁选区窗口时没有取消回调，且不能干扰下一次截图。
+        if let Ok(_gate) = state.screenshot_gate.try_lock() {
+            discard_hidden_ocr_result(&app);
+        }
+        "截图 OCR 流程已中断".to_string()
+    })
 }
 
 async fn recognize_region_image(
@@ -4135,13 +4125,41 @@ fn close_capture_window(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
+    if app.get_webview_window("ocr-result").is_some() {
+        return Ok(());
+    }
+    let config = app.config().app.windows.iter().find(|window| window.label == "ocr-result")
+        .ok_or_else(|| "缺少 OCR 结果窗口配置".to_string())?;
+    let win = WebviewWindowBuilder::from_config(app, config)
+        .and_then(|builder| builder.build())
+        .map_err(|err| format!("创建 OCR 结果窗口失败: {err}"))?;
+    let latest = app.state::<DesktopState>().latest_ocr_result.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Ok(mut result) = latest.lock() {
+                *result = None;
+            }
+        }
+    });
+    Ok(())
+}
+
+fn discard_hidden_ocr_result(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("ocr-result") {
+        if matches!(win.is_visible(), Ok(false)) {
+            let _ = win.destroy();
+        }
+    }
+}
+
 fn show_ocr_result_window(
     app: &tauri::AppHandle,
     state: &DesktopState,
     result: &ocr::OcrFlowResult,
 ) -> Result<(), String> {
     let win = app.get_webview_window("ocr-result")
-        .ok_or_else(|| "OCR 结果窗口不可用，请重启 TabKeep".to_string())?;
+        .ok_or_else(|| "OCR 结果窗口已关闭，请重新截图".to_string())?;
     publish_ocr_result(app, state, result);
     win.show().map_err(|err| format!("显示 OCR 结果失败: {err}"))?;
     let _ = win.unminimize();

@@ -25,7 +25,7 @@ class ModelDebugTests(unittest.IsolatedAsyncioTestCase):
         response = SimpleNamespace(model="gemini-reported", usage=None, choices=[
             SimpleNamespace(message=SimpleNamespace(content="private-reply"))])
         with patch.object(storage, "get_model_config", return_value=self.api), \
-                patch.object(llm, "AsyncOpenAI") as api:
+                patch("openai.AsyncOpenAI") as api:
             api.return_value.chat.completions.create = AsyncMock(return_value=response)
             record = await debug.probe()
             self.assertEqual(record["returned"], "gemini-reported")
@@ -43,7 +43,7 @@ class ModelDebugTests(unittest.IsolatedAsyncioTestCase):
         def respond(request):
             self.assertEqual(str(request.url), "https://api.openai.com/v1/responses")
             return httpx.Response(200, text=events)
-        with patch.object(llm, "observer", debug.observe), patch.object(llm, "AsyncOpenAI") as api, \
+        with patch.object(llm, "observer", debug.observe), patch("openai.AsyncOpenAI") as api, \
                 patch.object(storage, "get_model_config", return_value=self.plan), \
                 patch.object(chatgpt_plan, "access", return_value={}) as access, \
                 patch.object(httpx, "AsyncClient", side_effect=lambda **kw: factory(

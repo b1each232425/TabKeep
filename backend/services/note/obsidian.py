@@ -6,17 +6,28 @@ Logseq、VS Code、Typora、Git 仓库等普通 Markdown 工作流使用。
 """
 import asyncio
 import threading
-from tempfile import TemporaryFile
-from services import storage
-from services.note.collection import save_organized
 from pathlib import Path
+from tempfile import TemporaryFile
+from weakref import WeakValueDictionary
 
 from logger import logger
 from schemas.config import NoteAdapterConfig
+from services import storage
 from services.note.base import DocNode, NotebookInfo, SaveRequest, SaveResult
-from services.note.formatting import markdown_note, safe_filename
+from services.note.collection import save_organized
+from services.note.formatting import markdown_note, reserved_filename, safe_filename
+from services.note.markdown_files import append_markdown, create_markdown
 
 _lock = threading.Lock()
+_queues: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
+_queues_guard = threading.Lock()
+
+
+def _write_queue() -> asyncio.Lock:
+    # 请求各自创建适配器，同一事件循环内先排队，避免等待写入的请求占满线程池。
+    loop = asyncio.get_running_loop()
+    with _queues_guard:
+        return _queues.setdefault(loop, asyncio.Lock())
 
 
 class ObsidianAdapter:
@@ -27,13 +38,12 @@ class ObsidianAdapter:
         self.vault = Path(config.vault).expanduser() if config.vault else None
         self.default_folder = (config.defaultFolder or "TabKeep Inbox").strip() or "TabKeep Inbox"
         self.write_mode = config.writeMode or "new_file"
-        logger.info(
-            f"obsidian adapter init vault={self.vault} defaultFolder={self.default_folder!r} "
-            f"writeMode={self.write_mode}"
-        )
 
     async def test_connection(self) -> tuple[bool, str | None]:
         """验证 vault 路径存在且默认目录可写。"""
+        return await asyncio.to_thread(self._test_connection)
+
+    def _test_connection(self) -> tuple[bool, str | None]:
         if not self.vault:
             return False, "请先填写 Obsidian vault 或 Markdown 文件夹路径"
         try:
@@ -45,8 +55,8 @@ class ObsidianAdapter:
             with TemporaryFile(dir=folder) as probe:
                 probe.write(b"ok")
             return True, None
-        except OSError as e:
-            logger.exception(f"obsidian test fail: {e}")
+        except (OSError, ValueError) as e:
+            logger.error(f"obsidian test fail: {type(e).__name__}")
             return False, f"无法写入 Markdown 文件夹:{e}"
 
     async def list_notebooks(self) -> list[NotebookInfo]:
@@ -62,6 +72,9 @@ class ObsidianAdapter:
 
     async def list_docs(self, _notebook_id: str) -> list[DocNode]:
         """列出默认目录下已有 Markdown 文件,供弹窗选择追加目标。"""
+        return await asyncio.to_thread(self._list_docs)
+
+    def _list_docs(self) -> list[DocNode]:
         if not self.vault:
             return []
         base = self._default_dir()
@@ -72,61 +85,76 @@ class ObsidianAdapter:
     async def save(self, req: SaveRequest) -> SaveResult:
         if not self.vault:
             return SaveResult(ok=False, error="请先配置 Obsidian vault 或 Markdown 文件夹路径")
+        async with _write_queue():
+            cancelled = threading.Event()
+            try:
+                return await asyncio.to_thread(self._save, req, cancelled)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    def _save(self, req: SaveRequest, cancelled: threading.Event) -> SaveResult:
+        # 取消协程不会停止已开始的文件写入。保留线程锁，让写入完成后再释放。
+        with _lock:
+            if cancelled.is_set():
+                return SaveResult(ok=False, error="已取消保存")
+            return self._write_note(req)
+
+    def _write_note(self, req: SaveRequest) -> SaveResult:
+        assert self.vault is not None
         try:
             self.vault.mkdir(parents=True, exist_ok=True)
             if req.target_doc:
                 path = self._resolve_target(req.target_doc)
                 body = markdown_note(req.title, req.url, req.content, req.mode, include_frontmatter=False)
-                with _lock:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open("a", encoding="utf-8") as f:
-                        f.write("\n\n---\n\n")
-                        f.write(body)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                append_markdown(path, "\n\n---\n\n" + body)
                 return SaveResult(ok=True, note_id=self._relative(path))
 
             options = storage.get_collection()
             if options.enabled:
-                def organize():
-                    with _lock:
-                        return save_organized(self.vault, self._new_note_path(req.title).parent, req, options)
-
-                return await asyncio.to_thread(organize)
+                return save_organized(self.vault, self._new_note_path(req.title).parent, req, options)
 
             body = markdown_note(req.title, req.url, req.content, req.mode, include_frontmatter=True)
-            with _lock:
-                path = self._new_note_path(req.title)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(body, encoding="utf-8")
-            logger.info(f"obsidian save ok: {path}")
+            path = create_markdown(self._new_note_path(req.title), body)
+            logger.info("obsidian save ok")
             return SaveResult(ok=True, note_id=self._relative(path))
         except (OSError, ValueError) as e:
-            logger.exception(f"obsidian save fail: {e}")
+            logger.error(f"obsidian save fail: {type(e).__name__}")
             return SaveResult(ok=False, error=f"Obsidian/Markdown 写入失败:{e}")
 
     def _default_dir(self) -> Path:
         assert self.vault is not None
-        return self.vault / self.default_folder
+        return self._inside_vault(self.vault / self.default_folder)
+
+    def _inside_vault(self, path: Path) -> Path:
+        assert self.vault is not None
+        try:
+            if path.resolve().is_relative_to(self.vault.resolve()):
+                return path
+        except RuntimeError:
+            raise ValueError("请检查笔记目录中是否有循环链接") from None
+        raise ValueError("保存目标必须位于当前笔记库内")
 
     def _new_note_path(self, title: str) -> Path:
         from datetime import date
 
-        base = self._default_dir() / date.today().isoformat()
-        stem = safe_filename(title)
-        candidate = base / f"{stem}.md"
-        idx = 2
-        while candidate.exists():
-            candidate = base / f"{stem}-{idx}.md"
-            idx += 1
-        return candidate
+        base = self._inside_vault(self._default_dir() / date.today().isoformat())
+        return base / f"{safe_filename(title)}.md"
 
     def _resolve_target(self, target_doc: str) -> Path:
         assert self.vault is not None
         raw = Path(target_doc)
-        if raw.is_absolute():
-            return raw
-        if raw.suffix.lower() != ".md":
+        if not raw.suffix:
             raw = raw.with_suffix(".md")
-        return self.vault / raw
+        if raw.suffix.lower() not in {".md", ".markdown"} or reserved_filename(raw.name) or any(
+            ":" in part and part != raw.anchor for part in raw.parts
+        ):
+            raise ValueError("请选择 Markdown 文件作为追加目标")
+        path = self._inside_vault(self.vault / raw)
+        if path.is_symlink():
+            raise ValueError("请选择 Markdown 文件本身作为追加目标")
+        return path
 
     def _relative(self, path: Path) -> str:
         assert self.vault is not None
@@ -138,7 +166,7 @@ class ObsidianAdapter:
     def _build_tree(self, base: Path) -> list[DocNode]:
         nodes: list[DocNode] = []
         for child in sorted(base.iterdir(), key=lambda p: (p.is_file(), p.name.lower())):
-            if child.name.startswith("."):
+            if child.name.startswith(".") or child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
                 continue
             rel = self._relative(child)
             if child.is_dir():

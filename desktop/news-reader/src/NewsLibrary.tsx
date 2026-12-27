@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowUpRight, Check, Plus, Star, Bookmark, ChevronDown, Upload, Download } from "lucide-react"
-import type { NewsSource } from "../../src/types"
+import type { NewsItem, NewsSource } from "../../src/types"
 import { addNewsSource, request } from "./api"
 import { ReaderDialog } from "./ReaderDialog"
+import { FavoriteToNote } from "./ArticleTools"
 import "./library.css"
 
-type Entry = { title: string; url: string }
+type Entry = { title: string; url: string; hasContent?: boolean }
 const catalog = [
   {title:"OpenAI", group:"AI", url:"https://openai.com/news/rss.xml"},
   {title:"Hugging Face", group:"AI", url:"https://huggingface.co/blog/feed.xml"},
@@ -214,39 +215,91 @@ export function Market({sources,changed}:{sources:NewsSource[];changed:()=>void}
 }
 
 type Kind = "later" | "favorites"
-export function SaveNews({id,platform,kind}:{id:string;platform?:string;kind:Kind}) {
+export function SaveNews({id,platform,kind,onResult}:{
+  id:string; platform?:string; kind:Kind; onResult?:(message:string)=>void
+}) {
   const [state,setState]=useState("")
   const label = kind==="favorites"?"收藏":"稍后再看"
   const title = state || label
-  return <button title={title} aria-label={title} className={platform?"board-save":"reader-button reader-button-secondary"}
+  const shortcut = kind === "favorites" ? "F" : "L"
+  return <button type="button" data-save={kind} aria-keyshortcuts={onResult ? shortcut : undefined}
+    title={onResult ? title + " (" + shortcut + ")" : title} aria-label={title} className={platform?"board-save":"reader-button reader-button-secondary"}
     disabled={!!state && !state.includes("失败")} onClick={async()=>{
       setState("保存中…")
       try {
         if(platform && kind==="later") await request("POST","/news/charts/"+platform+"/"+id+"/read-later",{})
         else await request("POST","/news/shelf/"+kind,{item_id:id,platform})
-        setState(kind==="favorites"?"已收藏":"已加入稍后再看")
-      } catch {setState("保存失败，重试")}
+        const message = kind==="favorites"?"已收藏":"已加入稍后再看"
+        setState(message)
+        onResult?.(message)
+      } catch {
+        setState("保存失败，重试")
+        onResult?.("保存失败，请重试")
+      }
     }}>{state.startsWith("已")?<Check/>:kind==="later"?<Bookmark/>:<Star/>}{!platform && title}</button>
 }
 
-export function Shelf({kind}:{kind:Kind}) {
+export function Shelf({kind, onRead}:{kind:Kind; onRead:(item:NewsItem)=>void}) {
   const [rows,setRows]=useState<Entry[]>()
+  const [opening,setOpening]=useState<string>()
+  const [removing,setRemoving]=useState(() => new Set<string>())
   const [error,setError]=useState("")
+  const refreshVersion=useRef(0)
+  const requestRef=useRef<AbortController | null>(null)
+  useEffect(()=>()=>requestRef.current?.abort(),[])
+  async function read(row:Entry) {
+    if (opening===row.url || removing.has(row.url)) return
+    requestRef.current?.abort()
+    const controller = new AbortController()
+    requestRef.current = controller
+    setOpening(row.url)
+    setError("")
+    try {
+      const result = await request<{item:NewsItem|null}>("POST","/news/shelf/article",
+        {kind,url:row.url},{signal:controller.signal})
+      if (controller.signal.aborted) return
+      if (result.item) onRead(result.item)
+      else {
+        setRows(current=>current?.map(r=>r.url===row.url ? {...r,hasContent:false} : r))
+        setError("这篇资讯已没有可读正文，请打开原文。")
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "读取失败，请重试。")
+    } finally {
+      if (requestRef.current===controller) setOpening(undefined)
+    }
+  }
+  async function remove(url:string) {
+    setRemoving(current=>new Set(current).add(url))
+    setError("")
+    try {
+      await request("DELETE","/news/shelf/"+kind,{url})
+      // 窗口重新聚焦时请求的旧列表不能把已移除的条目放回来。
+      refreshVersion.current++
+      setRows(current=>current?.filter(row=>row.url!==url))
+    } catch {
+      setError("移除失败，请重试")
+    } finally {
+      setRemoving(current=>{
+        const next = new Set(current)
+        next.delete(url)
+        return next
+      })
+    }
+  }
   useEffect(()=>{
-    let active=true
-    let version=0
     const refresh=()=>{
-      const current=++version
+      const current=++refreshVersion.current
       void request<Entry[]>("GET","/news/shelf/"+kind).then(data=>{
-        if(active && current===version){
+        if(current===refreshVersion.current){
           setRows(data.filter(r=>isWeb(r.url)))
           setError("")
         }
-      }).catch(()=>{if(active && current===version)setError("读取失败，请稍后重试")})
+      }).catch(()=>{if(current===refreshVersion.current)setError("读取失败，请稍后重试")})
     }
     refresh()
     if(kind==="later") window.addEventListener("focus",refresh)
-    return ()=>{active=false; window.removeEventListener("focus",refresh)}
+    return ()=>{refreshVersion.current++; window.removeEventListener("focus",refresh)}
   },[kind])
   return <section className="news-library"><h2>{kind==="favorites"?"我的收藏":"稍后再看"}</h2>
     {error && <p role="alert">{error}</p>}
@@ -254,13 +307,17 @@ export function Shelf({kind}:{kind:Kind}) {
     {kind==="later" && <p>与桌面端「稍后再看」共用列表，移除网页会同步生效。</p>}
     {rows?.length===0 && !error && <p>{kind==="later"?"暂无待看网页":"这里会显示你从资讯看板和阅读器收藏的内容。"}</p>}
     {rows?.map(row=><div key={row.url} className="shelf-line">
-      <a href={row.url} target="_blank" rel="noopener noreferrer">{row.title} <ArrowUpRight size={14}/><small>{new URL(row.url).hostname}</small></a>
-      <button className="reader-link-button" onClick={async()=>{
-        try {
-          await request("DELETE","/news/shelf/"+kind,{url:row.url})
-          setRows(old=>old?.filter(r=>r.url!==row.url))
-        } catch { setError("移除失败，请重试") }
-      }}>从列表移除</button>
+      {row.hasContent ? <>
+        {/* 读取时保留触发按钮的焦点，关闭正文弹窗后由浏览器恢复。 */}
+        <button type="button" className="shelf-open" onClick={()=>void read(row)}
+          aria-disabled={opening===row.url || undefined} disabled={removing.has(row.url)}>
+          {row.title}<small>{new URL(row.url).hostname} · {opening===row.url?"正在读取…":"在阅读器中打开"}</small>
+        </button>
+        <a className="shelf-external" href={row.url} target="_blank" rel="noopener noreferrer">原文<ArrowUpRight size={14}/></a>
+      </> : <a href={row.url} target="_blank" rel="noopener noreferrer">{row.title} <ArrowUpRight size={14}/><small>{new URL(row.url).hostname}</small></a>}
+      {kind==="favorites" && <FavoriteToNote url={row.url} />}
+      <button type="button" className="reader-link-button" disabled={opening===row.url || removing.has(row.url)}
+        onClick={()=>void remove(row.url)}>从列表移除</button>
     </div>)}
   </section>
 }

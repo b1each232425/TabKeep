@@ -5,7 +5,7 @@ export type RestoreOptions = {
 }
 
 type Source = { url: string; title?: string; favIconUrl?: string; pinned?: boolean }
-type Pending = Source & { laterId?: string }
+type Pending = Source & { laterId?: string; cleanupId?: string }
 const key = "tk.restore.options"
 
 export async function restoreOptions(value?: RestoreOptions): Promise<RestoreOptions> {
@@ -55,10 +55,18 @@ export function originalTab(tab: chrome.tabs.Tab): chrome.tabs.Tab {
   }
 }
 
-// 待看记录随占位页一起恢复。浏览器重启后标签编号会变化，唤醒前重新绑定。
+export const cleanupBindingKey = (id: number) => "tk.cleanupTab." + id
+
+// 待看与清理记录随占位页一起恢复。浏览器重启后标签编号会变化，唤醒前重新绑定。
 export async function bindWaiting(id: number, page: Pending) {
-  if (typeof page.laterId !== "string" || !page.laterId) return
-  await chrome.storage.session.set({ ["tk.later." + id]: { id: page.laterId, url: page.url } })
+  const bindings: Record<string, unknown> = {}
+  if (typeof page.laterId === "string" && page.laterId) {
+    bindings["tk.later." + id] = { id: page.laterId, url: page.url }
+  }
+  if (typeof page.cleanupId === "string" && page.cleanupId) {
+    bindings[cleanupBindingKey(id)] = page.cleanupId
+  }
+  if (Object.keys(bindings).length) await chrome.storage.session.set(bindings)
 }
 
 export function pendingUrl(page: Pending) {
@@ -66,12 +74,13 @@ export function pendingUrl(page: Pending) {
 }
 
 export function restorePlan(options: RestoreOptions) {
-  return (page: Source, active: boolean, laterId?: string) => {
+  return (page: Source, active: boolean, laterId?: string, cleanupId?: string) => {
     if (active || options.mode === "immediate" || (page.pinned && options.loadPinned) || !web(page.url))
       return page.url
     const data: Pending = { url: page.url, title: page.title || page.url }
     if (page.favIconUrl && page.favIconUrl.length < 4096) data.favIconUrl = page.favIconUrl
     if (laterId) data.laterId = laterId
+    if (cleanupId) data.cleanupId = cleanupId
     return pendingUrl(data)
   }
 }

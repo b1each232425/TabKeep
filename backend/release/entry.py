@@ -59,7 +59,7 @@ def main() -> None:
         if len(sys.argv) == 1:
             import uvicorn
             from main import app, backend_host, backend_port
-            uvicorn.run(app, host=backend_host(), port=backend_port())
+            uvicorn.run(app, host=backend_host(), port=backend_port(), access_log=False)
 
 
 if __name__ == "__main__":

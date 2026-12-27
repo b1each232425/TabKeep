@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, GripVertical, RefreshCw, SlidersHorizontal } from "lucide-react"
+import { ArrowLeft, ArrowRight, ChartNoAxesCombined, Layers, ChevronDown, ChevronRight, GripVertical, RefreshCw, SlidersHorizontal } from "lucide-react"
 import { NewsApiError, request } from "./api"
 import { ReaderDialog } from "./ReaderDialog"
+import { BoardTrends, TopicSearchActions, type BoardFocus, type BoardSearch } from "./BoardTrends"
 import "./board.css"
 import { SaveNews } from "./NewsLibrary"
 const icons = import.meta.glob("./marks/*", { eager:true, import:"default", query:"?url" }) as Record<string,string>
@@ -28,7 +29,7 @@ const numberFormat = new Intl.NumberFormat("zh-CN",{notation:"compact",maximumFr
 type Platform = { id: string; title: string }
 type Topic = { id: string; title: string; url: string; rank:number; previous?:number; heat?:number; unit?:string }
 type Chart = { items: Topic[]; hidden?:number; updated: number | null; stale: boolean }
-type Props = { onError: (error: unknown) => void }
+type Props = { onError: (error: unknown) => void; onSearch?: BoardSearch }
 
 function Mark({ platform }: { platform: Platform }) {
   const src = icons["./marks/"+platform.id+".ico"] || icons["./marks/"+platform.id+".png"]
@@ -53,7 +54,38 @@ const orderKey = "tabkeep.charts.order.v1"
 const seenKey = "tabkeep.charts.read.v1"
 const foldedKey = "tabkeep.charts.folded.v1"
 
-export function NewsBoard({onError}: Props) {
+// 隐藏时不启动新请求，已发出的请求正常完成。保留到期时间，切回时只补一次过期刷新。
+function loadWhenVisible(load: (signal: AbortSignal) => Promise<void>, interval = 0) {
+  const controller = new AbortController()
+  let timer: number | undefined
+  let due: number | undefined = 0
+  function schedule() {
+    window.clearTimeout(timer)
+    if (document.hidden || controller.signal.aborted || due === undefined) return
+    const delay = due - performance.now()
+    if (delay > 0) {
+      timer = window.setTimeout(schedule, delay)
+      return
+    }
+    due = undefined
+    if (!interval) document.removeEventListener("visibilitychange", schedule)
+    void load(controller.signal).finally(() => {
+      if (!interval || controller.signal.aborted) return
+      due = performance.now() + interval
+      schedule()
+    })
+  }
+  document.addEventListener("visibilitychange", schedule)
+  schedule()
+  return () => {
+    controller.abort()
+    window.clearTimeout(timer)
+    document.removeEventListener("visibilitychange", schedule)
+  }
+}
+
+export function NewsBoard({onError, onSearch}: Props) {
+  const [comparison, setComparison] = useState<{ focus?: BoardFocus } | null>(null)
   const [group,setGroup] = useState("全部")
   const [day,setDay] = useState("")
   const [cols,setCols] = useState(()=>loadIds("tabkeep.board.cols")?.[0] || "auto")
@@ -63,17 +95,19 @@ export function NewsBoard({onError}: Props) {
   const [version,setVersion] = useState(0)
   const handleError = useRef(onError)
   handleError.current = onError
-  useEffect(() => {
-    let alive = true
-    void request<Platform[]>("GET","/news/charts").then(data => {
-      if (alive) { setPlatforms(data); setFailed(false) }
-    }).catch(error => {
-      if (!alive) return
+  useEffect(() => loadWhenVisible(async signal => {
+    try {
+      const data = await request<Platform[]>("GET", "/news/charts", undefined, { signal })
+      if (signal.aborted) return
+      if (!Array.isArray(data)) throw new Error("平台列表格式错误")
+      setPlatforms(data)
+      setFailed(false)
+    } catch (error) {
+      if (signal.aborted) return
       setFailed(true)
       if (error instanceof NewsApiError && error.status === 401) handleError.current(error)
-    })
-    return () => { alive = false }
-  }, [version])
+    }
+  }), [version])
   const [order, setOrder] = useState(() => loadIds(orderKey))
   const [folded, setFolded] = useState(() => loadIds(foldedKey) ?? [])
   const [draft, setDraft] = useState<string[] | null>(null)
@@ -98,6 +132,9 @@ export function NewsBoard({onError}: Props) {
   }
   return <section className="news-board" aria-label="资讯看板">
     <header><h2>资讯看板</h2>
+      <button className="reader-button reader-button-secondary" disabled={ids.length < 2}
+        title={ids.length < 2 ? "请在管理平台中选择至少两个平台" : "对比已选平台的共同热点"}
+        onClick={() => setComparison({})}><Layers size={15}/>跨平台热点</button>
       <button className="reader-button reader-button-secondary" onClick={() => { setDay("");setVersion(v=>v+1) }}>
         <RefreshCw size={15}/>{day?"回到最新":"刷新热榜"}</button>
       <button className="reader-button reader-button-secondary" disabled={!platforms.length} onClick={() => setDraft(ids)}>
@@ -142,10 +179,13 @@ export function NewsBoard({onError}: Props) {
             <button title="后移" disabled={index === ids.length-1} onClick={() => move(index,index+1)}><ArrowRight/></button>
             {!closed && !day && <button title="刷新此榜单" onClick={() => setRefresh(prev => ({...prev,[id]:(prev[id] || 0)+1}))}><RefreshCw/></button>}
           </header>
-          {!closed && <Ranking key={day} day={day} id={id} version={version+(refresh[id] || 0)} onError={onError}/>}
+          {!closed && <Ranking key={day} day={day} id={id} version={version+(refresh[id] || 0)} onError={onError}
+            onSearch={onSearch} onCompare={focus => setComparison({ focus })} />}
         </article>
       })}
     </div>
+    {comparison && <BoardTrends focus={comparison.focus} day={day} platforms={ids.map(id => byId.get(id)!)}
+      onClose={() => setComparison(null)} onError={onError} onSearch={onSearch} />}
     {draft && <ReaderDialog title="管理平台" onClose={() => setDraft(null)} footer={<>
       <button className="reader-button reader-button-secondary" onClick={() => setDraft([...new Set([...draft,...defaults])])}>全选</button>
       <button className="reader-button reader-button-primary" disabled={!draft.length} onClick={() => {setGroup("全部");save(orderKey,draft);setDraft(null)}}>保存（{draft.length}）</button>
@@ -158,7 +198,9 @@ export function NewsBoard({onError}: Props) {
   </section>
 }
 
-function Ranking({id, version, day, onError}: Props & {day:string; id:string; version:number}) {
+function Ranking({id, version, day, onError, onSearch, onCompare}: Props & {
+  day: string; id: string; version: number; onCompare: (focus: BoardFocus) => void
+}) {
   const [chart,setChart] = useState<Chart>()
   const [seen,setSeen] = useState(()=>new Set(loadIds(seenKey)))
   function markRead(item:Topic) {
@@ -174,42 +216,25 @@ function Ranking({id, version, day, onError}: Props & {day:string; id:string; ve
   const handleError = useRef(onError)
   handleError.current = onError
   const last = useRef(version)
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: number | undefined
-    function refreshVisible() {
-      if (!document.hidden && timer === undefined) void load(false)
-    }
-    async function load(force: boolean) {
-      timer = -1
-      setLoading(true)
-      try {
-        const data = await request<Chart>("GET", "/news/charts/"+id+(day?"?day="+day:force?"?refresh=true":""), undefined, {signal:controller.signal})
-        if (!controller.signal.aborted) { setChart(data); setError(data.stale) }
-      } catch(e) {
-        if (controller.signal.aborted) return
-        setError(true)
-        if (e instanceof NewsApiError && e.status === 401) handleError.current(e)
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false)
-          if (day) return
-          timer = window.setTimeout(() => {
-            timer = undefined
-            refreshVisible()
-          }, CHART_REFRESH_MS)
-        }
-      }
-    }
-    void load(version !== last.current)
+  useEffect(() => loadWhenVisible(async signal => {
+    const force = version !== last.current
     last.current = version
-    document.addEventListener("visibilitychange", refreshVisible)
-    return () => {
-      controller.abort()
-      window.clearTimeout(timer)
-      document.removeEventListener("visibilitychange", refreshVisible)
+    setLoading(true)
+    try {
+      const path = "/news/charts/" + id + (day ? "?day=" + day : force ? "?refresh=true" : "")
+      const data = await request<Chart>("GET", path, undefined, { signal })
+      if (signal.aborted) return
+      if (!Array.isArray(data?.items)) throw new Error("榜单格式错误")
+      setChart(data)
+      setError(data.stale)
+    } catch (error) {
+      if (signal.aborted) return
+      setError(true)
+      if (error instanceof NewsApiError && error.status === 401) handleError.current(error)
+    } finally {
+      if (!signal.aborted) setLoading(false)
     }
-  },[id,version,day])
+  }, day ? 0 : CHART_REFRESH_MS), [id, version, day])
   return <>
     {error && <p className="board-warning">{chart ? "暂时无法更新，显示上次榜单" : "暂时无法获取榜单，请稍后刷新"}</p>}
     {chart && !chart.items.length && <p className="board-message">{chart.hidden?"已按偏好隐藏全部内容":"当天没有保存榜单"}</p>}
@@ -219,7 +244,16 @@ function Ranking({id, version, day, onError}: Props & {day:string; id:string; ve
         onAuxClick={e=>{ if (e.button===1) markRead(item) }}>{item.title}</a>
         {trend(item)}
         {item.heat!=null && <span className="board-heat" title={item.heat+" "+item.unit}>{numberFormat.format(item.heat)}{item.unit}</span>}
-        <div className="board-actions"><SaveNews platform={id} id={item.id} kind="later"/><SaveNews platform={id} id={item.id} kind="favorites"/></div></li>)}</ol>}
+        <div className="board-actions">
+          <SaveNews platform={id} id={item.id} kind="later"/><SaveNews platform={id} id={item.id} kind="favorites"/>
+          <TopicSearchActions title={item.title} onSearch={onSearch} compact />
+        </div>
+        {chart.updated != null && <button type="button" className="board-topic-trends"
+          title="查看排名走势" aria-label={"查看排名走势 " + item.title} aria-haspopup="dialog"
+          onClick={() => onCompare({ platform: id, id: item.id, updated: chart.updated! })}>
+          <ChartNoAxesCombined aria-hidden="true" />
+        </button>}
+      </li>)}</ol>}
     <footer>
       <span>{loading ? "刷新中…" : chart?.updated ? new Date(chart.updated*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})+" 更新" : ""}</span>
       {chart && chart.items.length>10 && <button onClick={() => setExpanded(!expanded)}>{expanded?"收起":"查看全部"}<ChevronDown/></button>}

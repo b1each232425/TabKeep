@@ -267,7 +267,7 @@ async def import_dataset(request: RgbEvalImportRequest) -> RgbEvalStatusResponse
         except Exception as exc:
             vectors = []
             warning = f"向量索引未生成，将使用 FTS：{type(exc).__name__}: {exc}"
-            logger.warning(f"RGB Embedding 失败，回退 FTS: {type(exc).__name__}: {exc}")
+            logger.warning(f"RGB Embedding 失败，回退 FTS: {type(exc).__name__} passages={len(passages)}")
     elif not embedding_configured:
         warning = "Embedding 未配置；当前只建立 FTS 索引，Vector/Hybrid 将回退或不可用。"
 
@@ -330,7 +330,7 @@ async def import_dataset(request: RgbEvalImportRequest) -> RgbEvalStatusResponse
             _replace_vector_index(list(passages.values()), vectors)
         except Exception as exc:
             warning = f"FTS 已导入，但向量索引写入失败：{type(exc).__name__}: {exc}"
-            logger.warning(f"RGB LanceDB 写入失败: {type(exc).__name__}: {exc}")
+            logger.warning(f"RGB LanceDB 写入失败: {type(exc).__name__} vectors={len(vectors)}")
             _drop_vector_index()
     else:
         _drop_vector_index()
@@ -421,7 +421,7 @@ def _drop_vector_index() -> None:
         if LANCE_TABLE in _table_names(lance):
             lance.drop_table(LANCE_TABLE)
     except Exception as exc:
-        logger.warning(f"清理 RGB 向量索引失败: {type(exc).__name__}: {exc}")
+        logger.warning(f"清理 RGB 向量索引失败: {type(exc).__name__}")
 
 
 def _table_names(lance: Any) -> list[str]:

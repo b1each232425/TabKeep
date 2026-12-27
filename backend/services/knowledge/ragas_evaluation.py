@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Awaitable
-
-from openai import AsyncOpenAI
+from typing import TYPE_CHECKING, Awaitable
 
 from schemas.config import ModelConfig
 from schemas.knowledge import EmbeddingConfig
 from services import storage
+from services.llm import model_sdk
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 
 RAGAS_CACHE_DIR = storage.DATA_DIR / "ragas_cache"
@@ -58,7 +60,8 @@ async def evaluate_ragas_answer(
     if not response.strip() or not contexts:
         return RagasEvaluationResult(error="缺少生成答案或检索上下文。").as_eval_values()
 
-    llm_client = AsyncOpenAI(
+    sdk = await model_sdk()
+    llm_client = sdk.AsyncOpenAI(
         api_key=model_config.apiKey,
         base_url=model_config.baseURL,
     )
@@ -160,6 +163,7 @@ def build_metric_tasks(
         and embedding_config.baseURL.strip()
         and embedding_config.model.strip()
     ):
+        from openai import AsyncOpenAI
         embedding_client = AsyncOpenAI(
             api_key=embedding_config.apiKey,
             base_url=embedding_config.baseURL,

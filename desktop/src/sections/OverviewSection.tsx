@@ -5,10 +5,11 @@ import {
 } from "lucide-react"
 import { backendRequest, listKnowledgeDocuments, openExternalTarget } from "../api"
 import { Button, Notice, PageHeader, Popover, ShareBar } from "../components"
-import type { DesktopStatus, TabData } from "../types"
+import type { DesktopStatus } from "../types"
 import { groupTabsByDomain } from "../utils"
+import { pollWhileVisible } from "../lib/visiblePolling"
 import { ConnectionPanel } from "./ConnectionPanel"
-import { query } from "./historyData"
+import type { Visit } from "./historyData"
 import type { TabView, LaterPage } from "./TabManagement"
 import type { WorkspaceVersion } from "./Workspaces"
 import "./overview.css"
@@ -21,12 +22,10 @@ type Edition = {
 }
 
 const loaders = {
-  workspace: async () => (await backendRequest<WorkspaceVersion[]>("GET", "/workspaces"))[0] ?? null,
-  later: () => backendRequest<LaterPage[]>("GET", "/read-later"),
-  visits: async () => {
-    const { rows } = await query({ q: "", browser: "", domain: "", url: "" })
-    return rows.filter((v, i) => rows.findIndex(x => x.url === v.url) === i).slice(0, 3)
-  },
+  workspace: async () => (await backendRequest<WorkspaceVersion[]>("GET", "/workspaces?limit=1"))[0] ?? null,
+  tabs: async () => groupTabsByDomain(await backendRequest("GET", "/tabs/summary")),
+  later: () => backendRequest<{ items: LaterPage[]; total: number }>("GET", "/read-later/preview"),
+  visits: () => backendRequest<Visit[]>("GET", "/history/recent"),
   favorites: async () => (await listKnowledgeDocuments("tabkeep_note", 3)).items,
   edition: () => backendRequest<Edition>("GET", "/news/daily/edition"),
 }
@@ -35,7 +34,7 @@ function dailyDelay(edition: Edition) {
   if (edition.generating) return 3000
   const next = new Date(edition.day + "T" + (edition.brief ? "00:00" : edition.time))
   next.setDate(next.getDate() + (edition.brief ? 2 : 1))
-  return Math.max(10000, next.getTime() - Date.now())
+  return Number.isFinite(next.getTime()) ? Math.max(10000, next.getTime() - Date.now()) : 60000
 }
 
 function useOverviewData<T>(load: () => Promise<T>, ready: boolean | null, refreshing: boolean,
@@ -46,22 +45,24 @@ function useOverviewData<T>(load: () => Promise<T>, ready: boolean | null, refre
     if (!ready || refreshing) return
     let active = true
     setFailed(false)
-    let timer: number | undefined
-    async function read() {
+    let due = 0
+    async function read(current: () => boolean) {
+      if (due > Date.now()) return
       try {
         const value = await load()
-        if (!active) return
+        if (!current()) return
         setData(value)
         setFailed(false)
-        if (nextDelay) timer = window.setTimeout(read, nextDelay(value))
+        if (nextDelay) due = Date.now() + nextDelay(value)
       } catch {
-        if (!active) return
+        if (!current()) return
         setFailed(true)
-        if (nextDelay) timer = window.setTimeout(read, 30000)
+        due = Date.now() + 30000
       }
     }
-    void read()
-    return () => { active = false; window.clearTimeout(timer) }
+    if (nextDelay) return pollWhileVisible(() => Math.max(1, due - Date.now()), read)
+    void read(() => active)
+    return () => { active = false }
   }, [load, ready, refreshing, nextDelay])
   const message = ready === false ? "请先连接本机服务" : failed ? "暂时无法读取，请刷新重试" :
     !ready || data === undefined ? "正在读取…" : ""
@@ -107,10 +108,9 @@ function LinkRow({ title, detail, onClick }: { title: string; detail: string; on
 }
 
 export function OverviewSection({
-  tabs, onNavigate, onTabs, onDaily, openingNews, newsError, backendReady, desktopStatus,
+  onNavigate, onTabs, onDaily, openingNews, newsError, backendReady, desktopStatus,
   connectionError, onRefresh, refreshing,
 }: {
-  tabs: TabData[]
   onNavigate: (target: "stickyNotes" | "noteSearch" | "translate") => void
   onTabs: (view: TabView, workspaceId?: string) => void
   onDaily: () => void
@@ -123,13 +123,12 @@ export function OverviewSection({
   refreshing: boolean
 }) {
   const { data: workspace, message } = useOverviewData(loaders.workspace, backendReady, refreshing)
+  const { data: tabs, message: tabMessage } = useOverviewData(loaders.tabs, backendReady, refreshing)
   const later = useOverviewData(loaders.later, backendReady, refreshing)
   const visits = useOverviewData(loaders.visits, backendReady, refreshing)
   const favorites = useOverviewData(loaders.favorites, backendReady, refreshing)
   const edition = useOverviewData(loaders.edition, backendReady, refreshing, dailyDelay)
   const stories = edition.data?.brief?.stories
-  const groups = backendReady ? groupTabsByDomain(tabs) : []
-  const groupable = groups.reduce((sum, group) => sum + (group.count >= 2 ? group.count : 0), 0)
   const [error, setError] = useState("")
   const [openingLater, setOpeningLater] = useState(false)
   const history = () => onTabs("浏览记录")
@@ -195,17 +194,17 @@ export function OverviewSection({
           <Button variant="ghost" size="sm" onClick={() => onTabs("智能清理标签页")}><Trash2 size={14} />智能清理</Button>
         </div>
         <div className="tk-panel-body space-y-2">
-          {backendReady ? <dl className="tk-home-counts">
-            <div><dt>标签页</dt><dd>{tabs.length}</dd></div>
-            <div><dt>域名</dt><dd>{groups.length}</dd></div>
-            <div><dt>可按域名分组</dt><dd>{groupable}</dd></div>
-          </dl> : <p className="text-sm text-muted-foreground">暂时无法读取标签页</p>}
-          {groups.length > 0 && <details className="text-sm">
+          {tabs ? <dl className="tk-home-counts">
+            <div><dt>标签页</dt><dd>{tabs.total}</dd></div>
+            <div><dt>域名</dt><dd>{tabs.domains}</dd></div>
+            <div title="所有已连接窗口中，同一域名下打开了两页及以上的标签页总数"><dt>同域标签页</dt><dd>{tabs.shared}</dd></div>
+          </dl> : <p className="text-sm text-muted-foreground">{tabMessage}</p>}
+          {tabs && tabs.groups.length > 0 && <details className="text-sm">
             <summary className="cursor-pointer text-sky-800">域名分布</summary>
             <div className="mt-2 grid max-h-44 gap-2 overflow-auto pr-2">
-              {groups.map(g => <div key={g.domain} className="min-w-0">
+              {tabs.groups.map(g => <div key={g.domain} className="min-w-0">
                 <div className="flex justify-between gap-2"><span className="truncate">{g.domain}</span><span>{g.count}</span></div>
-                <ShareBar percent={100 * g.count / Math.max(1, tabs.length)} />
+                <ShareBar percent={100 * g.count / Math.max(1, tabs.total)} />
               </div>)}
             </div>
           </details>}
@@ -218,10 +217,10 @@ export function OverviewSection({
       <button onClick={() => onNavigate("translate")}><Languages size={17} />翻译文本</button>
     </div>
     <div className="tk-settings-columns">
-      <ListPanel icon={Clock3} title={"稍后再看" + (later.data ? " · " + later.data.length : "")}
+      <ListPanel icon={Clock3} title={"稍后再看" + (later.data ? " · " + later.data.total : "")}
         action="查看全部" onClick={() => onTabs("稍后再看")}
-        message={later.message || (!later.data?.length ? "暂无待阅读的网页" : "")}>
-        {later.data?.slice(0, 3).map(p => <LinkRow key={p.id} title={p.title || p.url}
+        message={later.message || (!later.data?.items.length ? "暂无待阅读的网页" : "")}>
+        {later.data?.items.map(p => <LinkRow key={p.id} title={p.title || p.url}
           detail={domain(p.url)} onClick={() => void read(p)} />)}
       </ListPanel>
       <ListPanel icon={Newspaper} title="智能日报" action="阅读日报" onClick={onDaily} disabled={openingNews}

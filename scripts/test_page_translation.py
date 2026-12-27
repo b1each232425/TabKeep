@@ -134,5 +134,47 @@ with sync_playwright() as pw:
     assert abs(page.locator("p + div").nth(40).bounding_box()["y"]) < 3
     original.click()
     assert abs(page.locator("p").nth(40).bounding_box()["y"]) < 3
+    # 模拟悬停时挂到 body 的浮层，正文请求仍未结束。
+    page.evaluate("""() => {
+      const send = chrome.runtime.sendMessage
+      chrome.runtime.sendMessage = async m => {
+        if (m.items?.[0]?.text === 'Slow paragraph for testing a pending request')
+          await new Promise(resolve => window.releaseBody = resolve)
+        return send(m)
+      }
+      document.body.insertAdjacentHTML('beforeend',
+        '<p>Slow paragraph for testing a pending request</p><button id="trigger">?</button>')
+      document.querySelector('#trigger').onmouseenter = () => {
+        document.body.insertAdjacentHTML('beforeend',
+          '<div role="tooltip" style="position:fixed;top:0;background:#333;color:white">Not loaded in the generator when last checked.</div>')
+      }
+    }""")
+    bilingual.click()
+    page.wait_for_function("!!window.releaseBody")
+    page.locator("#trigger").hover()
+    tip = page.locator('[role=tooltip]')
+    result = tip.locator('[data-tktranslator-translation]')
+    expect(result).to_have_text("OK Not loaded in the generator when last checked.")
+    page.evaluate("releaseBody()")
+    translated.click()
+    expect(result).to_be_visible()
+    original.click()
+    expect(result).to_be_hidden()
+    bilingual.click()
+    tip.evaluate("el => el.textContent = 'Not recently loaded'")
+    expect(result).to_have_text("OK Not recently loaded")
+    tip.evaluate("el => el.remove()")
+    expect(page.get_by_text("OK Not recently loaded")).to_have_count(0)
+    page.evaluate("""() => {
+      document.body.insertAdjacentHTML('beforeend',
+        '<div class="mantine-Tooltip-tooltip" hidden>Load model</div>')
+    }""")
+    page.wait_for_timeout(350)
+    assert "Load model" not in page.evaluate("calls")
+    hidden_tip = page.locator(".mantine-Tooltip-tooltip")
+    hidden_tip.evaluate("el => el.hidden = false")
+    expect(hidden_tip.locator("[data-tktranslator-translation]")).to_have_text("OK Load model")
+    page.evaluate("window.__tabKeepTKtranslator.stop()")
+    expect(hidden_tip).to_have_text("Load model")
     browser.close()
     print("Dynamic translation, retry, site preferences and stop passed")

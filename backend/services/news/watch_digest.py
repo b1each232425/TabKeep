@@ -2,7 +2,7 @@
 import json
 import sqlite3
 
-from services.news import watch_metrics
+from services.news import watch_metrics, watch_notifications
 
 
 def publish(connection: sqlite3.Connection, source: str, stamp: str, name: str, url: str,
@@ -59,9 +59,12 @@ def publish(connection: sqlite3.Connection, source: str, stamp: str, name: str, 
     if replay:
         title = "补发 · " + title
     warning = ""
+    counter = False
     if any(e["model"] == "local-metric" for e in visible):
         config = connection.execute("SELECT config FROM watches WHERE id=?", (source,)).fetchone()
-        warning = watch_metrics.binding_warning(connection, source, json.loads(config[0]))
+        settings = json.loads(config[0])
+        counter = settings.get("mode") == "counter"
+        warning = watch_metrics.binding_warning(connection, source, settings)
         if warning:
             title = "数值待核对 · " + title
             content = warning + "\n" + content
@@ -77,8 +80,10 @@ def publish(connection: sqlite3.Connection, source: str, stamp: str, name: str, 
             connection.execute("UPDATE watches SET changed=? WHERE id=?", (stamp, source))
         if notify:
             message = f"补发 {len(visible)} 条历史变化" if replay else f"发现 {len(visible)} 条值得关注的变化"
+            if counter and not replay:
+                message = first["summary"]
             if warning:
                 message += "，数值待核对"
-            connection.execute("UPDATE watches SET notice=? WHERE id=?", (message, source))
+            watch_notifications.enqueue(connection, source, message, first["id"])
     elif replay:
         raise RuntimeError("历史变化已经发布，请刷新监控记录")

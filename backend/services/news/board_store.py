@@ -96,3 +96,25 @@ def remove(kind, url):
         _init(conn)
         conn.execute("DELETE FROM news_shelf WHERE kind=? AND url=?", (kind, url))
     return {"ok": True}
+
+
+def daily_snapshots(
+    platforms: list[str], first: str, last: str, focus_platform: str | None, focus_time: int | None,
+) -> list[tuple[str, str, int, list[dict[str, str]]]]:
+    """每个平台每天只取一次记录，点击旧榜时锁定点击时的版本。"""
+    marks = ",".join("?" for _ in platforms)
+    with db.connect() as conn:
+        _init(conn)
+        rows = conn.execute(
+            f"""WITH latest AS (
+                    SELECT platform, date(updated, 'unixepoch', 'localtime') AS day, MAX(updated) AS updated
+                    FROM chart_history
+                    WHERE platform IN ({marks})
+                      AND date(updated, 'unixepoch', 'localtime') BETWEEN ? AND ?
+                      AND (? IS NULL OR platform != ? OR updated <= ?)
+                    GROUP BY platform, day
+                )
+                SELECT platform, day, updated, items FROM latest JOIN chart_history USING(platform, updated)""",
+            (*platforms, first, last, focus_platform, focus_platform, focus_time),
+        ).fetchall()
+    return [(row["platform"], row["day"], row["updated"], json.loads(row["items"])) for row in rows]

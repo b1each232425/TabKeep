@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -68,19 +69,28 @@ def term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def block_filter(preferences):
+def block_filter(preferences: list[dict[str, str]]) -> Callable[[object, object, object, object], bool]:
     blocked = [p for p in preferences if p["action"] == "block"]
     sources = {p["value"] for p in blocked if p.get("kind") == "source"}
     authors = {p["value"].casefold() for p in blocked if p.get("kind") == "author"}
-    terms = [term_pattern(p["value"].casefold()) for p in blocked if p.get("kind", "topic") == "topic"]
+    terms = {p["value"].casefold() for p in blocked if p.get("kind", "topic") == "topic"}
+    patterns = [(term, term_pattern(term)) for term in terms]
+    # 取每个词条中最长的连续文字。空白归一化可能改变间隔，但不会拼接这些片段。
+    fragments = tuple({max(re.findall(r"\w+", term), key=len, default="") for term in terms})
 
-    def allowed(source_id, author, title, content):
-        if source_id in sources or str(author or "").strip().casefold() in authors:
+    def allowed(source_id: object, author: object, title: object, content: object) -> bool:
+        if source_id in sources or (authors and str(author or "").strip().casefold() in authors):
             return False
         if not terms:
             return True
+        raw = f"{title or ''}\n{content or ''}"
+        # 实体解码和 Markdown 链接可能把原本不相邻的字符连起来，仍需完整解析。
+        if "&" not in raw and "](" not in raw:
+            folded = raw.casefold()
+            if not any(fragment in folded for fragment in fragments):
+                return True
         text = f"{readable_text(title)}\n{readable_text(content)}".casefold()
-        return not any(pattern.search(text) for pattern in terms)
+        return not any(term in text and pattern.search(text) for term, pattern in patterns)
 
     return allowed
 

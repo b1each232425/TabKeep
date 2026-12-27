@@ -1,5 +1,5 @@
 import { apiFetch } from "../config/api"
-import { captureWindows, restoreWindows, type WorkspaceWindow } from "./workspaces"
+import { captureWindows, restoredState, restoreWindows, type RestoredWindows, type WorkspaceWindow } from "./workspaces"
 import { safeToClose } from "./browserClose"
 
 type Version = { id: string; revision: number; name: string }
@@ -76,12 +76,16 @@ async function save(state: Session, manual = false, force = false) {
 }
 
 // 仅允许收纳已保存、未编辑、未播放且未发生跳转的原标签。遇到风险时保留整套原窗口。
+function signature(tabs: chrome.tabs.Tab[]) {
+  return JSON.stringify(tabs.map((t) => [t.id, t.windowId, t.index, t.groupId, t.pinned, t.active, t.url]))
+}
+
 async function closePlan(state: Session) {
   const tabs = (await chrome.tabs.query({})).filter((t) => state.windowIds.includes(t.windowId))
   if (!(await safeToClose(tabs))) return
   return {
     ids: tabs.map((t) => t.id!),
-    signature: JSON.stringify(tabs.map((t) => [t.id, t.windowId, t.index, t.groupId, t.pinned, t.active, t.url])),
+    signature: signature(tabs),
   }
 }
 
@@ -151,9 +155,10 @@ async function execute(cmd: WorkspaceCommand) {
   const before = active && (await closePlan(active))
   const saved = active && (await save(active, false, true))
   const ids: number[] = []
-  const result = await restoreWindows(target.windows, ids)
-  if (result.incomplete || !ids.length || (await captureWindows(ids)).windows.length !== target.windows.length)
-    throw new Error("目标未完整恢复，原窗口已保留。请检查新开的窗口。")
+  const expected: RestoredWindows = new Map()
+  const result = await restoreWindows(target.windows, ids, expected)
+  const incomplete = "目标未完整恢复，原窗口已保留。请检查新开的窗口。"
+  if (result.incomplete || expected.size !== target.windows.length) throw new Error(incomplete)
   if (revision !== head.revision) {
     // 回退创建新版本，仍保留回退前的进度。若同时有其他写入，不覆盖也不收纳。
     const base = active?.id === head.id ? active.revision : head.revision
@@ -164,26 +169,32 @@ async function execute(cmd: WorkspaceCommand) {
     })
     head.revision = restored.revision
   }
-  // 只在本次浏览器会话中保存窗口 ID。
+  let closing: typeof before
+  if (active && saved && before && !saved.skipped) {
+    const latest = await captureWindows(active.windowIds)
+    const comparable = (windows: WorkspaceWindow[]) =>
+      JSON.stringify(windows.map(({ groups, tabs }) => ({ groups, tabs })))
+    if (!latest.skipped && comparable(saved.windows) === comparable(latest.windows)) {
+      const after = await closePlan(active)
+      if (after?.signature === before.signature) closing = after
+    }
+  }
+  // 检查原窗口及写回历史版本期间，新窗口可能已缺页。确认完整后再接管自动保存。
+  if (restoredState(expected, await chrome.tabs.query({})) !== "ready") throw new Error(incomplete)
   await attach({ ...head, windowIds: ids })
   schedule()
   if (active && saved) {
+    const tabs = await chrome.tabs.query({}).catch(() => undefined)
+    if (!tabs || restoredState(expected, tabs) !== "ready") {
+      await attach(active)
+      throw new Error(incomplete)
+    }
     try {
-      const latest = await captureWindows(active.windowIds)
-      const comparable = (windows: WorkspaceWindow[]) =>
-        JSON.stringify(windows.map(({ groups, tabs }) => ({ groups, tabs })))
-      const after = before && (await closePlan(active))
-      if (
-        saved.skipped ||
-        latest.skipped ||
-        !before ||
-        !after ||
-        before.signature !== after.signature ||
-        comparable(saved.windows) !== comparable(latest.windows)
-      )
+      const original = tabs.filter(t => active.windowIds.includes(t.windowId))
+      if (!closing || signature(original) !== closing.signature || original.some(t => t.audible || t.pendingUrl))
         throw new Error()
-      await chrome.tabs.remove(after.ids)
-      if ((await chrome.tabs.query({})).some((t) => after.ids.includes(t.id!))) throw new Error()
+      await chrome.tabs.remove(closing.ids)
+      if ((await chrome.tabs.query({})).some((t) => closing.ids.includes(t.id!))) throw new Error()
     } catch {
       return { message: "已切换。原窗口有编辑、播放、特殊页面或状态变化，未全部收纳，请检查。" }
     }
@@ -209,7 +220,12 @@ export function registerWorkspaceEvents() {
   chrome.windows.onRemoved.addListener(schedule)
   chrome.tabs.onCreated.addListener(schedule)
   chrome.tabs.onRemoved.addListener(schedule)
-  chrome.tabs.onUpdated.addListener(schedule)
+  chrome.tabs.onUpdated.addListener((_, change) => {
+    // 工作空间不存播放、静音和图标状态。混合更新或新增字段仍交给原来的快照检查。
+    const fields = Object.keys(change)
+    if (fields.length && fields.every(key => key === "audible" || key === "mutedInfo" || key === "favIconUrl")) return
+    schedule()
+  })
   chrome.tabs.onMoved.addListener(schedule)
   chrome.tabs.onActivated.addListener(schedule)
   chrome.tabs.onAttached.addListener(schedule)

@@ -168,6 +168,10 @@ struct StickyNoteStore {
     #[serde(default)]
     notes: Vec<StickyNote>,
     #[serde(default)]
+    trash: Vec<StickyNote>,
+    #[serde(default)]
+    history: Vec<StickyNote>,
+    #[serde(default)]
     categories: Vec<String>,
     #[serde(default)]
     shortcuts: StickyShortcutConfig,
@@ -205,9 +209,22 @@ pub fn get_note(app: &AppHandle, id: &str) -> Result<StickyNote, String> {
 pub fn save_note(app: &AppHandle, draft: StickyNoteDraft) -> Result<StickyNote, String> {
     let _guard = store_guard()?;
     let mut store = read_store(app)?;
+    let saved = apply_draft(&mut store, draft)?;
+    write_store(app, &store)?;
+    Ok(saved)
+}
+
+fn apply_draft(store: &mut StickyNoteStore, draft: StickyNoteDraft) -> Result<StickyNote, String> {
     let now = Utc::now().to_rfc3339();
-    let title = clamp_chars(draft.title.trim(), MAX_TITLE_CHARS);
-    let content = clamp_chars(&draft.content, MAX_CONTENT_CHARS);
+    if draft.title.trim().chars().count() > MAX_TITLE_CHARS
+        || draft.content.chars().count() > MAX_CONTENT_CHARS
+    {
+        return Err(format!(
+            "标题最多 {MAX_TITLE_CHARS} 字，正文最多 {MAX_CONTENT_CHARS} 字，请缩短后保存"
+        ));
+    }
+    let title = draft.title.trim().to_string();
+    let content = draft.content;
     let color = normalize_color(draft.color.as_deref());
 
     let saved = if let Some(id) = draft.id.as_deref().filter(|value| !value.trim().is_empty()) {
@@ -233,7 +250,19 @@ pub fn save_note(app: &AppHandle, draft: StickyNoteDraft) -> Result<StickyNote, 
                 .as_deref()
                 .unwrap_or(current_view_mode.as_str()),
         );
-        ensure_category(&mut store, &category);
+        ensure_category(store, &category);
+        let prior = &store.notes[index];
+        if prior.title != title || prior.content != content {
+            store.history.insert(0, prior.clone());
+            let mut count = 0;
+            store.history.retain(|entry| {
+                if entry.id != id {
+                    return true;
+                }
+                count += 1;
+                count <= 20
+            });
+        }
         let note = &mut store.notes[index];
         note.revision = next_revision;
         note.title = title;
@@ -251,7 +280,7 @@ pub fn save_note(app: &AppHandle, draft: StickyNoteDraft) -> Result<StickyNote, 
         note.clone()
     } else {
         let category = normalize_category(draft.category.as_deref().unwrap_or(""))?;
-        ensure_category(&mut store, &category);
+        ensure_category(store, &category);
         let note = StickyNote {
             id: Uuid::new_v4().to_string(),
             revision: 1,
@@ -274,8 +303,7 @@ pub fn save_note(app: &AppHandle, draft: StickyNoteDraft) -> Result<StickyNote, 
         note
     };
 
-    normalize_store(&mut store);
-    write_store(app, &store)?;
+    normalize_store(store);
     Ok(saved)
 }
 
@@ -413,18 +441,62 @@ pub fn delete_note(app: &AppHandle, id: &str) -> Result<(), String> {
     {
         return Err("今日诗笺是永久便签，不能删除".to_string());
     }
-    let original_len = store.notes.len();
-    store.notes.retain(|note| note.id != id);
-    if store.notes.len() == original_len {
-        return Err("便签不存在".to_string());
-    }
+    let index = store
+        .notes
+        .iter()
+        .position(|n| n.id == id)
+        .ok_or("便签不存在")?;
+    store.trash.insert(0, store.notes.remove(index));
+    write_store(app, &store)
+}
+
+pub fn archive(app: &AppHandle, id: Option<String>) -> Result<Vec<StickyNote>, String> {
+    let _guard = store_guard()?;
+    let store = read_store(app)?;
+    Ok(match id {
+        Some(id) => store.history.into_iter().filter(|n| n.id == id).collect(),
+        None => store.trash,
+    })
+}
+
+pub fn recover(app: &AppHandle, id: &str, revision: u64, purge: bool) -> Result<(), String> {
+    let _guard = store_guard()?;
+    let id = sanitize_id(id)?;
+    let mut store = read_store(app)?;
+    recover_in_store(&mut store, &id, revision, purge)?;
     write_store(app, &store)?;
+    if !purge {
+        return Ok(());
+    }
     let assets_dir = note_assets_dir(app, &id)?;
     if assets_dir.exists() {
-        if let Err(err) = fs::remove_dir_all(assets_dir) {
-            log::warn!("Failed to clean sticky note assets for {id}: {err}");
-        }
+        fs::remove_dir_all(assets_dir).map_err(|_| "已删除便签，但清理图片失败".to_string())?;
     }
+    Ok(())
+}
+
+fn recover_in_store(
+    store: &mut StickyNoteStore,
+    id: &str,
+    revision: u64,
+    purge: bool,
+) -> Result<(), String> {
+    let index = store
+        .trash
+        .iter()
+        .position(|n| n.id == id && n.revision == revision)
+        .ok_or("回收站已变化，请重新打开")?;
+    let mut note = store.trash.remove(index);
+    if store.notes.iter().any(|n| n.id == id) {
+        return Err("便签已存在".into());
+    }
+    if !purge {
+        note.revision += 1;
+        ensure_category(store, &note.category);
+        store.notes.push(note);
+        return Ok(());
+    }
+    store.history.retain(|n| n.id != id);
     Ok(())
 }
 
@@ -565,8 +637,8 @@ pub fn import_markdown_file(
     category: Option<String>,
 ) -> Result<StickyNote, String> {
     let path = path_from_optional(path, "请选择要导入的 Markdown 文件")?;
-    if path.extension().and_then(|ext| ext.to_str()).unwrap_or("") != "md" {
-        return Err("只支持导入 .md 文件".to_string());
+    if !is_markdown_path(&path) {
+        return Err("只支持导入 .md 或 .markdown 文件".to_string());
     }
     let content = fs::read_to_string(&path).map_err(|err| format!("读取 Markdown 失败: {err}"))?;
     let title = imported_markdown_title(&path, &content);
@@ -586,9 +658,29 @@ pub fn import_markdown_file(
     )
 }
 
-pub fn export_markdown_file(app: &AppHandle, id: &str, path: Option<String>) -> Result<(), String> {
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn check_export_revision(current: u64, expected: Option<u64>) -> Result<(), String> {
+    if expected.is_some_and(|revision| revision != current) {
+        return Err("便签内容已更新，未导出文件。请确认最新内容后重新导出。".to_string());
+    }
+    Ok(())
+}
+
+pub fn export_markdown_file(
+    app: &AppHandle,
+    id: &str,
+    path: Option<String>,
+    revision: Option<u64>,
+) -> Result<(), String> {
     let path = path_from_optional(path, "请选择导出 Markdown 的保存路径")?;
     let note = get_note(app, id)?;
+    // 选择路径时其他窗口仍能更新便签，在创建目录或覆盖文件前核对快照。
+    check_export_revision(note.revision, revision)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("创建导出目录失败: {err}"))?;
     }
@@ -1113,6 +1205,8 @@ fn render_poetry_markdown(sentence: &PoetrySentenceData) -> String {
 fn default_store() -> StickyNoteStore {
     StickyNoteStore {
         notes: Vec::new(),
+        trash: Vec::new(),
+        history: Vec::new(),
         categories: Vec::new(),
         shortcuts: StickyShortcutConfig::default(),
         poetry_token: String::new(),
@@ -1129,8 +1223,6 @@ fn normalize_store(store: &mut StickyNoteStore) {
         .collect();
 
     for note in &mut store.notes {
-        note.title = clamp_chars(note.title.trim(), MAX_TITLE_CHARS);
-        note.content = clamp_chars(&note.content, MAX_CONTENT_CHARS);
         note.color = normalize_color(Some(&note.color));
         note.category = normalize_category_lossy(&note.category).unwrap_or_default();
         if !note.category.is_empty() {
@@ -1342,7 +1434,9 @@ fn category_chars_valid(value: &str) -> bool {
 fn normalize_color(value: Option<&str>) -> String {
     // 仅保留便签调色板中的浅色，保证正文与背景对比度。
     match value {
-        Some(color @ ("#fff3cd" | "#def5e6" | "#ffe6ec" | "#eee7ff" | "#e8edf3")) => color.to_owned(),
+        Some(color @ ("#fff3cd" | "#def5e6" | "#ffe6ec" | "#eee7ff" | "#e8edf3")) => {
+            color.to_owned()
+        }
         _ => DEFAULT_COLOR.to_owned(),
     }
 }
@@ -1435,10 +1529,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn note_archive_round_trip() {
+        let dir = test_store_directory("archive");
+        let path = dir.join(STICKY_NOTES_FILE);
+        let mut store: StickyNoteStore = serde_json::from_str(r#"{"notes":[]}"#).unwrap();
+        let mut note = apply_draft(
+            &mut store,
+            serde_json::from_str(r#"{"content":"old"}"#).unwrap(),
+        )
+        .unwrap();
+        for i in 0..23 {
+            let draft = serde_json::from_value(serde_json::json!({
+                "id": note.id, "revision": note.revision,
+                "content": format!("{} ![a](sticky-asset://image.png)", i)
+            }))
+            .unwrap();
+            note = apply_draft(&mut store, draft).unwrap();
+        }
+        assert_eq!(store.history.len(), 20);
+        assert!(store.history[0].content.starts_with("21 "));
+        store.trash.push(store.notes.remove(0));
+        write_store_file(&path, &store, true).unwrap();
+        let mut reloaded = read_store_from_path(&path).unwrap();
+        assert!(recover_in_store(&mut reloaded, &note.id, note.revision - 1, false).is_err());
+        recover_in_store(&mut reloaded, &note.id, note.revision, false).unwrap();
+        assert_eq!(reloaded.notes[0].content, note.content);
+        assert_eq!(reloaded.notes[0].revision, note.revision + 1);
+        assert!(reloaded.trash.is_empty());
+        reloaded.trash.push(reloaded.notes.remove(0));
+        recover_in_store(&mut reloaded, &note.id, note.revision + 1, true).unwrap();
+        assert!(reloaded.history.is_empty() && reloaded.trash.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_note_is_rejected_without_truncation() {
+        let mut store = default_store();
+        for (title, content) in [(121, 0), (0, 50001)] {
+            let draft = serde_json::from_value(serde_json::json!({
+                "title": "字".repeat(title), "content": "字".repeat(content)
+            }))
+            .unwrap();
+            assert!(apply_draft(&mut store, draft).is_err());
+            assert!(store.notes.is_empty());
+        }
+    }
+
+    #[test]
     fn sticky_palette_preserves_valid_colors_only() {
         assert_eq!(normalize_color(Some("#def5e6")), "#def5e6");
         assert_eq!(normalize_color(Some("#000000")), DEFAULT_COLOR);
         assert_eq!(normalize_color(None), DEFAULT_COLOR);
+    }
+
+    #[test]
+    fn markdown_import_accepts_only_supported_extensions_ignoring_case() {
+        for name in ["note.md", "笔记.MD", "记录.markdown", "note.MarkDown"] {
+            assert!(is_markdown_path(Path::new(name)));
+        }
+        for name in ["note", "note.md.txt", "note.markdown.exe", "note.mdx"] {
+            assert!(!is_markdown_path(Path::new(name)));
+        }
+    }
+
+    #[test]
+    fn markdown_export_checks_requested_revision_and_accepts_legacy_calls() {
+        assert!(check_export_revision(3, Some(3)).is_ok());
+        assert!(check_export_revision(3, Some(2)).is_err());
+        assert!(check_export_revision(3, Some(4)).is_err());
+        assert!(check_export_revision(3, None).is_ok());
     }
 
     #[test]

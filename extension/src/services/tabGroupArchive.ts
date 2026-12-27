@@ -1,3 +1,4 @@
+import { affectsSnapshot, groupedTabs } from "./tabSync"
 import { originalTab, restoreOptions, restorePlan } from "./restore"
 import { target as closeTarget, closeTargets, requireSafeClose, verifyTarget, type CloseTarget } from "./browserClose"
 import { checking } from "./watchTabs"
@@ -53,6 +54,8 @@ interface RestoreProgress {
   targetWindowId?: number
   blankTabId?: number
   existingGroupId?: number
+  grouping?: boolean
+  reopened?: number[]
   createdTabs: Array<{ index: number; id: number; active: boolean }>
 }
 
@@ -83,9 +86,11 @@ let reconnectDelay = 1000
 let connecting = false
 let syncTimer: ReturnType<typeof setTimeout> | undefined
 let snapshotAgain = false
+let forceSnapshot = false
 let snapshotCompletionRequested = false
 let snapshotTask: Promise<boolean> | null = null
 let lastSnapshotSessionId = ""
+let acknowledgedGroups: string | undefined
 let lastSnapshotComplete = false
 let bridgeActive = false
 let verified: WebSocket | null = null
@@ -95,6 +100,8 @@ export function bridgeConnected(): boolean {
   return verified !== null && socket === verified && verified.readyState === WebSocket.OPEN
 }
 let bridgeListenersRegistered = false
+let identityTask: Promise<{ instanceId: string; sessionId: string }> | undefined
+let archiveWrite = Promise.resolve()
 const runningCommands = new Map<string, Promise<void>>()
 const runningArchives = new Map<string, Promise<void>>()
 const inventoryRetryConnections = new WeakSet<WebSocket>()
@@ -136,12 +143,19 @@ async function stableId(key: string, area: "local" | "session"): Promise<string>
   return created
 }
 
-export async function getBrowserIdentity(): Promise<{ instanceId: string; sessionId: string }> {
-  const [instanceId, sessionId] = await Promise.all([
+export function getBrowserIdentity(): Promise<{ instanceId: string; sessionId: string }> {
+  return identityTask ??= Promise.all([
     stableId(INSTANCE_KEY, "local"),
     stableId(SESSION_KEY, "session"),
-  ])
-  return { instanceId, sessionId }
+  ]).then(([instanceId, sessionId]) => ({ instanceId, sessionId }))
+    .finally(() => { identityTask = undefined })
+}
+
+// 不同归档可同时恢复，但本地表的读改写必须排队，否则后一项会覆盖前一项。
+function writeArchiveState(write: () => Promise<void>): Promise<void> {
+  const task = archiveWrite.then(write)
+  archiveWrite = task.catch(() => undefined)
+  return task
 }
 
 async function getAssignments(): Promise<Record<string, string>> {
@@ -150,16 +164,31 @@ async function getAssignments(): Promise<Record<string, string>> {
   return value && typeof value === "object" ? value as Record<string, string> : {}
 }
 
-async function saveAssignment(sessionId: string, groupId: number, archiveId: string): Promise<void> {
-  const assignments = await getAssignments()
-  assignments[`${sessionId}:${groupId}`] = archiveId
-  await chrome.storage.local.set({ [ASSIGNMENTS_KEY]: assignments })
+function updateAssignments(
+  sessionId: string,
+  changes: Array<{ nativeGroupId: number; archiveId: string | null }>,
+): Promise<void> {
+  if (!changes.length) return Promise.resolve()
+  return writeArchiveState(async () => {
+    const assignments = await getAssignments()
+    let changed = false
+    for (const { nativeGroupId, archiveId } of changes) {
+      const key = `${sessionId}:${nativeGroupId}`
+      if (assignments[key] === (archiveId || undefined)) continue
+      if (archiveId) assignments[key] = archiveId
+      else delete assignments[key]
+      changed = true
+    }
+    if (changed) await chrome.storage.local.set({ [ASSIGNMENTS_KEY]: assignments })
+  })
 }
 
-async function clearAssignment(sessionId: string, groupId: number): Promise<void> {
-  const assignments = await getAssignments()
-  delete assignments[`${sessionId}:${groupId}`]
-  await chrome.storage.local.set({ [ASSIGNMENTS_KEY]: assignments })
+function saveAssignment(sessionId: string, groupId: number, archiveId: string): Promise<void> {
+  return updateAssignments(sessionId, [{ nativeGroupId: groupId, archiveId }])
+}
+
+function clearAssignment(sessionId: string, groupId: number): Promise<void> {
+  return updateAssignments(sessionId, [{ nativeGroupId: groupId, archiveId: null }])
 }
 
 async function getCommandResults(): Promise<Record<string, { completedAt: number }>> {
@@ -175,32 +204,78 @@ async function hasCompletedCommand(commandId: string): Promise<boolean> {
   return Boolean(results[commandId])
 }
 
-async function rememberCompletedCommand(commandId: string): Promise<void> {
-  const results = await getCommandResults()
-  results[commandId] = { completedAt: Date.now() }
-  const recent = Object.entries(results)
-    .sort((left, right) => right[1].completedAt - left[1].completedAt)
-    .slice(0, 5000)
-  await chrome.storage.local.set({ [COMMAND_RESULTS_KEY]: Object.fromEntries(recent) })
+function rememberCompletedCommand(commandId: string): Promise<void> {
+  return writeArchiveState(async () => {
+    const results = await getCommandResults()
+    results[commandId] = { completedAt: Date.now() }
+    const recent = Object.entries(results)
+      .sort((left, right) => right[1].completedAt - left[1].completedAt)
+      .slice(0, 5000)
+    await chrome.storage.local.set({ [COMMAND_RESULTS_KEY]: Object.fromEntries(recent) })
+  })
 }
 
-async function getRestoreProgress(): Promise<Record<string, RestoreProgress>> {
+type ProgressTable = Record<string, RestoreProgress | null>
+async function getRestoreProgress(): Promise<ProgressTable> {
   const stored = await chrome.storage.local.get(RESTORE_PROGRESS_KEY)
   const value = stored[RESTORE_PROGRESS_KEY]
-  return value && typeof value === "object" ? value as Record<string, RestoreProgress> : {}
+  return value && typeof value === "object" && !Array.isArray(value) ? value as ProgressTable : {}
 }
 
-async function saveRestoreProgress(commandId: string, progress: RestoreProgress): Promise<void> {
-  const all = await getRestoreProgress()
-  all[commandId] = progress
-  const entries = Object.entries(all).slice(-50)
-  await chrome.storage.local.set({ [RESTORE_PROGRESS_KEY]: Object.fromEntries(entries) })
+// 保留损坏记录的命令号，防止重连将已经执行过的任务当成首次恢复。
+function validProgress(entry: RestoreProgress | null): entry is RestoreProgress {
+  const id = (value: number) => Number.isSafeInteger(value) && value >= 0
+  if (!entry || typeof entry.archiveId !== "string" || !entry.archiveId ||
+    typeof entry.browserSessionId !== "string" || !entry.browserSessionId ||
+    (entry.target !== "current" && entry.target !== "new") ||
+    !Array.isArray(entry.createdTabs) || !Array.isArray(entry.payload?.tabs) || !entry.payload.tabs.length ||
+    typeof entry.payload.title !== "string" || typeof entry.payload.color !== "string" ||
+    (entry.payload.collapsed !== undefined && typeof entry.payload.collapsed !== "boolean") ||
+    (entry.payload.archiveId !== undefined && entry.payload.archiveId !== entry.archiveId) ||
+    (entry.grouping !== undefined && typeof entry.grouping !== "boolean") ||
+    (entry.createdTabs.length && entry.targetWindowId === undefined) ||
+    [entry.targetWindowId, entry.existingGroupId, entry.blankTabId].some(n => n !== undefined && !id(n))) return false
+  const positions = new Set<number>()
+  for (const tab of entry.payload.tabs) {
+    if (!tab || !id(tab.index) || positions.has(tab.index) || !isRestorableUrl(tab.url)) return false
+    positions.add(tab.index)
+  }
+  if (entry.reopened !== undefined &&
+    (!Array.isArray(entry.reopened) || !entry.reopened.every(index => positions.has(index)))) return false
+  const ids = new Set<number>()
+  for (const tab of entry.createdTabs) {
+    if (!tab || !id(tab.id) || ids.has(tab.id) || !positions.delete(tab.index) || tab.id === entry.blankTabId) return false
+    ids.add(tab.id)
+  }
+  return true
 }
 
-async function removeRestoreProgress(commandId: string): Promise<void> {
-  const all = await getRestoreProgress()
-  delete all[commandId]
-  await chrome.storage.local.set({ [RESTORE_PROGRESS_KEY]: all })
+function saveRestoreProgress(commandId: string, progress: RestoreProgress): Promise<void> {
+  return writeArchiveState(async () => {
+    const all = await getRestoreProgress()
+    all[commandId] = progress
+    const entries = Object.entries(all).slice(-50)
+    await chrome.storage.local.set({ [RESTORE_PROGRESS_KEY]: Object.fromEntries(entries) })
+  })
+}
+
+function removeRestoreProgress(commandId: string): Promise<void> {
+  return writeArchiveState(async () => {
+    const all = await getRestoreProgress()
+    const finished = all[commandId]
+    if (!finished) return
+    delete all[commandId]
+    if (finished.existingGroupId !== undefined && finished.createdTabs?.length) {
+      // 同一归档已完整重建，之前尚未建组的尝试不能再接管已复用的页面。
+      for (const [id, entry] of Object.entries(all)) {
+        if (entry?.archiveId !== finished.archiveId || entry.browserSessionId !== finished.browserSessionId ||
+          entry.existingGroupId !== undefined) continue
+        if (validProgress(entry)) delete all[id]
+        else all[id] = null // 保留坏任务的命令号，但不再阻止新分组正常同步。
+      }
+    }
+    await chrome.storage.local.set({ [RESTORE_PROGRESS_KEY]: all })
+  })
 }
 
 async function getManagedGroupIds(): Promise<Record<string, boolean>> {
@@ -256,76 +331,159 @@ async function forgetTabKeepManagedGroup(groupId: number): Promise<void> {
   await chrome.storage.local.set({ [MANAGED_GROUP_FINGERPRINTS_KEY]: fingerprints })
 }
 
-async function findProgressGroup(progress: RestoreProgress): Promise<chrome.tabGroups.TabGroup | null> {
-  if (progress.existingGroupId === undefined && progress.createdTabs.length < progress.payload.tabs.length) return null
-  if (typeof progress.existingGroupId === "number") {
-    try {
-      return await chrome.tabGroups.get(progress.existingGroupId)
-    } catch {
-      return null
-    }
-  }
+function matchesRestoreTab(tab: chrome.tabs.Tab, windowId: number, url: string): boolean {
+  if (tab.windowId !== windowId || tab.incognito || tab.pinned || checking.has(tab.id!)) return false
+  // 新建页面可能尚未提交网址，延迟加载页则要比较占位页中保存的原地址。
+  const page = originalTab(tab)
+  return (page.pendingUrl || page.url) === url
+}
+
+async function removeRestoreBlank(progress: RestoreProgress): Promise<void> {
+  const { blankTabId, targetWindowId } = progress
+  if (blankTabId === undefined || targetWindowId === undefined) return
+  // 恢复可能跨越一次断线，用户已经在原空白页中打开了其他网页。
+  const tab = await chrome.tabs.get(blankTabId).catch(() => undefined)
+  if (!tab || tab.windowId !== targetWindowId || tab.url !== "about:blank" || tab.pendingUrl ||
+    tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE || tab.pinned || tab.incognito ||
+    tab.audible || checking.has(blankTabId)) return
+  await chrome.tabs.remove(blankTabId).catch(() => undefined)
+}
+
+function restoreMembers(progress: RestoreProgress, tabs: chrome.tabs.Tab[]) {
+  const windowId = progress.targetWindowId
+  if (windowId === undefined || !progress.createdTabs.length) return null
+  const live = new Map(tabs.map(tab => [tab.id, tab]))
+  const expected = new Map(progress.payload.tabs.map(tab => [tab.index, tab.url]))
+  const ids = new Set<number>()
   const groupIds = new Set<number>()
-  const tabs: chrome.tabs.Tab[] = []
-  for (const entry of progress.createdTabs) {
-    try {
-      const tab = await chrome.tabs.get(entry.id)
-      if (tab.windowId !== progress.targetWindowId) return null
-      tabs.push(tab)
-      if (tab.groupId >= 0) groupIds.add(tab.groupId)
-    } catch {
-      // 已被用户关闭的恢复页不参与恢复。
-    }
+  for (const entry of [...progress.createdTabs].sort((a, b) => a.index - b.index)) {
+    const url = expected.get(entry.index)
+    if (!url || ids.has(entry.id)) return null
+    expected.delete(entry.index)
+    const tab = live.get(entry.id)
+    if (!tab) continue
+    if (!matchesRestoreTab(tab, windowId, url)) return null
+    ids.add(entry.id)
+    groupIds.add(tab.groupId)
   }
-  if (groupIds.size > 1 || tabs.length === 0) return null
-  let groupId = [...groupIds][0]
-  if (groupId === undefined) {
-    groupId = await chrome.tabs.group({ tabIds: tabs.map((tab) => tab.id!) })
-  } else {
-    const ungroupedIds = tabs.filter((tab) => tab.groupId < 0).map((tab) => tab.id!)
-    if (ungroupedIds.length > 0) {
-      await chrome.tabs.group({ tabIds: ungroupedIds, groupId })
-    }
-  }
-  try {
-    return await chrome.tabGroups.get(groupId)
-  } catch {
+  if (groupIds.size > 1) return null
+  const [groupId] = groupIds
+  return { ids, groupId }
+}
+
+async function findProgressGroup(
+  commandId: string,
+  progress: RestoreProgress,
+  retry = false,
+  linkedGroupId?: number,
+): Promise<chrome.tabGroups.TabGroup | null> {
+  const changed = (): null => {
+    if (retry) throw new Error("恢复中的网页已变化，已保留原归档和当前页面。")
     return null
   }
+  const windowId = progress.targetWindowId
+  if (windowId === undefined || !progress.createdTabs.length) return changed()
+  // 重试时区分已关闭的页面和移到其他窗口的页面，只有前者允许补开。
+  const tabs = await chrome.tabs.query(retry ? {} : { windowId })
+  const members = restoreMembers(progress, tabs)
+  if (!members) return changed()
+  const { ids, groupId } = members
+  const grouped = groupId !== undefined && groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+  const knownGroupId = linkedGroupId ?? progress.existingGroupId
+  if (ids.size !== progress.payload.tabs.length) {
+    if (grouped || knownGroupId !== undefined) return changed()
+    if (retry) {
+      // 同一命令每个位置至多补开一次，避免自行关闭的页面在每次重连后重开。
+      const closed = progress.createdTabs.filter(entry => !ids.has(entry.id))
+      const reopened = new Set(progress.reopened)
+      if (closed.some(entry => reopened.has(entry.index))) return changed()
+      progress.reopened = [...reopened, ...closed.map(entry => entry.index)]
+      progress.createdTabs = progress.createdTabs.filter(entry => ids.has(entry.id))
+      progress.grouping = undefined
+    }
+    return null
+  }
+  if (!grouped) {
+    if (knownGroupId !== undefined) return changed()
+    // 分组和保存组号之间可能断线。先记录操作阶段，写入后再核对成员。
+    progress.grouping = true
+    await saveRestoreProgress(commandId, progress)
+    const ready = restoreMembers(progress, await chrome.tabs.query({ windowId }))
+    if (!ready || ready.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE || ready.ids.size !== ids.size) {
+      progress.grouping = undefined
+      await saveRestoreProgress(commandId, progress)
+      return changed()
+    }
+    const id = await chrome.tabs.group({ tabIds: [...ids], createProperties: { windowId } }).catch(async error => {
+      // 浏览器明确拒绝建组后，后来出现的同成员组不能视为本次操作的结果。
+      progress.grouping = undefined
+      await saveRestoreProgress(commandId, progress)
+      throw error
+    })
+    return chrome.tabGroups.get(id)
+  }
+  // 不把未分组页面并入用户的组，也不改名、折叠有其他成员的组。
+  if ((linkedGroupId !== undefined && linkedGroupId !== groupId) ||
+    (progress.existingGroupId !== undefined && progress.existingGroupId !== groupId) ||
+    tabs.some(tab => tab.groupId === groupId && !ids.has(tab.id!))) return changed()
+  const assignments = await getAssignments()
+  const assigned = assignments[`${progress.browserSessionId}:${groupId}`]
+  if ((assigned && assigned !== progress.archiveId) ||
+    (!assigned && knownGroupId === undefined && !progress.grouping)) return changed()
+  const group = await chrome.tabGroups.get(groupId)
+  if (group.windowId !== windowId || (group.title && group.title !== progress.payload.title)) return changed()
+  return group
+}
+
+async function finishRestore(
+  commandId: string,
+  progress: RestoreProgress,
+  group: chrome.tabGroups.TabGroup,
+  recoveredAcrossSession = false,
+): Promise<void> {
+  if (group.windowId !== progress.targetWindowId) throw new Error("这个标签组已在其他窗口打开，已保留在原处。")
+  progress.existingGroupId = group.id
+  await saveRestoreProgress(commandId, progress)
+  if (progress.createdTabs.length) {
+    const tabs = await chrome.tabs.query({ groupId: group.id, windowId: group.windowId })
+    const members = restoreMembers(progress, tabs)
+    if (tabs.length !== progress.payload.tabs.length || members?.groupId !== group.id || members.ids.size !== tabs.length) {
+      throw new Error("恢复中的分组成员已变化，已保留原归档和当前页面。")
+    }
+  }
+  if (progress.createdTabs.length || recoveredAcrossSession) {
+    const { title, color, collapsed } = progress.payload
+    await chrome.tabGroups.update(group.id, { title, color, collapsed: false })
+    const activeTab = progress.createdTabs.find(tab => tab.active)
+    if (activeTab) await chrome.tabs.update(activeTab.id, { active: true })
+    await chrome.tabGroups.update(group.id, { collapsed: collapsed ?? false })
+  }
+  await saveAssignment(progress.browserSessionId, group.id, progress.archiveId)
+  await removeRestoreBlank(progress)
 }
 
 async function recoverInterruptedRestores(sessionId: string): Promise<void> {
   const progressEntries = Object.entries(await getRestoreProgress())
+  if (!progressEntries.length) return
+  const completed = await getCommandResults()
+  const restored = new Set<string>()
   for (const [commandId, progress] of progressEntries) {
-    if (await hasCompletedCommand(commandId)) {
+    if (!progress) continue
+    if (runningCommands.has(commandId) || runningArchives.has(progress.archiveId) || restored.has(progress.archiveId)) continue
+    if (completed[commandId]) {
       await removeRestoreProgress(commandId)
       continue
     }
-    if (progress.browserSessionId !== sessionId) continue
+    if (progress.browserSessionId !== sessionId || !validProgress(progress)) continue
     try {
-      const group = await findProgressGroup(progress)
+      const group = await findProgressGroup(commandId, progress)
       if (!group) continue
-      if (group.windowId !== progress.targetWindowId) continue
-      if (progress.createdTabs.length > 0) {
-        await chrome.tabGroups.update(group.id, {
-          title: progress.payload.title,
-          color: progress.payload.color,
-          collapsed: false,
-        })
-        const activeTab = progress.createdTabs.find((tab) => tab.active)
-        if (activeTab) await chrome.tabs.update(activeTab.id, { active: true })
-        await chrome.tabGroups.update(group.id, {
-          collapsed: progress.payload.collapsed ?? false,
-        })
-      }
-      await saveAssignment(sessionId, group.id, progress.archiveId)
-      if (progress.blankTabId !== undefined) {
-        await chrome.tabs.remove(progress.blankTabId).catch(() => undefined)
-      }
+      await finishRestore(commandId, progress, group)
       await rememberCompletedCommand(commandId)
       await removeRestoreProgress(commandId)
-    } catch (error) {
-      console.warn("[TabKeep] 恢复中断状态修复失败:", error)
+      restored.add(progress.archiveId)
+    } catch {
+      console.warn("[TabKeep] 恢复中断状态修复失败", { created: progress.createdTabs?.length })
     }
   }
 }
@@ -337,23 +495,59 @@ async function getNormalWindowIds(): Promise<Set<number>> {
   ))
 }
 
+function restoringGroupIds(
+  sessionId: string,
+  assignments: Record<string, string>,
+  progress: ProgressTable,
+): Set<number> {
+  const ids = new Set<number>()
+  const archives = new Set<string>()
+  for (const entry of Object.values(progress)) {
+    // 即使成员表损坏，也不能将已知恢复中的残组写回完整归档。
+    if (entry?.browserSessionId !== sessionId || entry.createdTabs?.length === 0) continue
+    const id = entry.existingGroupId
+    if (id === undefined) {
+      // 旧版可能先保存了归档关联，尚未记录组号。
+      archives.add(entry.archiveId)
+    } else {
+      const assigned = assignments[`${sessionId}:${id}`]
+      if (!assigned || assigned === entry.archiveId) ids.add(id)
+    }
+  }
+  if (archives.size) {
+    for (const [key, archiveId] of Object.entries(assignments)) {
+      if (key.startsWith(sessionId + ":") && archives.has(archiveId)) ids.add(Number(key.slice(sessionId.length + 1)))
+    }
+  }
+  return ids
+}
+
 async function collectGroups(sessionId: string): Promise<ArchiveGroup[]> {
-  const [groups, normalWindowIds, assignments, managedIds, knownFingerprints] = await Promise.all([
+  const [groups, normalWindowIds, assignments, managedIds, knownFingerprints, progress] = await Promise.all([
     chrome.tabGroups.query({}),
     getNormalWindowIds(),
     getAssignments(),
     getManagedGroupIds(),
     getManagedGroupFingerprints(),
+    getRestoreProgress(),
   ])
   const collected: Array<{
     group: chrome.tabGroups.TabGroup
     tabs: ArchiveTab[]
     signature: string | null
   }> = []
+  const byGroup = groups.length ? await groupedTabs() : undefined
+  const restoring = restoringGroupIds(sessionId, assignments, progress)
   for (const group of groups) {
     if (!normalWindowIds.has(group.windowId)) continue
-    const tabs = (await chrome.tabs.query({ groupId: group.id, windowId: group.windowId })).map(originalTab)
+    if (restoring.has(group.id)) {
+      // 空成员快照仅同步打开状态，避免把中断时的残组写回原归档。
+      collected.push({ group, tabs: [], signature: null })
+      continue
+    }
+    const tabs = (byGroup?.get(group.id) ?? []).filter(tab => tab.windowId === group.windowId).map(originalTab)
     const savedTabs = tabs
+      .map(tab => (!tab.url || tab.url === "about:blank") && tab.pendingUrl ? { ...tab, url: tab.pendingUrl } : tab)
       .filter((tab) => !checking.has(tab.id!) && isRestorableUrl(tab.url))
       .sort((left, right) => left.index - right.index)
       .map((tab) => ({
@@ -391,7 +585,7 @@ async function collectGroups(sessionId: string): Promise<ArchiveGroup[]> {
     const wasManaged = managedIds[markerKey] === true || Boolean(signature && (
       currentSignatureCounts.get(signature) === 1 && historySignatureCounts.get(signature) === 1
     ))
-    if (wasManaged) {
+    if (wasManaged && !restoring.has(group.id)) {
       // Keep the marker for identity tracking, but include managed groups in the archive snapshot below.
       managedIds[markerKey] = true
       if (signature) {
@@ -432,6 +626,7 @@ async function synchronizeSnapshot(completion?: boolean): Promise<boolean> {
   )
   if (snapshotTask) {
     snapshotAgain = true
+    forceSnapshot ||= completion !== undefined
     snapshotCompletionRequested ||= complete
     const activeTask = snapshotTask
     const succeeded = await activeTask
@@ -445,31 +640,46 @@ async function synchronizeSnapshot(completion?: boolean): Promise<boolean> {
     }
     return true
   }
+  forceSnapshot = completion !== undefined
   snapshotCompletionRequested = complete
   const task = (async () => {
     let succeeded = true
     do {
       snapshotAgain = false
+      const force = forceSnapshot
+      forceSnapshot = false
       const isComplete = snapshotCompletionRequested
       snapshotCompletionRequested = false
+      // 浏览器异常和 JSON 解析错误都可能包含原始页面信息，只记录步骤和状态码。
+      let step = "读取标签组"
+      let status: number | undefined
       try {
         const groups = await collectGroups(sessionId)
+        const body = JSON.stringify({
+          browserInstanceId: instanceId,
+          browserSessionId: sessionId,
+          browser: browserName,
+          complete: isComplete,
+          groups,
+        })
+        // 仅合并普通事件，连接初始化、恢复和关闭前的显式同步始终需要新回执。
+        if (!force && body === acknowledgedGroups) continue
+        const connection = verified
+        acknowledgedGroups = undefined
+        step = "上传快照"
         const response = await apiFetch("/tab-groups/snapshot", {
           signal: AbortSignal.timeout(15000),
           method: "POST",
-          body: JSON.stringify({
-            browserInstanceId: instanceId,
-            browserSessionId: sessionId,
-            browser: browserName,
-            complete: isComplete,
-            groups,
-          }),
+          body,
         })
-        if (!response.ok) throw new Error(`同步标签组失败: HTTP ${response.status}`)
+        status = response.status
+        if (!response.ok) throw new Error(`同步标签组失败: HTTP ${status}`)
+        step = "解析回执"
         const data = await response.json() as {
           supportsLocalFiles?: boolean
           assignments: Array<{ nativeGroupId: number; archiveId: string | null; suppressed: boolean }>
         }
+        step = "核对归档"
         if (isComplete && groups.some(g => g.tabs.length && !data.assignments.some(a =>
           a.nativeGroupId === g.nativeGroupId && (a.archiveId || a.suppressed)))) {
           throw new Error("标签组未收到完整归档回执。")
@@ -478,17 +688,13 @@ async function synchronizeSnapshot(completion?: boolean): Promise<boolean> {
           (!data.supportsLocalFiles || !data.assignments.some(a => a.nativeGroupId === group.nativeGroupId && a.archiveId)))) {
           throw new Error("本地文件归档未确认，请重启最新版本的后端。")
         }
-        for (const assignment of data.assignments) {
-          if (assignment.archiveId) {
-            await saveAssignment(sessionId, assignment.nativeGroupId, assignment.archiveId)
-          } else {
-            await clearAssignment(sessionId, assignment.nativeGroupId)
-          }
-        }
+        step = "保存关联"
+        await updateAssignments(sessionId, data.assignments)
+        if (connection && verified === connection) acknowledgedGroups = body
         lastSnapshotSessionId = sessionId
         lastSnapshotComplete = isComplete
-      } catch (error) {
-        console.warn("[TabKeep] 标签归档同步失败:", error)
+      } catch {
+        console.warn("[TabKeep] 标签归档同步失败", { step, status })
         succeeded = false
         break
       }
@@ -604,6 +810,10 @@ async function prepareBrowserClose(saved: (count: number) => Promise<void>): Pro
 
   const { sessionId } = await getBrowserIdentity()
   const assignments = await getAssignments()
+  const restoring = restoringGroupIds(sessionId, assignments, await getRestoreProgress())
+  if (closeSnapshot.groupIds.some(id => restoring.has(id))) {
+    throw new Error("部分标签组尚未恢复完整，浏览器未关闭。")
+  }
   const ids = closeSnapshot.groupIds.map(id => assignments[`${sessionId}:${id}`])
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
     throw new Error("部分标签组尚未完成归档，浏览器未关闭。")
@@ -734,7 +944,7 @@ async function normalTargetWindow(): Promise<{
   } catch {
     // 没有普通浏览器窗口时会在下面创建一个。
   }
-  const created = await chrome.windows.create({ focused: true, type: "normal" })
+  const created = await chrome.windows.create({ url: "about:blank", focused: true, type: "normal" })
   return { window: created, blankTabId: created.tabs?.[0]?.id }
 }
 
@@ -763,7 +973,14 @@ async function restoreGroup(command: ArchiveCommand, sessionId: string): Promise
   const payload = command.payload
   await checkArchivePages(payload.tabs, payload.title)
   const progressEntries = await getRestoreProgress()
-  const progress = progressEntries[command.id] ?? {
+  const previous = progressEntries[command.id]
+  if (Object.prototype.hasOwnProperty.call(progressEntries, command.id)) {
+    if (!validProgress(previous) || previous.archiveId !== command.archiveId ||
+      previous.target !== (command.target ?? "current") || previous.payload.tabs.length !== payload.tabs.length ||
+      previous.payload.tabs.some((tab, i) => tab.index !== payload.tabs[i].index || tab.url !== payload.tabs[i].url))
+      throw new Error("原恢复进度异常，已保留归档和当前页面。请检查后重新发起恢复。")
+  }
+  const progress = previous ?? {
     archiveId: command.archiveId,
     browserSessionId: sessionId,
     target: command.target ?? "current",
@@ -776,15 +993,16 @@ async function restoreGroup(command: ArchiveCommand, sessionId: string): Promise
     progress.targetWindowId = undefined
     progress.blankTabId = undefined
     progress.existingGroupId = undefined
+    progress.grouping = undefined
+    progress.reopened = undefined
     progress.createdTabs = []
   }
   await saveRestoreProgress(command.id, progress)
   let existing = await findLinkedGroup(command, sessionId)
-  if (!existing && progress.createdTabs.length > 0) {
-    existing = await findProgressGroup(progress)
+  if (progress.createdTabs.length > 0) {
+    existing = await findProgressGroup(command.id, progress, true, existing?.id)
   }
   let targetWindow: chrome.windows.Window
-  let blankTabId: number | undefined
   if (existing && progress.target === "new" && progress.targetWindowId === undefined) {
     throw new Error("这个标签组已在其他窗口打开，请先收纳原组再恢复到新窗口。")
   }
@@ -792,25 +1010,27 @@ async function restoreGroup(command: ArchiveCommand, sessionId: string): Promise
   if (progress.targetWindowId !== undefined) {
     try {
       targetWindow = await chrome.windows.get(progress.targetWindowId)
-      blankTabId = progress.blankTabId
     } catch {
       progress.targetWindowId = undefined
       progress.blankTabId = undefined
       targetWindow = await createRestoreWindow(command.id, progress)
-      blankTabId = progress.blankTabId
     }
   } else if (progress.target === "new") {
     targetWindow = await createRestoreWindow(command.id, progress)
-    blankTabId = progress.blankTabId
   } else {
     const target = await normalTargetWindow()
     targetWindow = target.window
-    blankTabId = target.blankTabId
     progress.targetWindowId = targetWindow.id
-    progress.blankTabId = blankTabId
+    progress.blankTabId = target.blankTabId
     await saveRestoreProgress(command.id, progress)
   }
   if (typeof targetWindow.id !== "number") throw new Error("无法创建目标浏览器窗口")
+
+  if (existing) {
+    await finishRestore(command.id, progress, existing, recoveredAcrossSession)
+    scheduleSnapshot()
+    return
+  }
 
   const options = await restoreOptions()
   const resolve = restorePlan(options)
@@ -818,58 +1038,19 @@ async function restoreGroup(command: ArchiveCommand, sessionId: string): Promise
     ? await reusableUngroupedTabs(targetWindow.id, new Set(progress.createdTabs.map((tab) => tab.id)))
     : new Map<string, chrome.tabs.Tab[]>()
 
-  if (existing) {
-    if (existing.windowId !== targetWindow.id) throw new Error("这个标签组已在其他窗口打开，已保留在原处。")
-    progress.existingGroupId = existing.id
-    progress.targetWindowId = targetWindow.id
-    progress.blankTabId = blankTabId
-    await saveRestoreProgress(command.id, progress)
-    const currentGroup = existing
-    if (progress.createdTabs.length > 0 || recoveredAcrossSession) {
-      await chrome.tabGroups.update(currentGroup.id, {
-        title: payload.title,
-        color: payload.color,
-        collapsed: false,
-      })
-      const activeTab = progress.createdTabs.find((tab) => tab.active)
-      if (activeTab) await chrome.tabs.update(activeTab.id, { active: true })
-      await chrome.tabGroups.update(currentGroup.id, { collapsed: payload.collapsed ?? false })
-    }
-    if (blankTabId !== undefined) await chrome.tabs.remove(blankTabId).catch(() => undefined)
-    await saveAssignment(sessionId, currentGroup.id, command.archiveId)
-    scheduleSnapshot()
-    return
-  }
-
-  const createdIds: number[] = []
-  let activeId: number | undefined
   const ordered = [...payload.tabs].sort((left, right) => left.index - right.index)
-  const primary = ordered.find(t => t.active) || (!payload.collapsed && blankTabId !== undefined ? ordered[0] : undefined)
+  const primary = ordered.find(t => t.active) || (!payload.collapsed && progress.blankTabId !== undefined ? ordered[0] : undefined)
+  const restored = new Set(progress.createdTabs.map(tab => tab.index))
   for (const tab of ordered) {
-    if (!isRestorableUrl(tab.url)) continue
-    const savedTab = progress.createdTabs.find((entry) => entry.index === tab.index)
-    if (savedTab) {
-      try {
-        const existingTab = await chrome.tabs.get(savedTab.id)
-        if (existingTab.windowId !== targetWindow.id || originalTab(existingTab).url !== tab.url)
-          throw new Error("恢复中的网页已移动或跳转")
-        createdIds.push(existingTab.id!)
-        if (tab.active) activeId = existingTab.id
-        continue
-      } catch {
-        progress.createdTabs = progress.createdTabs.filter((entry) => entry.index !== tab.index)
-      }
-    }
+    if (restored.has(tab.index)) continue
     try {
       const reusable = reusableTabs.get(tab.url)?.shift()
       if (reusable?.id !== undefined) {
         const live = await chrome.tabs.get(reusable.id)
-        if (live.windowId !== targetWindow.id || live.pinned || live.groupId >= 0 || originalTab(live).url !== tab.url)
+        if (live.pendingUrl || live.groupId >= 0 || !matchesRestoreTab(live, targetWindow.id, tab.url))
           throw new Error("待复用网页已变化，请重试")
-        createdIds.push(reusable.id)
         progress.createdTabs.push({ index: tab.index, id: reusable.id, active: tab.active })
         await saveRestoreProgress(command.id, progress)
-        if (tab.active) activeId = reusable.id
         continue
       }
       const created = await chrome.tabs.create({
@@ -878,35 +1059,23 @@ async function restoreGroup(command: ArchiveCommand, sessionId: string): Promise
         active: false,
       })
       if (typeof created.id === "number") {
-        createdIds.push(created.id)
         progress.createdTabs.push({ index: tab.index, id: created.id, active: tab.active })
         await saveRestoreProgress(command.id, progress)
-        if (tab.active) activeId = created.id
       }
-    } catch (error) {
+    } catch {
       if (tab.url.startsWith("file:")) throw new Error("无法恢复本地文件，请检查文件路径和扩展的文件访问权限。")
-      console.warn("[TabKeep] 页面恢复失败", error)
+      console.warn("[TabKeep] 页面恢复失败", { created: progress.createdTabs.length, total: ordered.length })
       if (!/^https?:\/\//i.test(tab.url)) {
         throw new Error(`浏览器拒绝重新打开设置页（${tab.url}）；该页面未能完整恢复。请确认浏览器支持此设置地址后重试。`)
       }
     }
   }
-  if (createdIds.length === 0) throw new Error("没有可恢复的页面")
-  if (createdIds.length !== payload.tabs.length) throw new Error(`“${payload.title}”中有网页未能打开，请重试。`)
+  if (progress.createdTabs.length === 0) throw new Error("没有可恢复的页面")
+  if (progress.createdTabs.length !== payload.tabs.length) throw new Error(`“${payload.title}”中有网页未能打开，请重试。`)
 
-  await saveRestoreProgress(command.id, progress)
-  const groupId = await chrome.tabs.group({ tabIds: createdIds })
-  progress.existingGroupId = groupId
-  await saveAssignment(sessionId, groupId, command.archiveId)
-  await saveRestoreProgress(command.id, progress)
-  await chrome.tabGroups.update(groupId, {
-    title: payload.title,
-    color: payload.color,
-    collapsed: false,
-  })
-  if (activeId !== undefined) await chrome.tabs.update(activeId, { active: true })
-  await chrome.tabGroups.update(groupId, { collapsed: payload.collapsed ?? false })
-  if (blankTabId !== undefined) await chrome.tabs.remove(blankTabId).catch(() => undefined)
+  const group = await findProgressGroup(command.id, progress)
+  if (!group) throw new Error("恢复中的网页已变化，已保留原归档和当前页面。")
+  await finishRestore(command.id, progress, group)
   scheduleSnapshot()
 }
 
@@ -1096,7 +1265,7 @@ async function connectBridge(): Promise<void> {
       scheduleReconnect()
     }
   } catch (error) {
-    console.warn("[TabKeep] 标签归档连接失败:", error)
+    console.warn("[TabKeep] 标签归档连接失败", { errorName: error instanceof Error ? error.name : "unknown" })
     scheduleReconnect()
   } finally {
     connecting = false
@@ -1133,6 +1302,7 @@ async function handleBridgeMessage(
       return
     }
     if (socket !== connection || connection.readyState !== WebSocket.OPEN) return
+    acknowledgedGroups = undefined
     verified = connection
     reconnectDelay = 1000
     onVerified?.()
@@ -1189,7 +1359,10 @@ export function registerTabGroupArchiveBridge(): void {
   }
   chrome.tabs.onCreated.addListener(requestSnapshot)
   chrome.tabs.onRemoved.addListener(requestSnapshot)
-  chrome.tabs.onUpdated.addListener(requestSnapshot)
+  chrome.tabs.onUpdated.addListener((_, change) => {
+    if (affectsSnapshot(change, true)) requestSnapshot()
+  })
+  chrome.tabs.onActivated.addListener(requestSnapshot)
   chrome.tabs.onMoved.addListener(requestSnapshot)
   chrome.tabs.onAttached.addListener(requestSnapshot)
   chrome.tabs.onDetached.addListener(requestSnapshot)

@@ -20,7 +20,7 @@ try {
   $BackendCommand = if ($env:OS -eq "Windows_NT") {
     "python -m dev_server --port $($Ports.Backend)"
   } else {
-    "python -m uvicorn main:app --host 127.0.0.1 --port $($Ports.Backend) --reload"
+    "python -m uvicorn dev_app:app --host 127.0.0.1 --port $($Ports.Backend) --reload --no-access-log"
   }
   foreach ($Expected in @("tauri-dev-$($Ports.Desktop).json", $BackendCommand, "TabKeep :$($Ports.Service)", "/news-reader/")) {
     if (!$Preview.Contains($Expected)) { throw "Missing $Expected" }

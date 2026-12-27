@@ -28,14 +28,6 @@ export interface TabData {
   index?: number
 }
 
-export interface GroupedTab {
-  domain: string
-  count: number
-  tabs: TabData[]
-  favIconUrl?: string
-  isOther?: boolean
-}
-
 export type TabGroupColor =
   | "grey"
   | "blue"
@@ -990,6 +982,7 @@ export interface KnowledgeTopicExportResponse {
 // -----------------------------------------------------------------------------
 
 export interface ClassifyResponse {
+  mode?: "topic" | "domain"
   result?: Record<string, string>
   raw?: string
   error?: string
@@ -1210,6 +1203,7 @@ export interface SelectionTranslateResult {
 }
 
 export interface NewsSource {
+  unreadCount?: number
   id: string
   url: string
   title: string
@@ -1221,12 +1215,18 @@ export interface NewsSource {
   isActive: boolean
   createdAt: string
   lastCheckedAt?: string | null
+  nextRetryAt?: string | null
+  nextRefreshAt?: string | null
+  refreshPaused?: boolean
+  refreshMinutes?: number
   lastSuccessAt?: string | null
   lastError?: string | null
   itemCount: number
 }
 
 export interface NewsItem {
+  isRead?: boolean
+  readingProgress?: number
   sourceType?: NewsSource["sourceType"] | null
   id: string
   sourceId: string
@@ -1276,11 +1276,13 @@ export interface GitHubActivityEventListResponse {
 }
 
 export interface NewsSourceListResponse {
+  unreadCount?: number
   items: NewsSource[]
   totalItemCount: number
 }
 
 export interface NewsItemListResponse {
+  unreadCount?: number
   snapshot?: string | null
   items: NewsItem[]
   total: number

@@ -1,0 +1,44 @@
+.source-manager { container-type:inline-size; min-width:0; color:#284562 }
+.source-manager .library-tools { margin-bottom:12px; gap:6px }
+.source-manager .library-tools select { margin-left:auto }
+.source-manager-search { display:flex; align-items:center; min-width:0; position:relative; max-width:100% }
+.source-manager-search svg { position:absolute; left:10px; color:#607995; pointer-events:none }
+.source-manager .source-manager-search input { padding-left:32px; min-height:36px; width:220px }
+.source-manager-actions, .source-manager-actions label, .source-manager-actions button { display:flex; align-items:center; gap:7px }
+.source-manager-actions { flex-wrap:wrap; border-radius:9px; padding:9px 12px; background:#f3f8fc; font-size:13px }
+.source-manager-actions label { margin-right:12px }
+.source-manager input[type=checkbox] { cursor:pointer; width:15px; height:15px; margin:0; accent-color:var(--reader-blue) }
+.source-manager-actions :is(button,select) { border:1px solid var(--reader-border); background:white; color:#285270; border-radius:7px; min-height:32px; padding:5px 9px; font:inherit; cursor:pointer }
+.source-manager-actions button:enabled:hover { color:var(--reader-blue-dark); background:var(--reader-blue-soft) }
+.source-manager :disabled { opacity:.55; cursor:default }
+.source-manager-message { margin:12px 0; font-size:13px; color:#566f88; overflow-wrap:anywhere }
+.source-manager-row { display:grid; align-items:center; gap:6px 14px; grid-template-columns:15px minmax(0,1fr) 120px 220px 126px; padding:14px 12px; font-size:14px; border-top:1px solid #e4edf5; overflow-wrap:anywhere }
+.source-manager-row:hover { background:#f9fbfe }
+.source-manager-name button { cursor:pointer; font:inherit; font-weight:600; color:#183e62; background:none; border:none; padding:0; text-align:left; overflow-wrap:anywhere; max-width:100% }
+.source-manager-name button:hover { color:var(--reader-blue-dark); text-decoration:underline }
+.source-manager-row small { display:block; font-size:12px; color:#61788d; margin-top:4px }
+.source-manager-dates { font-variant-numeric:tabular-nums }
+.source-manager-row .source-manager-next { color:#285270; font-weight:500 }
+.source-manager-rule { justify-self:end }
+.source-manager-rule .tracking-config { white-space:nowrap }
+@media (min-width:861px) {
+  .source-manager-actions { position:sticky; top:64px; z-index:1; box-shadow:0 -6px 0 white, 0 5px 0 white }
+  .source-manager-row { scroll-margin-top:150px }
+}
+.source-manager-error, .source-manager-message[role=alert] { color:#98440d }
+.source-manager-error { grid-column:2/-1; font-size:13px }
+@container (max-width:810px) {
+  .source-manager .library-tools select { margin-left:0 }
+  .source-manager-row { grid-template-columns:15px minmax(0,1fr) auto; gap:7px 10px; padding-inline:4px }
+  .source-manager-rate, .source-manager-dates { grid-column:2/-1; display:flex; flex-wrap:wrap; gap:4px 8px; font-size:12px }
+  .source-manager-row :is(.source-manager-rate,.source-manager-dates) small { margin:0 }
+  .source-manager-rule { grid-row:1; grid-column:3 }
+}
+@container (max-width:450px) {
+  .source-manager-search, .source-manager .source-manager-search input { width:100% }
+  .source-manager-actions label { width:100% }
+  .source-manager-actions { padding:9px 7px }
+  .source-manager-rule { grid-row:auto; grid-column:2/-1; justify-self:start }
+  .source-manager-rule:empty { display:none }
+  .source-manager-name { grid-column:2/-1 }
+}
