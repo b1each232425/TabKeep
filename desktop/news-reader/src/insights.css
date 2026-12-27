@@ -29,10 +29,31 @@
 .sample-line { display:contents }
 .sample-line span { display:grid; align-items:center; grid-template-columns:1fr auto; gap:6px }
 .sample-line i { height:8px; background:#3181c8; border-radius:4px }
-.sample-line span:last-child i { background:#16877b }
+.sample-line span:last-of-type i { background:#16877b }
 .topic-finding { font-size:15px; line-height:1.75; overflow-wrap:anywhere; margin-bottom:14px }
-.topic-finding summary { color:#1767a8; cursor:pointer; font-size:14px }
-.topic-finding blockquote { margin:6px 0; padding:10px; background:#f4f8fc; font-size:14px }
+.sample-issues { grid-column:2/-1; display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:-6px; color:#914316 }
+.sample-issues small { font-size:13px }
+.topic-insights h4 { display:flex; align-items:center; gap:7px; font-size:15px; margin:0 }
+.topic-leaders { border-top:1px solid var(--reader-border); padding-top:16px }
+.topic-leaders h4 { margin-bottom:12px }
+.topic-insights summary,.topic-insights blockquote a { color:#1767a8; cursor:pointer; font-size:14px }
+.topic-insights summary:focus-visible { outline:2px solid var(--reader-blue); outline-offset:3px }
+.topic-insights blockquote { margin:6px 0; padding:10px 12px; background:#f4f8fc; border-radius:6px; font-size:14px; line-height:1.65; overflow-wrap:anywhere }
+.topic-insights blockquote > div { max-height:8.25em; overflow:auto }
+.topic-insights blockquote span { color:#536a80 }
+.topic-finding > strong { margin-right:8px; color:#145f9a }
+.topic-distribution,.topic-keywords { margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid var(--reader-border); font-size:14px; font-variant-numeric:tabular-nums }
+.tone-bar { display:flex; height:8px; border-radius:4px; overflow:hidden; margin:12px 0 }
+.tone-bar i:first-child { background:#16877b }
+.tone-bar i:nth-child(2) { background:#3181c8 }
+.tone-bar i:nth-child(3) { background:#c45428 }
+.tone-bar i:last-child { background:#cbd8e3 }
+.platform-tones { margin-top:10px; line-height:1.8; color:#536a80 }
+.platform-tones > div,.tone-list,.topic-keywords { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center }
+.platform-tones strong { color:#233e57; min-width:4em }
+.topic-keywords h4,.topic-keywords details[open],.tone-list details[open] { flex-basis:100% }
+.topic-keywords details,.tone-list details { min-width:0; max-width:100%; overflow-wrap:anywhere }
+.topic-keywords summary { padding:4px 0 }
 @container (max-width:780px) {
   .topic-insights { grid-template-columns:1fr }
   .reader-search-panel .topic-search-query-row { grid-template-columns:minmax(0,1fr) auto }

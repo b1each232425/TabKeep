@@ -1,4 +1,7 @@
 /// <reference types="vite/client" />
+import { TopicSearchProgress } from "./TopicSearchProgress"
+import { useTopicComments } from "./useTopicComments"
+import { useDouyinPageComments } from "./useDouyinPageComments"
 import { TopicInsights } from "./TopicInsights"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import {
@@ -21,7 +24,6 @@ import {
   completeTopicSearchAuth,
   disconnectTopicSearchAuth,
   getTopicSearchAuth,
-  getTopicSearchComments,
   NewsApiError,
   saveTopicSearchPreference,
   searchNewsTopics,
@@ -49,13 +51,15 @@ const ALL_PROVIDERS: { id: TopicSearchProviderId; title: string }[] = [
 ]
 
 const PROVIDERS = ALL_PROVIDERS.filter(({ id }) => showTopicProvider(id))
+// 同一链接优先归到能提供评论的原平台。平台之间按固定次序去重，与网络返回顺序无关。
+const RESULT_ORDER = PROVIDERS.map(({ id }) => id).sort((a, b) => Number(a === "local") - Number(b === "local"))
 const AUTH_PROVIDERS = (["tieba", "zhihu", "weibo", "douyin", "bilibili"] as const satisfies readonly TopicSearchAuthProvider[]).filter(showTopicProvider)
 type AuthProvider = typeof AUTH_PROVIDERS[number]
 const MANUAL_BROWSER_PROVIDERS = new Set<AuthProvider>(["zhihu", "douyin", "bilibili"])
 type TopicSearchOptions = {
   query: string
   providers: TopicSearchProviderId[]
-  timeRange: "24h" | "7d"
+  timeRange: "24h" | "7d" | "all"
 }
 
 const ACCOUNT_STATUS: Record<TopicSearchAuth["state"], string> = {
@@ -112,49 +116,75 @@ function formatTime(value: string | null): string {
   return new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(date)
 }
 
-function providerStateLabel(state: TopicSearchProviderState["state"]): string {
-  switch (state) {
-    case "success": return "已返回结果"
-    case "empty": return "没有匹配结果"
-    case "unsupported": return "暂不支持"
-    case "login_required": return "需要登录"
-    case "auth_expired_fallback": return "登录已过期，已改用匿名搜索"
-    case "timeout": return "请求超时"
-    case "not_selected": return "未选择"
-    case "error": return "暂时不可用"
-  }
-}
-
 function hasComments(provider: TopicSearchProviderId) {
   return provider !== "local"
 }
 
-function groupItems(items: TopicSearchItem[]): Map<TopicSearchProviderId, TopicSearchItem[]> {
+function groupResults(result: TopicSearchResponse | null) {
   const groups = new Map<TopicSearchProviderId, TopicSearchItem[]>()
-  for (const item of items) {
+  const merged = new Map<TopicSearchProviderId, number>()
+  for (const item of result?.items ?? []) {
     const group = groups.get(item.provider) ?? []
     group.push(item)
     groups.set(item.provider, group)
   }
-  return groups
+  // 仅在展示和分析时合并，原平台重试后不再命中时，本地副本仍能恢复。
+  const seen = new Set<string>()
+  for (const id of RESULT_ORDER) {
+    const posts = groups.get(id)
+    if (!posts) continue
+    const visible = posts.filter(post => {
+      if (seen.has(post.key)) return false
+      seen.add(post.key)
+      return true
+    })
+    if (posts.length !== visible.length) merged.set(id, posts.length - visible.length)
+    if (visible.length) groups.set(id, visible)
+    else groups.delete(id)
+  }
+  const searchResult = result && { ...result, items: [...groups.values()].flat() }
+  return { searchResult, resultGroups: groups, merged }
 }
 
-export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message: string) => void }) {
+function mergePageResults(previous: TopicSearchItem[], incoming: TopicSearchItem[]) {
+  // 同一张卡片补齐链接后会换 key。仅在作者和标题能唯一对应一个链接时合并。
+  const items = new Map(previous.map(item => [item.key, item]))
+  for (const item of incoming) if (!items.has(item.key)) items.set(item.key, item)
+  const identity = (item: TopicSearchItem) => JSON.stringify([item.title, item.author])
+  const linked = new Map<string, number>()
+  for (const item of items.values()) {
+    if (item.provider !== "douyin" || !item.url || !item.author) continue
+    const name = identity(item)
+    linked.set(name, (linked.get(name) ?? 0) + 1)
+  }
+  return [...items.values()].filter(item =>
+    item.provider !== "douyin" || item.url || !item.author || linked.get(identity(item)) !== 1)
+}
+
+type TopicLaunch = { query: string; analyze: boolean; id: number }
+
+export function TopicSearchPanel({ onUnauthorized, launch }: {
+  onUnauthorized: (message: string) => void
+  launch?: TopicLaunch
+}) {
   const [query, setQuery] = useState("")
   const [providers, setProviders] = useState<TopicSearchProviderId[]>(PROVIDERS.map(({ id }) => id))
-  const [timeRange, setTimeRange] = useState<"24h" | "7d">("7d")
+  const [timeRange, setTimeRange] = useState<TopicSearchOptions["timeRange"]>("7d")
   const [activeSearch, setActiveSearch] = useState<TopicSearchOptions | null>(null)
-  const [openGroups, setOpenGroups] = useState<TopicSearchProviderId[]>([])
-  const [searchResult, setSearchResult] = useState<TopicSearchResponse | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [loadingMore, setLoadingMore] = useState(false)
+  const [requestedGroups, setOpenGroups] = useState<TopicSearchProviderId[]>([])
+  const [allResults, setAllResults] = useState<TopicSearchResponse | null>(null)
+  const { searchResult, resultGroups, merged } = useMemo(() => groupResults(allResults), [allResults])
+  const [douyinPageRead, setDouyinPageRead] = useState(false)
+  const [pageTasks, setPageTasks] = useState<Record<string, string | null>>({})
+  const [searching, setSearching] = useState<TopicSearchProviderId[]>([])
+  const loading = searching.length > 0
+  const [analysisOpen, setAnalysisOpen] = useState(false)
+  const [searchNumber, setSearchNumber] = useState(0)
   const [error, setError] = useState("")
   const [checkingAccounts, setCheckingAccounts] = useState(false)
   const [accounts, setAccounts] = useState<Partial<Record<AuthProvider, TopicSearchAuth>>>({})
-  const [commentTaskIds, setCommentTaskIds] = useState<string[]>([])
-  const [commentTasks, setCommentTasks] = useState<Record<string, TopicSearchCommentTaskResponse>>({})
-  const [commentTaskMessages, setCommentTaskMessages] = useState<Record<string, { state: "expired" | "error"; message: string }>>({})
-  const [commentItemTaskIds, setCommentItemTaskIds] = useState<Record<string, string>>({})
+  const comments = useTopicComments(onUnauthorized, searchResult?.items)
+  const { commentTaskIds, commentTasks, commentTaskMessages, commentItemTaskIds } = comments
   const [authBusy, setAuthBusy] = useState<AuthProvider | null>(null)
   const [cancelling, setCancelling] = useState<AuthProvider[]>([])
   const [authMessage, setAuthMessage] = useState("")
@@ -163,10 +193,13 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
   const [activeLoginProvider, setActiveLoginProvider] = useState<AuthProvider | null>(null)
   const authDialogRef = useRef<HTMLDialogElement>(null)
   const authGenerationRef = useRef(0)
-  const commentPollInFlightRef = useRef(false)
-  const pendingSearch = useRef<AbortController | null>(null)
+  const pendingSearch = useRef(new Map<TopicSearchProviderId, AbortController>())
+  const failedPages = useRef(new Map<TopicSearchProviderId, string>())
   const [cursors, setCursors] = useState<Partial<Record<TopicSearchProviderId, string>>>({})
-  useEffect(() => () => pendingSearch.current?.abort(), [])
+  useEffect(() => () => {
+    pendingSearch.current.forEach(controller => controller.abort())
+    pendingSearch.current.clear()
+  }, [])
 
   useEffect(() => {
     const dialog = authDialogRef.current
@@ -227,201 +260,192 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
     }
   }, [activeLoginProvider, authBusy, authDialogOpen, onUnauthorized])
 
-  useEffect(() => {
-    if (commentTaskIds.length === 0) return
-    let cancelled = false
-    let timer = 0
-    const poll = async () => {
-      if (cancelled) return
-      if (commentPollInFlightRef.current) {
-        timer = window.setTimeout(() => void poll(), 350)
-        return
-      }
-      commentPollInFlightRef.current = true
-      let shouldContinue = false
-      try {
-        for (const taskId of commentTaskIds) {
-          if (cancelled) break
-          try {
-            const task = await getTopicSearchComments(taskId)
-            if (cancelled) break
-            setCommentTasks((current) => ({ ...current, [taskId]: task }))
-            setCommentTaskMessages((current) => {
-              if (!(taskId in current)) return current
-              const next = { ...current }
-              delete next[taskId]
-              return next
-            })
-            if (task.state === "queued" || task.state === "running") shouldContinue = true
-            else setCommentTaskIds((current) => current.filter((id) => id !== taskId))
-          } catch (reason) {
-            if (cancelled) break
-            if (reason instanceof NewsApiError && reason.status === 401) {
-              onUnauthorized(reason.message)
-              setCommentTaskMessages((current) => ({
-                ...current,
-                [taskId]: { state: "error", message: reason.message },
-              }))
-              setCommentTaskIds((current) => current.filter((id) => id !== taskId))
-            } else if (reason instanceof NewsApiError && (reason.status === 404 || reason.status === 410)) {
-              setCommentTaskMessages((current) => ({
-                ...current,
-                [taskId]: {
-                  state: reason.status === 410 ? "expired" : "error",
-                  message: reason.message,
-                },
-              }))
-              setCommentTaskIds((current) => current.filter((id) => id !== taskId))
-            } else {
-              setCommentTaskMessages((current) => ({
-                ...current,
-                [taskId]: {
-                  state: "error",
-                  message: reason instanceof Error ? reason.message : "评论加载失败。",
-                },
-              }))
-              shouldContinue = true
-            }
-          }
-        }
-      } finally {
-        commentPollInFlightRef.current = false
-      }
-      if (!cancelled && shouldContinue) timer = window.setTimeout(() => void poll(), 1200)
-    }
-    void poll()
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [commentTaskIds, onUnauthorized])
-
-  const resultGroups = useMemo(() => groupItems(searchResult?.items ?? []), [searchResult?.items])
   const groups = PROVIDERS.filter(({ id }) => resultGroups.has(id))
+  // 已展开的分组被合并或重试后消失时，继续展示一组结果。用户主动收起时保持收起。
+  const openGroups = requestedGroups.filter(id => resultGroups.has(id))
+  if (requestedGroups.length && !openGroups.length && groups.length) openGroups.push(groups[0].id)
+  const douyinState = import.meta.env.DEV && activeSearch?.providers.includes("douyin")
+    ? searchResult?.states.find(s => s.provider === "douyin") : undefined
+  const douyinItems = resultGroups.get("douyin") ?? []
+  const videoPage = useDouyinPageComments(query.trim(), douyinItems, comments.commentResultsByKey, onUnauthorized)
+  const commentResultsByKey = videoPage.results
+  const extraSamples = videoPage.standalone.filter(video => video.included).map(video => video.item)
+  const showVideoRead = import.meta.env.DEV && providers.includes("douyin") &&
+    (providers.length === 1 || (activeSearch?.providers.includes("douyin") && activeSearch.query === query.trim()))
+  const pageItems = douyinItems.filter(item => Object.prototype.hasOwnProperty.call(pageTasks, item.key))
+  const canReadDouyinPage = douyinState?.canReadExistingPage ||
+    ((douyinPageRead || pageItems.length > 0) && (douyinState?.state === "empty" || douyinState?.state === "success"))
+  const showPageShortcut = import.meta.env.DEV && providers.length === 1 && providers[0] === "douyin" &&
+    (!activeSearch?.providers.includes("douyin") || activeSearch.query !== query.trim() || activeSearch.timeRange !== timeRange) &&
+    (!douyinState || canReadDouyinPage || douyinState.state === "success" || douyinState.state === "empty")
+  const showPageRetry = canReadDouyinPage && !showPageShortcut
+  const videos = pageItems.filter(item => /^https:\/\/www\.douyin\.com\/video\/[0-9]{1,24}$/.test(item.url ?? ""))
+  const pendingVideos = videos.filter(({ key }) => {
+    const task = commentItemTaskIds[key]
+    return !videoPage.matched.has(key) && pageTasks[key] && (!task || (task !== pageTasks[key] && commentTaskMessages[task]?.state === "expired"))
+  })
+  // 每次只启动一个批次，重叠视频沿用先前任务和评论。
+  const batch = pendingVideos.length ? pageTasks[pendingVideos[0].key] : null
+  const batchKeys = pendingVideos.filter(item => pageTasks[item.key] === batch).map(item => item.key)
+  const collecting = douyinItems.some(item => commentTaskIds.includes(commentItemTaskIds[item.key]))
+  const unavailable = videos.some(({ key }) => !videoPage.matched.has(key) && !pageTasks[key] && !commentItemTaskIds[key])
   const failures = searchResult?.states.filter(({ state }) => !["success", "empty", "not_selected"].includes(state)) ?? []
   const allOpen = groups.every(({ id }) => openGroups.includes(id))
 
-  const commentResultsByKey = useMemo(() => {
-    const results = new Map<string, TopicSearchCommentTaskResponse["items"][number]>()
-    for (const task of Object.values(commentTasks)) {
-      for (const item of task.items) results.set(item.key, item)
-    }
-    return results
-  }, [commentTasks])
-  function reportError(reason: unknown): void {
-    if (reason instanceof NewsApiError && reason.status === 401) {
-      onUnauthorized(reason.message)
-      return
-    }
-    setError(reason instanceof Error ? reason.message : String(reason))
+  useEffect(() => {
+    if (!launch) return
+    // 仅消费一次看板指令，后续输入或翻页不会改写关键词或重新触发搜索。
+    const timer = window.setTimeout(() => {
+      const keyword = launch.query.trim().slice(0, 160)
+      setQuery(keyword)
+      void runSearch(undefined, false, undefined, { ...launch, query: keyword })
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [launch?.id])
+
+  function beginTopic(options: TopicSearchOptions, analyze = false) {
+    setDouyinPageRead(false)
+    setPageTasks({})
+    setSearchNumber(n => n + 1)
+    setOpenGroups([])
+    setCursors({})
+    failedPages.current.clear()
+    setAnalysisOpen(analyze)
+    setAllResults({ query: options.query, items: [], states: [], nextCursor: null, commentTaskId: null })
+    setActiveSearch(options)
+    comments.resetComments()
   }
 
-  async function runSearch(event?: FormEvent<HTMLFormElement>, append = false): Promise<void> {
-    event?.preventDefault()
-    if (pendingSearch.current) {
-      pendingSearch.current.abort()
-      return
-    }
-    const options: TopicSearchOptions = append && activeSearch
-      ? activeSearch
-      : { query: query.trim(), providers, timeRange }
-    if (!append && !options.query) {
-      setError("请输入要搜索的话题关键词。")
-      return
-    }
-    if (!append && options.providers.length === 0) {
-      setError("至少选择一个搜索范围。")
-      return
-    }
-    const controller = new AbortController()
-    pendingSearch.current = controller
-    let timedOut = false
-    let opened = append
-    const timer = window.setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, 20000)
+  async function readVideoComments() {
+    if (!showVideoRead || loading || !query.trim()) return
     setError("")
-    if (append) setLoadingMore(true)
-    else {
-      setLoading(true)
-      setCursors({})
-      setOpenGroups([])
-      setSearchResult(null)
-      setActiveSearch(options)
-      setCommentTaskIds([])
-      setCommentTasks({})
-      setCommentTaskMessages({})
-      setCommentItemTaskIds({})
+    const sameTopic = activeSearch?.query === query.trim()
+    if (!await videoPage.read(sameTopic)) return
+    if (!sameTopic) beginTopic({ query: query.trim(), timeRange, providers: [] })
+    else setOpenGroups(current => current.includes("douyin") ? current : [...current, "douyin"])
+  }
+
+  async function runSearch(event?: FormEvent<HTMLFormElement>, append = false,
+    action?: TopicSearchProviderId | "douyinExistingPage" | "douyinPageOnly", start?: TopicLaunch): Promise<void> {
+    event?.preventDefault()
+    const direct = action === "douyinPageOnly"
+    const readPage = direct || action === "douyinExistingPage"
+    // 首次读取使用表单里的关键词和时间，重读只合并已提交的同一查询。
+    if (direct && (!showPageShortcut || pendingSearch.current.size)) return
+    if (action === "douyinExistingPage" && !canReadDouyinPage) return
+    const retry = direct ? undefined : action === "douyinExistingPage" ? "douyin" : action
+    const pending = pendingSearch.current
+    if (pending.size && !retry) {
+      pending.forEach(controller => controller.abort())
+      if (!start) return
+      pending.clear()
+    }
+    const options: TopicSearchOptions = (append || retry) && activeSearch
+      ? activeSearch
+      : { query: start?.query ?? query.trim(), providers, timeRange }
+    if (!options.query || !options.providers.length) {
+      setError(options.query ? "至少选择一个搜索范围。" : "请输入要搜索的话题关键词。")
+      return
+    }
+    const fresh = !append && !retry
+    let opened = !fresh && !!searchResult?.items.length
+    setError("")
+    if (fresh) {
+      videoPage.cancel()
+      if (activeSearch?.query !== options.query || !options.providers.includes("douyin")) videoPage.clear()
+      beginTopic(options, !!start?.analyze)
     }
     async function loadProvider(provider: TopicSearchProviderId) {
-      const cursor = append ? cursors[provider] : undefined
+      if (pending.has(provider)) return
+      const cursor = append ? cursors[provider] : retry && !readPage ? failedPages.current.get(provider) : undefined
       if (append && !cursor) return
-      const result = await searchNewsTopics({ ...options, providers: [provider], cursor }, controller.signal)
-      if (controller.signal.aborted) return
-      setCursors(current => {
-        const next = {...current}
-        if (result.nextCursor) next[provider] = result.nextCursor
-        else delete next[provider]
-        return next
-      })
-      const expiredProviders = result.states.filter(
-        (state): state is TopicSearchProviderState & { provider: AuthProvider } =>
-          isAuthProvider(state.provider) && state.state === "auth_expired_fallback",
-      )
-      if (expiredProviders.length > 0) {
-        setAccounts((current) => {
+      if (provider === "douyin") setDouyinPageRead(readPage)
+      const controller = new AbortController()
+      pending.set(provider, controller)
+      setSearching([...pending.keys()])
+      let timedOut = false
+      const timer = window.setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, 20000)
+      try {
+        const result = await searchNewsTopics({
+          ...options, providers: [provider], ...(readPage ? { douyinExistingPage: true } : { cursor }),
+        }, controller.signal)
+        if (pending.get(provider) !== controller) return
+        if (controller.signal.aborted) throw new Error("已停止")
+        const outcome = result.states.find(s => s.provider === provider)
+        // 读取已打开的页面不消耗后台翻页进度。未读到帖子时保留旧结果和评论。
+        const succeeded = readPage ? outcome?.state === "success" && result.items.length > 0
+          : !outcome || outcome.state === "success" || outcome.state === "empty"
+            || (!cursor && outcome.state === "auth_expired_fallback" && result.items.length > 0)
+        if (!succeeded && cursor) failedPages.current.set(provider, cursor)
+        else if (!readPage) failedPages.current.delete(provider)
+        if (!readPage && (succeeded || result.nextCursor)) setCursors(current => {
           const next = { ...current }
-          for (const state of expiredProviders) {
-            const account = next[state.provider]
-            if (account) {
-              next[state.provider] = {
-                ...account,
-                connected: false,
-                state: "login_required",
-                message: state.message,
-              }
-            }
-          }
+          if (result.nextCursor) next[provider] = result.nextCursor
+          else delete next[provider]
           return next
         })
-      }
-      if (!opened && result.items.length) {
-        opened = true
-        setOpenGroups([provider])
-      }
-      setSearchResult(current => ({
-        ...result,
-        localTotal: result.localTotal ?? current?.localTotal,
-        states: [...(current?.states ?? []).filter(s => s.provider !== provider),
-          ...result.states.filter(s => s.provider === provider)],
-        items: Array.from(new Map([...(current?.items ?? []), ...result.items]
-          .map(item => [item.key, item])).values()),
-      }))
-      if (result.commentTaskId) {
-        setCommentTaskIds((current) => current.includes(result.commentTaskId!) ? current : [...current, result.commentTaskId!])
-        setCommentItemTaskIds((current) => {
+        if (outcome?.state === "auth_expired_fallback" && isAuthProvider(provider)) {
+          setAccounts(current => {
+            const account = current[provider]
+            return account ? { ...current, [provider]: {
+              ...account, connected: false, state: "login_required", message: outcome.message,
+            } } : current
+          })
+        }
+        if (!opened && result.items.length) {
+          opened = true
+          setOpenGroups(current => current.length ? current : [provider])
+        }
+        const replaceProvider = !readPage && !!retry && !cursor && succeeded
+        if (readPage && succeeded) setPageTasks(current => {
           const next = { ...current }
-          for (const item of result.items) {
-            if (hasComments(item.provider)) {
-              next[item.key] = result.commentTaskId!
-            }
-          }
+          for (const item of result.items) next[item.key] = result.douyinPageCommentTaskId ?? null
           return next
         })
+        if (replaceProvider && provider === "douyin") setPageTasks({})
+        setAllResults(current => {
+          const previous = current?.items ?? []
+          const others = previous.filter(item => item.provider !== provider)
+          const keep = replaceProvider ? [] : previous.filter(item => item.provider === provider)
+          const posts = readPage ? mergePageResults(keep, result.items)
+            : Array.from(new Map([...keep, ...result.items].map(item => [item.key, item])).values())
+          return {
+            ...result,
+            localTotal: result.localTotal ?? current?.localTotal,
+            states: [...(current?.states ?? []).filter(s => s.provider !== provider), ...(outcome ? [outcome] : [])],
+            items: [...others, ...posts],
+          }
+        })
+        comments.registerComments(provider, readPage ? null : result.commentTaskId, result.items, replaceProvider)
+      } catch (reason) {
+        if (pending.get(provider) !== controller) return
+        if (cursor) failedPages.current.set(provider, cursor)
+        const status = reason instanceof NewsApiError ? reason.status : 0
+        if (status === 401 && reason instanceof Error) onUnauthorized(reason.message)
+        const timeout = timedOut || status === 408 || status === 504
+        const state: TopicSearchProviderState = {
+          provider, title: PROVIDERS.find(p => p.id === provider)?.title ?? provider,
+          state: timeout ? "timeout" : status === 429 ? "limited" : "error",
+          message: timeout ? "网络响应超时，请稍后重试。" : controller.signal.aborted ? "已停止"
+            : status === 429 ? "请求过于频繁，请稍后重试。" : "暂时无法完成搜索，请检查连接后重试。",
+          connected: false, useAuthenticated: false,
+          canReadExistingPage: readPage && (status === 0 || timeout || status >= 500),
+        }
+        setAllResults(current => current && {
+          ...current, states: [...current.states.filter(s => s.provider !== provider), state],
+        })
+      } finally {
+        window.clearTimeout(timer)
+        if (pending.get(provider) === controller) {
+          pending.delete(provider)
+          setSearching([...pending.keys()])
+        }
       }
     }
-    try {
-      await Promise.all(options.providers.map(provider => loadProvider(provider).catch(reason => {
-        if (!controller.signal.aborted) reportError(reason)
-      })))
-      if (timedOut) setError("搜索超时，请稍后重试。")
-    } finally {
-      window.clearTimeout(timer)
-      pendingSearch.current = null
-      setLoading(false)
-      setLoadingMore(false)
-    }
+    await Promise.all((retry ? [retry] : options.providers).map(loadProvider))
   }
 
   async function leaveLogin(provider: AuthProvider) {
@@ -526,10 +550,11 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
           <select id="topic-search-range" value={timeRange} onChange={(event) => setTimeRange(event.target.value as typeof timeRange)}>
             <option value="24h">最近 24 小时</option>
             <option value="7d">最近 7 天</option>
+            <option value="all">不限时间</option>
           </select>
-          <button className="reader-button reader-button-primary" type="submit" disabled={!loading && !loadingMore && providers.length === 0}>
-            {loading || loadingMore ? <X aria-hidden="true" /> : <Search aria-hidden="true" />}
-            <span>{loading || loadingMore ? "停止搜索" : "搜索话题"}</span>
+          <button className="reader-button reader-button-primary" type="submit" disabled={!loading && providers.length === 0}>
+            {loading ? <X aria-hidden="true" /> : <Search aria-hidden="true" />}
+            <span>{loading ? "停止搜索" : "搜索话题"}</span>
           </button>
         </div>
         <fieldset className="topic-search-provider-list">
@@ -549,7 +574,19 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
               <span>{provider.title}</span>
             </label>
           ))}
+          {showPageShortcut && <button type="button" className="reader-link-button"
+            disabled={loading || !query.trim()} onClick={() => void runSearch(undefined, false, "douyinPageOnly")}>
+            读取已打开的抖音页
+          </button>}
+          {showVideoRead && <button type="button" className="reader-link-button"
+            disabled={loading || videoPage.reading || !query.trim()} onClick={() => void readVideoComments()}>
+            {videoPage.reading ? "正在读取视频评论…" : "读取已打开视频的评论"}
+          </button>}
         </fieldset>
+        {showVideoRead && <div className="topic-video-hint" role="status">
+          {!query.trim() ? "请填写话题关键词。" : videoPage.message ||
+            "请在抖音打开视频并展开评论区。每次最多读取 20 条当前可见的一级评论，手动滚动后可再次读取。"}
+        </div>}
       </form>
 
       {error && <div className="reader-notice reader-notice-error topic-search-notice" role="alert"><AlertCircle aria-hidden="true" /><span>{error}</span></div>}
@@ -672,17 +709,17 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
         </div>
       </dialog>
 
-      {!searchResult && !error && <div className="topic-intro" role="status">
+      {!searchResult && !error && !videoPage.message && !videoPage.reading && <div className="topic-intro" role="status">
         {loading ? <LoaderCircle className="reader-spin" /> : <Search />}
         <strong>{loading ? "正在搜索已选平台…" : "搜索话题，查看各平台的讨论"}</strong>
         {!loading && <span>搜索后可展开舆情分析，对比观点和争议。</span>}
       </div>}
       {searchResult && (
         <div className="topic-search-results" aria-live="polite">
-          <div className="topic-search-results-summary">
+          {!!activeSearch?.providers.length && <div className="topic-search-results-summary">
             <h3>“{searchResult.query}”的搜索结果</h3>
             <div className="topic-search-result-meta">
-              <span>{activeSearch?.timeRange === "24h" ? "最近 24 小时" : "最近 7 天"} · 已加载 {searchResult.items.length} 条</span>
+              <span>{activeSearch?.timeRange === "24h" ? "最近 24 小时" : activeSearch?.timeRange === "all" ? "不限时间" : "最近 7 天"} · 已加载 {searchResult.items.length} 条</span>
             </div>
             {groups.length > 1 && (
               <div className="topic-search-group-actions">
@@ -692,19 +729,63 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                   onClick={() => setOpenGroups([])}>全部收起</button>
               </div>
             )}
+          </div>}
+          <div className="topic-progress-list">
+            {PROVIDERS.filter(p => activeSearch?.providers.includes(p.id)).map(({ id, title }) =>
+              <TopicSearchProgress key={id} id={id} title={title} posts={resultGroups.get(id) ?? []}
+                merged={merged.get(id)}
+                state={searchResult.states.find(state => state.provider === id)}
+                comments={{ ...comments, commentResultsByKey }} pageKeys={videoPage.matched} searching={searching.includes(id)}
+                onRetry={() => void runSearch(undefined, false, id)}
+                onLogin={isAuthProvider(id) ? () => setAuthDialogOpen(true) : undefined} />)}
           </div>
-          <div className="topic-search-issues">
-            {failures.map(state => (
-              <span key={state.provider} title={state.message}>{state.title} {state.message || providerStateLabel(state.state)}
-              </span>
-            ))}
-          </div>
-          {searchResult.items.length > 0 && <details className="topic-analysis">
+          {douyinState && (showPageRetry || douyinPageRead || pageItems.length > 0) && (
+            <div className="topic-page-read" role="status">
+              <div>
+                {douyinPageRead && !searching.includes("douyin") && <strong>{douyinState.message}</strong>}
+                {showPageRetry && !pageItems.length && <span>请在已连接的浏览器中打开抖音，搜索「{searchResult.query}」并保留搜索页。仅读取页面可见结果，不自动采集评论。</span>}
+                {pageItems.length > 0 && <span>
+                  已读抖音页面结果 {pageItems.length} 条，其中 {videos.length} 条有视频链接。
+                  {videos.length < pageItems.length && "图文和缺少视频链接的内容无法采集评论。"}
+                  {unavailable && "部分视频暂时无法采集评论，请检查抖音账号连接后再次读取。"}
+                  {!!batch && `本次可采集 ${batchKeys.length} 个视频的评论，每个最多 10 条。`}
+                </span>}
+              </div>
+              {showPageRetry && <button type="button" className="reader-button reader-button-secondary"
+                disabled={searching.includes("douyin")} onClick={() => void runSearch(undefined, false, "douyinExistingPage")}>
+                {douyinPageRead && searching.includes("douyin") ? "正在读取…" : pageItems.length ? "再次读取搜索页" : "读取已打开的搜索页"}
+              </button>}
+              {batch && <button type="button" className="reader-button reader-button-primary"
+                disabled={collecting || videoPage.reading || searching.includes("douyin")}
+                onClick={() => comments.startPageComments(batch, batchKeys)}>采集评论</button>}
+            </div>
+          )}
+          {videoPage.standalone.length > 0 && <section className="topic-video-samples" aria-label="手动读取的抖音视频">
+            <h3>手动读取的抖音视频</h3>
+            <p>这些视频不受搜索时间筛选。仅勾选的视频和评论会参与「{searchResult.query}」的舆情分析。</p>
+            {videoPage.standalone.map(({ item, source, included }) => <div key={item.key}>
+              <label><input type="checkbox" checked={included} onChange={e => videoPage.include(item.key, e.target.checked)} />
+                {source === "search" ? "搜索页视频" : "独立视频页"} · 纳入本话题分析
+              </label>
+              <TopicResultCard item={item} commentResult={commentResultsByKey.get(item.key)}
+                waitingForComments={false} pageComments />
+            </div>)}
+          </section>}
+          {(searchResult.items.length > 0 || extraSamples.length > 0) && <details key={searchNumber} className="topic-analysis"
+            open={analysisOpen} onToggle={event => setAnalysisOpen(event.currentTarget.open)}>
             <summary><ChartColumn size={18} aria-hidden/>舆情分析<ChevronDown size={16} aria-hidden/></summary>
-            <TopicInsights result={searchResult} comments={commentResultsByKey}
-              searching={loading || loadingMore} pending={commentTaskIds.length > 0} onUnauthorized={onUnauthorized}/>
+            <TopicInsights result={extraSamples.length ? { ...searchResult, items: [...searchResult.items, ...extraSamples] } : searchResult} comments={commentResultsByKey}
+              providers={PROVIDERS.filter(p => activeSearch?.providers.includes(p.id) || (p.id === "douyin" && extraSamples.length > 0))
+                .map(p => ({ ...p, merged: merged.get(p.id) }))}
+              taskStatus={key => {
+                if (videoPage.matched.has(key)) return
+                const id = commentItemTaskIds[key]
+                return commentTaskMessages[id]?.state ??
+                  (commentTaskIds.includes(id) && !commentResultsByKey.has(key) ? "queued" : undefined)
+              }}
+              searching={loading} pending={commentTaskIds.length > 0} onUnauthorized={onUnauthorized}/>
           </details>}
-          {searchResult.items.length === 0 ? loading ? null : (
+          {searchResult.items.length === 0 ? loading || videoPage.standalone.length > 0 ? null : (
             <div className="reader-empty topic-search-empty">
               <span><Search aria-hidden="true" /></span>
               <h3>{failures.length ? "搜索未完成" : "没有可显示的结果"}</h3>
@@ -725,7 +806,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                           if (expanded && section && section.getBoundingClientRect().top < 0) {
                             section.scrollIntoView({ block: "start" })
                           }
-                          setOpenGroups(current => current.includes(id) ? current.filter(key => key !== id) : [...current, id])
+                          setOpenGroups(expanded ? openGroups.filter(key => key !== id) : [...openGroups, id])
                         }}>
                         <Chevron size={16} aria-hidden="true" />
                         {title}<span>{resultGroups.get(id)?.length} 条</span>
@@ -738,7 +819,8 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                         <p className="topic-comment-notice" role="status">{id === "bilibili" ? "B 站暂时限制了评论读取，可在视频页查看评论。" : id === "xiaoheihe" ? "小黑盒要求验证或限制了访问，已暂停读取评论。可打开原帖查看。" : "部分评论暂时无法加载，可打开原文查看。"}</p>
                       )}
                       {expanded && resultGroups.get(id)?.map((item) => {
-                        const taskId = commentItemTaskIds[item.key]
+                        const fromPage = videoPage.matched.has(item.key)
+                        const taskId = fromPage ? undefined : commentItemTaskIds[item.key]
                         const taskMessage = taskId ? commentTaskMessages[taskId] : undefined
                         const task = taskId ? commentTasks[taskId] : undefined
                         const tracked = !task || task.items.some(entry => entry.key === item.key)
@@ -746,6 +828,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
                           <TopicResultCard
                             item={item}
                             key={item.key}
+                            pageComments={fromPage}
                             commentResult={commentResultsByKey.get(item.key)}
                             commentState={taskMessage ? taskMessage.state === "expired" ? "expired" : "failed" : undefined}
                             commentMessage={taskMessage?.message}
@@ -762,9 +845,9 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
           )}
           {!loading && Object.keys(cursors).length > 0 && (
             <div className="reader-load-more">
-              <button className="reader-button reader-button-secondary" type="button" disabled={loadingMore} onClick={() => void runSearch(undefined, true)}>
-                {loadingMore ? <LoaderCircle aria-hidden="true" className="reader-spin" /> : <Search aria-hidden="true" />}
-                <span>{loadingMore ? "正在加载" : "加载更多结果"}</span>
+              <button className="reader-button reader-button-secondary" type="button" onClick={() => void runSearch(undefined, true)}>
+                <Search aria-hidden="true" />
+                <span>加载更多结果</span>
               </button>
             </div>
           )}
@@ -776,6 +859,7 @@ export function TopicSearchPanel({ onUnauthorized }: { onUnauthorized: (message:
 
 function TopicResultCard({
   item,
+  pageComments,
   commentResult,
   commentState,
   commentMessage,
@@ -783,6 +867,7 @@ function TopicResultCard({
   taskState,
 }: {
   item: TopicSearchItem
+  pageComments?: boolean
   commentResult?: TopicSearchCommentTaskResponse["items"][number]
   commentState?: TopicSearchCommentTaskState
   commentMessage?: string
@@ -790,8 +875,8 @@ function TopicResultCard({
   taskState?: TopicSearchCommentTaskState
 }) {
   const summary = item.provider === "bilibili" && /^平台将做相应处理[。！]?$/.test(item.content?.trim() ?? "") ? "" : item.content
-  const comments = commentResult?.comments.slice(0, 10) ?? []
-  const resolvedState = commentResult?.state ?? commentState ?? taskState ?? (waitingForComments ? "queued" : undefined)
+  const comments = commentResult?.comments ?? []
+  const resolvedState = commentState ?? commentResult?.state ?? taskState ?? (waitingForComments ? "queued" : undefined)
   return (
     <article className="topic-search-result">
       <div className="topic-search-result-copy">
@@ -812,9 +897,9 @@ function TopicResultCard({
               </p>
             )}
             {comments.length > 0 && (
-              <details className="topic-search-comments-details">
+              <details className="topic-search-comments-details" open={pageComments || undefined}>
                 <summary>
-                  查看 {comments.length} 条评论
+                  {pageComments ? `共 ${comments.length} 条评论，含手动读取的页面评论` : `查看 ${comments.length} 条评论`}
                 </summary>
                 <ul>
                   {comments.map((comment) => (

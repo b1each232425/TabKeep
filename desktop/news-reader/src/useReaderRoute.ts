@@ -24,7 +24,7 @@ export const NEWS_COLLECTION_SOURCE_TYPES: Record<NewsCollectionId, NewsSource["
 
 export type FeedMode = "latest" | "recommended"
 type ReaderRoute = {
-  page: "feed" | "history" | "search" | "daily" | "board" | "market" | "later" | "favorites"
+  page: "feed" | "history" | "search" | "daily" | "board" | "market" | "later" | "favorites" | "sources"
   collection: NewsCollectionId
   source: string | null
   mode: FeedMode
@@ -47,7 +47,7 @@ function readRoute(): ReaderRoute {
   const previous = window.history.state?.feedMode === "recommended" ? "recommended" : "latest"
   if (monitor) return { page: "feed", collection: "web_monitor", source: monitor, mode: previous }
   if (view === "history" || view === "search" || view === "daily" || view === "board" ||
-      view === "market" || view === "later" || view === "favorites") {
+      view === "market" || view === "sources" || view === "later" || view === "favorites") {
     return { page: view, collection: "all", source: null, mode: previous }
   }
   return {

@@ -5,6 +5,7 @@ import { Skeleton } from "../../src/components/data"
 import { NewsApiError, recordArticleFeedback, recordOriginalOpened, request } from "./api"
 import "./daily.css"
 import { useRecommendationViews } from "./useRecommendationViews"
+import { BriefActions, ReportExport, WeeklyReview, type ReadingProps } from "./WeeklyReview"
 
 type Story = {
   id: string
@@ -88,12 +89,11 @@ function StoryList({ title, items, revision, ...feedback }: FeedbackProps & {
   </section>
 }
 
-type FeedbackProps = {
+type FeedbackProps = ReadingProps & {
   onFeedback: () => void
-  onUnauthorized: (error: unknown) => void
 }
 
-function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: FeedbackProps & BriefItem) {
+function BriefArticle({ insight, sources, onFeedback, onUnauthorized, onRead }: FeedbackProps & BriefItem) {
   const primary = sources[0]
   const related = insight?.previous ?? sources.find(s => s.related)?.related
   const reason = sources.find(s => s.reason)?.reason
@@ -139,7 +139,8 @@ function BriefArticle({ insight, sources, onFeedback, onUnauthorized }: Feedback
     {related && <a className="daily-related" href={related.url} target="_blank" rel="noreferrer">
       此前报道 · {related.day.slice(5).replace("-", "/")}　{related.title}<ArrowUpRight aria-hidden="true" />
     </a>}
-    {(multiple || showFeedback) && <footer className="daily-event-footer">
+    {primary.section !== "monitors" && <footer className="daily-event-footer">
+      <BriefActions source={primary} onRead={onRead} onUnauthorized={onUnauthorized} />
       <div className="daily-sources">
         {multiple && sources.map((s, i) => s.url ? (
           <a key={s.id} href={s.url} title={s.title} target="_blank" rel="noreferrer"
@@ -217,11 +218,12 @@ function DailyTimePicker({ time, close, save, disabled }: {
   </form>
 }
 
-export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInterests, onFeedback }: FeedbackProps & {
+export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInterests, onFeedback, onRead }: FeedbackProps & {
   onManageInterests: () => void
   reloadVersion: number
 }) {
   const [day, setDay] = useState(() => shift(localDay(), -1))
+  const [weekly, setWeekly] = useState(false)
   const [report, setReport] = useState<Edition | null>(null)
   const [savingTime, setSavingTime] = useState(false)
   const [error, setError] = useState("")
@@ -232,7 +234,7 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
   const edition = report?.day === day ? report : null
   const current = edition?.brief
   const generating = pending === "generate" || edition?.generating
-  useRecommendationViews(panel, "daily", day === yesterday && !!current, current)
+  useRecommendationViews(panel, "daily", !weekly && day === yesterday && !!current, current)
 
   async function saveTime(time: string) {
     setSavingTime(true)
@@ -265,15 +267,16 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
   }
 
   useEffect(() => {
+    if (weekly) return
     void load()
     return () => { version.current++ }
-  }, [day, reloadVersion])
+  }, [day, reloadVersion, weekly])
 
-  useEffect(() => { panel.current?.scrollTo(0, 0) }, [day])
+  useEffect(() => { panel.current?.scrollTo(0, 0) }, [day, weekly])
 
   // 已归档的日报无需轮询。仅在等待定时任务或另一处正在生成时检查结果。
   useEffect(() => {
-    if (pending || savingTime) return
+    if (weekly || pending || savingTime) return
     if (error && (!current || edition?.generating) && day === yesterday) {
       const retry = window.setTimeout(() => void load(), 30000)
       return () => window.clearTimeout(retry)
@@ -284,19 +287,24 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
     const delay = edition.generating ? 3000 : Math.max(15000, untilDue)
     const timer = window.setTimeout(() => void load(), delay)
     return () => window.clearTimeout(timer)
-  }, [edition, pending, savingTime, error, day, yesterday])
+  }, [edition, pending, savingTime, error, day, yesterday, weekly])
 
   const entries = current?.stories ?? []
   const { focus, projects, monitors } = groupStories(entries, current?.insights ?? [])
   const columns = focus.length > 0 && projects.length + monitors.length > 0
-  const listProps = { revision: edition?.savedAt ?? "", onFeedback, onUnauthorized }
+  const listProps = { revision: edition?.savedAt ?? "", onFeedback, onUnauthorized, onRead }
 
   return <section className="daily-panel" ref={panel} aria-label="智能日报">
-    <div className={columns ? "daily-inner" : "daily-inner daily-single"}>
+    <div className={!weekly && columns ? "daily-inner" : "daily-inner daily-single"}>
       <header className="daily-header">
         <h1>智能日报</h1>
+        <div className="brief-period">
+          <button type="button" aria-pressed={!weekly} onClick={() => setWeekly(false)}>日报</button>
+          <button type="button" aria-pressed={weekly} onClick={() => setWeekly(true)}>每周回顾</button>
+        </div>
         <button type="button" className="reader-button reader-button-secondary" aria-haspopup="dialog"
           onClick={onManageInterests}>管理兴趣</button>
+        {!weekly && <>
         <div className="daily-date">
           <button type="button" className="reader-icon-button" aria-label="前一天" title="前一天" onClick={() => setDay(shift(day, -1))}><ChevronLeft /></button>
           <input type="date" aria-label="日报日期" value={day} max={yesterday} onChange={event => {
@@ -310,7 +318,10 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
           <RefreshCw className={generating ? "reader-spin" : ""} />
           {generating ? "生成中…" : current ? "重新生成" : edition ? "生成日报" : "重新读取"}
         </button>
+        </>}
       </header>
+      {weekly ? <WeeklyReview day={day} setDay={setDay} shift={shift} yesterday={yesterday} reloadVersion={reloadVersion}
+        onRead={onRead} onUnauthorized={onUnauthorized} showDay={date => { setDay(date); setWeekly(false) }} /> : <>
       {report && <div className="daily-intro">
         <div className="daily-schedule">每天
           <Popover label={"日报生成时间 " + report.time} disabled={savingTime || !!pending}
@@ -320,6 +331,9 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
           生成前一天的日报
         </div>
         {edition?.savedAt && <span>生成于 {new Date(edition.savedAt).toLocaleString("zh-CN", { hour12: false })}</span>}
+        {edition?.savedAt && (focus.length > 0 || projects.length > 0) && <ReportExport
+          key={edition.savedAt} day={day} period="day" title={"智能日报 " + day}
+          revision={edition.savedAt} onUnauthorized={onUnauthorized} />}
       </div>}
       {error && <div className="reader-notice reader-notice-error" role="alert">{error}</div>}
       {!edition && pending && <Skeleton rows={5} label="正在读取日报" />}
@@ -351,6 +365,7 @@ export function DailyBriefPanel({ reloadVersion, onUnauthorized, onManageInteres
         <button type="button" className="reader-button reader-button-secondary" onClick={() => setDay(shift(day, -1))}>查看前一天</button>
       </div>)}
       {edition?.modelAvailable && <p className="daily-note">生成时会将候选资讯的标题、摘要和正文节选发给模型。核对新进展时可能一并发送前三天的相关简报，不含网页监控。</p>}
+      </>}
     </div>
   </section>
 }

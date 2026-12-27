@@ -201,23 +201,41 @@ export function ProviderDialog({ initialPlatform, open, onClose, onSubscribed }:
     if (!open || view !== "xiaoheihe" || !isPending(login)) return
     let cancelled = false
     let timer: number | undefined
+    let failures = 0
+    let pending: AbortController | undefined
     const poll = async (): Promise<void> => {
       if (!login) return
+      const controller = new AbortController()
+      pending = controller
+      const timeout = window.setTimeout(() => controller.abort(), 12000)
       try {
-        const nextLogin = await getXiaoheiheLoginStatus(login.loginId)
+        const nextLogin = await getXiaoheiheLoginStatus(login.loginId, controller.signal)
         if (cancelled) return
+        failures = 0
+        setError("")
         setLogin(nextLogin)
         if (isPending(nextLogin)) timer = window.setTimeout(() => void poll(), 2200)
         else if (nextLogin.state === "failed" || nextLogin.state === "expired") setError(nextLogin.message)
       } catch (requestError) {
         if (cancelled) return
-        setError(requestError instanceof Error ? requestError.message : "暂时无法检查扫码状态")
-        timer = window.setTimeout(() => void poll(), 3000)
+        failures++
+        // 失效的扫码任务无法恢复。连续断网时也允许用户重新生成二维码。
+        if ((requestError instanceof NewsApiError && requestError.status < 500) || failures >= 3) {
+          const message = "扫码状态检查已中断，请重新生成二维码。"
+          setLogin({ ...login, state: "failed", qrImage: null, message })
+          setError(requestError instanceof NewsApiError ? requestError.message : "")
+          return
+        }
+        setError("暂时无法检查扫码状态，稍后自动重试。")
+        timer = window.setTimeout(() => void poll(), failures * 3000)
+      } finally {
+        window.clearTimeout(timeout)
       }
     }
     timer = window.setTimeout(() => void poll(), 1500)
     return () => {
       cancelled = true
+      pending?.abort()
       if (timer !== undefined) window.clearTimeout(timer)
     }
   }, [open, view, login?.loginId, login?.state])

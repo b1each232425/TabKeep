@@ -25,18 +25,20 @@ export function useNewsBackground(ready: boolean) {
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
   const submitting = useRef(false)
-  const revision = useRef(0)
+  const pending = useRef<AbortController>()
 
   const refresh = useCallback(async () => {
     if (!ready || submitting.current) return
-    const id = ++revision.current
+    pending.current?.abort()
+    const controller = new AbortController()
+    pending.current = controller
     try {
-      const status = await request<Policy>("GET", "/news/background")
-      if (id !== revision.current) return
+      const status = await request<Policy>("GET", "/news/background", undefined, { signal: controller.signal })
+      if (controller.signal.aborted) return
       setPolicy(status)
       setError("")
     } catch {
-      if (id !== revision.current) return
+      if (controller.signal.aborted) return
       setPolicy(undefined)
       setError("暂时无法获取后台处理状态。")
     }
@@ -46,7 +48,10 @@ export function useNewsBackground(ready: boolean) {
     if (ready) {
       void refresh()
       window.addEventListener("focus", refresh)
-      return () => window.removeEventListener("focus", refresh)
+      return () => {
+        window.removeEventListener("focus", refresh)
+        pending.current?.abort()
+      }
     }
   }, [ready, refresh])
 
@@ -58,7 +63,7 @@ export function useNewsBackground(ready: boolean) {
 
   async function save() {
     if (!choice || !policy?.canManage || choice === policy.mode || saving) return
-    ++revision.current
+    pending.current?.abort()
     submitting.current = true
     setError("")
     setSaving(true)

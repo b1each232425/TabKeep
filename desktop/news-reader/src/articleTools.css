@@ -1,0 +1,31 @@
+.article-tools { position: relative; margin: 4px 0 8px; font-size: 12px; color: #526c82; }
+.article-tool-row, .article-explain-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.article-tools button, .favorite-to-note button {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 0; background: transparent; padding: 5px 0; min-height: 28px;
+  font-size: 13px; font-weight: 600; color: var(--reader-blue-dark); cursor: pointer;
+}
+.article-tools button:hover:not(:disabled), .favorite-to-note button:hover:not(:disabled) { text-decoration: underline; }
+.article-tools button:disabled, .favorite-to-note button:disabled { color: #526c82; cursor: default; }
+.article-tools [role="alert"], .favorite-to-note [role="alert"] { display: block; color: #a24522; font-size: 13px; }
+.article-translation {
+  margin-top: 6px; padding: 10px 14px; border-left: 3px solid var(--reader-blue);
+  background: #f4f9fc; color: #334d65; font-size: 15px; line-height: 1.85;
+}
+.article-translation strong { font-size: 13px; color: var(--reader-blue-dark); }
+.reader-detail-panel[data-size="large"] .article-translation { font-size: 18px; }
+.article-tools [role="status"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.article-explain {
+  position: absolute; z-index: 3; width: max-content; max-width: min(320px, 100%);
+  max-height: min(190px, 40vh); overflow: auto; padding: 3px 10px;
+  border-radius: 9px; border: 1px solid var(--reader-border);
+  background: white; box-shadow: 0 4px 16px #16385620; color: #334d65; font-size: 14px; line-height: 1.65;
+}
+.article-explain.is-above { transform: translateY(-100%); }
+.article-explain-head { justify-content: space-between; }
+.article-explain-head button:last-child { justify-content: center; min-width: 28px; color: #526c82; }
+.article-explain [role="status"], .article-explain [role="alert"] { padding: 2px 2px 8px; }
+.news-library .shelf-line { flex-wrap: wrap; }
+.news-library .shelf-line > a { flex: 1 1 260px; min-width: 0; }
+.favorite-to-note { max-width: 290px; }
+.favorite-to-note + .reader-link-button { margin-left: 0; }

@@ -1,0 +1,29 @@
+.reading-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: #526c82; }
+.reading-actions label { display: inline-flex; gap: 5px; align-items: center; min-height: 32px; cursor: pointer; }
+.reading-actions input { margin: 0; accent-color: var(--reader-blue); }
+.reader-feed-toolbar .reading-actions button { color: var(--reader-blue-dark); }
+.reader-feed-toolbar .reading-actions button:disabled { cursor: default; }
+.reader-feed-heading .reading-resume { text-align: left; padding: 7px 8px; border: 0; border-radius: 6px; background: var(--reader-blue-soft); color: var(--reader-blue-dark); font-size: 12px; cursor: pointer; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.reading-dot { flex: none; height: 6px; width: 6px; background: var(--reader-blue); border-radius: 50%; }
+.reader-item-row.is-read h3 { color: #526c82; font-weight: 500; }
+.reading-guide { display: flex; gap: 8px 18px; align-items: baseline; margin: 12px 0; color: #536b80; font-size: 12px; }
+.reading-guide > span { flex: none; }
+.reading-guide details { min-width: 0; flex: 1; }
+.reading-guide summary { color: var(--reader-blue-dark); cursor: pointer; width: fit-content; padding-block: 5px; }
+.reading-guide summary svg { vertical-align: middle; margin-inline: 2px 5px; }
+.reading-guide nav { display: grid; max-height: 220px; overflow: auto; padding: 4px 8px; border-left: 2px solid var(--reader-border); }
+.reading-guide button, .reading-failure-list section > button:first-child { padding: 6px 4px; background: none; border: 0; color: var(--reader-blue-dark); text-align: left; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; cursor: pointer; }
+.reading-guide button:hover, .reading-failure-list section > button:first-child:hover, .reading-resume:hover { text-decoration: underline; }
+.reading-body p { margin: 0; min-height: .7em; }
+.reading-body h3 { margin: 1.2em 0 .5em; color: #203d58; font-size: 1.13em; }
+.reading-body > * { scroll-margin-top: 12px; }
+.reader-source-tree .reading-failures, .reading-failures .reader-source-count { color: #995715; }
+.reading-failures svg { width: 17px; }
+.reading-failure-list { font-size: 13px; color: #526c82; line-height: 1.6; }
+.reading-failure-list section { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; border-top: 1px solid var(--reader-border); padding-block: 12px; }
+.reading-failure-list small, .reading-failure-list section p { grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; }
+.reading-failure-list section p { color: #995715; }
+@media (max-width: 860px) {
+  .reader-workspace .reader-detail-panel { max-height: 85vh; }
+  .reader-workspace .reader-feed { max-height: max(480px, 66vh); }
+}

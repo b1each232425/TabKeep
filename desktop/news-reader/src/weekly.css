@@ -1,0 +1,32 @@
+.brief-period,.brief-actions,.brief-export,.weekly-toolbar { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+.brief-period { background:#f2f6fa; border-radius:9px; padding:3px; gap:2px }
+.brief-period button,.weekly-days button { border:1px solid transparent; border-radius:7px; color:#435f77; font:inherit; font-size:14px; line-height:1.45; background:none; cursor:pointer; padding:6px 12px }
+.brief-period button[aria-pressed=true],.weekly-days button[data-has-report=true] { background:white; border-color:var(--reader-border); color:#145f9a; font-weight:600 }
+.brief-period button:hover,.weekly-days button:enabled:hover,.brief-actions button:hover { background:var(--reader-blue-soft); color:#145f9a }
+.daily-panel .brief-actions button,.daily-panel .brief-export button { display:inline-flex; justify-content:center; align-items:center; gap:5px; min-height:34px; padding:5px 7px; background:transparent; border:0; border-radius:6px; color:#1767a8; font-size:13px; font-weight:500; cursor:pointer; box-shadow:none }
+.brief-actions button:disabled,.brief-export button:disabled { cursor:default; color:#526b82 }
+.brief-actions button svg { width:15px; height:15px }
+.brief-actions,.brief-export { margin-left:-7px; font-size:13px; gap:2px }
+.brief-actions [role=alert],.brief-export [role=alert],.brief-note-form [role=alert] { color:#a53220 }
+.brief-note-form { display:grid; gap:16px; padding:18px; font-size:14px; line-height:1.65; overflow-wrap:anywhere; min-width:0 }
+.brief-note-form p { margin:0; color:#526b82 }
+.brief-note-form label { display:grid; gap:6px; font-weight:600; min-width:0 }
+.brief-note-form select { font:inherit; font-weight:400; height:40px; width:100%; min-width:0; padding:0 10px; border:1px solid var(--reader-border); border-radius:7px; color:#203b56; background:white }
+.daily-event-footer .daily-sources:empty { display:none }
+.daily-event-footer .daily-sources:not(:empty) { width:100%; order:-1 }
+.weekly-toolbar { margin-bottom:22px; justify-content:space-between; color:#536c83; font-size:14px }
+.weekly-toolbar .daily-date label { min-width:0; display:flex; align-items:center; gap:8px }
+.weekly-days { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:6px; margin:14px 0 24px }
+.weekly-days button { display:grid; gap:4px; min-width:0; padding:9px 4px; background:#f4f7fa; font-size:14px; font-variant-numeric:tabular-nums }
+.weekly-days button span { font-size:12px; font-weight:400 }
+.weekly-days button:disabled { color:#697d90; background:transparent; cursor:default }
+.weekly-step { margin-top:9px }
+.weekly-step + .weekly-step { border-left:2px solid var(--reader-border); padding-left:12px }
+.weekly-step .daily-meta strong { font-size:14px; color:#294866 }
+.weekly-step .daily-meta time { font-variant-numeric:tabular-nums }
+@media (max-width:660px) {
+  .weekly-days { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .weekly-toolbar .daily-date label { flex:1; flex-wrap:wrap }
+  .weekly-toolbar .daily-date label input { max-width:100% }
+  .daily-panel .daily-schedule ~ span { margin-left:0 }
+}
