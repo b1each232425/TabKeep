@@ -3,10 +3,28 @@ import { checkBackendHealth, getDesktopStatus } from "../api/client"
 import type { DesktopStatus } from "../types"
 import { pollWhileVisible } from "./visiblePolling"
 
+export type ConnectionNotice = { label: string; message?: string; tone?: "info" | "warning" }
+
+function describeConnection(status: DesktopStatus | null, ready: boolean | null): ConnectionNotice {
+  if (status?.startup_issue) return { label: "启动失败", message: status.startup_issue, tone: "warning" }
+  if (ready) return { label: "服务已连接" }
+  if (ready === null) return { label: "检查连接中" }
+  if (status?.data_upgrading) {
+    return { label: "数据升级中", message: "正在升级本地数据，完成后会自动连接。请勿退出桌面端。", tone: "info" }
+  }
+  if (status?.backend_starting) {
+    return { label: "服务启动中", message: "正在启动本机服务，启动后会自动连接。", tone: "info" }
+  }
+  return {
+    label: "等待连接",
+    message: status ? "本机服务未连接，将自动重试。也可以点击「刷新」。" : "无法获取桌面端状态，请刷新连接后重试。",
+    tone: "warning",
+  }
+}
+
 export function useDesktopConnection() {
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null)
   const [backendReady, setBackendReady] = useState<boolean | null>(null)
-  const [connectionError, setConnectionError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [revision, setRevision] = useState(0)
   const pending = useRef<Promise<void> | null>(null)
@@ -18,30 +36,18 @@ export function useDesktopConnection() {
     if (manual) setRefreshing(true)
     const probe = async () => {
       const status = await getDesktopStatus()
+      // 数据切换完成前，服务不接受请求。启动进度以桌面端返回的状态为准。
+      const ready = !status.startup_issue && !status.data_upgrading && await checkBackendHealth()
       setDesktopStatus(status)
-      if (status.startup_issue) {
-        setBackendReady(false)
-        setConnectionError(status.startup_issue)
-        return
-      }
-      const ready = await checkBackendHealth()
       setBackendReady(ready)
-      if (ready) {
-        offlineSince.current = null
-        setConnectionError(null)
-        setRevision(value => value + 1)
-        return
-      }
-      offlineSince.current ??= Date.now()
-      setConnectionError(Date.now() - offlineSince.current >= 30000
-        ? "本机服务仍未连接，请检查启动日志和 Windows 凭据管理器，或刷新重试。"
-        : "服务正在启动，请稍候")
+      if (ready || status.backend_starting || status.data_upgrading) offlineSince.current = null
+      else offlineSince.current ??= Date.now()
+      if (ready) setRevision(value => value + 1)
     }
     pending.current = probe().catch(() => {
       offlineSince.current ??= Date.now()
       setDesktopStatus(null)
       setBackendReady(false)
-      setConnectionError("无法获取桌面端状态，请刷新连接后重试。")
     }).finally(() => {
       pending.current = null
       if (manual) setRefreshing(false)
@@ -60,5 +66,6 @@ export function useDesktopConnection() {
     )
   }, [backendReady, desktopStatus?.startup_issue, check])
 
-  return { desktopStatus, backendReady, connectionError, refreshing, revision, refreshAll }
+  const connection = describeConnection(desktopStatus, backendReady)
+  return { desktopStatus, backendReady, connection, refreshing, revision, refreshAll }
 }

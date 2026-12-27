@@ -35,6 +35,10 @@ use tokio::{
 use tower_http::cors::{Any, CorsLayer};
 
 #[cfg(windows)]
+mod backend_job;
+mod backend_startup;
+use backend_startup::BackendStartup;
+#[cfg(windows)]
 mod native_pair;
 mod news_window;
 mod tray_quit;
@@ -91,7 +95,7 @@ const BACKEND_READY_INTERVAL_MS: u64 = 500;
 #[derive(Clone)]
 struct DesktopState {
     api_token: Arc<Mutex<Option<String>>>,
-    startup_issue: Arc<Mutex<Option<&'static str>>>,
+    backend_startup: Arc<Mutex<BackendStartup>>,
     client: reqwest::Client,
     pending_ocr: Arc<Mutex<Option<PendingOcrFlow>>>,
     screenshot_gate: Arc<tokio::sync::Mutex<()>>,
@@ -113,7 +117,19 @@ struct HttpState {
 struct StickyReminderTrayItem(Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>);
 
 #[derive(Default)]
-struct BackendSidecar(Mutex<Option<CommandChild>>);
+struct BackendSidecar(Mutex<BackendSlot>);
+
+#[derive(Default)]
+enum BackendSlot {
+    #[default]
+    Idle,
+    Running {
+        child: CommandChild,
+        #[cfg(windows)]
+        job: Option<backend_job::BackendJob>,
+    },
+    Closed,
+}
 
 #[derive(Default)]
 struct StickyNoteSurfaceState {
@@ -191,6 +207,8 @@ struct PendingOcrFlow {
 struct DesktopStatus {
     ok: bool,
     startup_issue: Option<&'static str>,
+    backend_starting: bool,
+    data_upgrading: bool,
     app: &'static str,
     version: &'static str,
     backend_url: &'static str,
@@ -413,7 +431,7 @@ pub fn run() {
     }
     let state = DesktopState {
         api_token: Arc::new(Mutex::new(None)),
-        startup_issue: Arc::new(Mutex::new(None)),
+        backend_startup: Arc::new(Mutex::new(BackendStartup::Idle)),
         client: reqwest::Client::new(),
         pending_ocr: Arc::new(Mutex::new(None)),
         screenshot_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -469,17 +487,13 @@ pub fn run() {
             if !cfg!(debug_assertions) {
                 let backend_app = app.handle().clone();
                 let health_client = state.client.clone();
-                let startup_issue = state.startup_issue.clone();
+                let startup = state.backend_startup.clone();
                 tauri::async_runtime::spawn(async move {
-                    let failed = |message: &'static str| {
-                        if let Ok(mut issue) = startup_issue.lock() {
-                            *issue = Some(message);
-                        }
-                    };
-                    // The packaged sidecar owns recovery and migration under its data lock.
                     if let Err(err) = start_backend_sidecar(&backend_app, health_client) {
                         log::error!("启动 TabKeep 后端失败: {err}");
-                        failed("本机服务启动失败，请检查启动日志后重试。");
+                        if let Ok(mut phase) = startup.lock() {
+                            *phase = BackendStartup::Failed("本机服务启动失败，请检查启动日志后重试。");
+                        }
                     }
                 });
             }
@@ -622,13 +636,34 @@ fn start_backend_sidecar(
         .env("TABKEEP_APP_LOCAL_DATA_DIR", &app_local_data)
         .env("HF_HOME", &model_cache)
         .env("PYTHONUTF8", "1");
-    let (mut events, child) = command.spawn()?;
-    let pid = child.pid();
-
-    {
+    let (mut events, pid) = {
+        // 后端在独立线程启动。退出和启动共用这把锁，避免退出后才登记子进程。
         let state = app.state::<BackendSidecar>();
         let mut guard = state.0.lock().map_err(|_| "后端进程状态锁已损坏")?;
-        *guard = Some(child);
+        if !matches!(*guard, BackendSlot::Idle) {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let job = backend_job::BackendJob::new();
+        let (events, child) = command.spawn()?;
+        let pid = child.pid();
+        #[cfg(windows)]
+        let job = job
+            .and_then(|job| job.attach(pid))
+            .map_err(|err| {
+                log::warn!("无法托管后端进程树，退出时将直接停止后端，pid={pid}: {err}");
+            })
+            .ok();
+        *guard = BackendSlot::Running {
+            child,
+            #[cfg(windows)]
+            job,
+        };
+        (events, pid)
+    };
+    let startup = app.state::<DesktopState>().backend_startup.clone();
+    if let Ok(mut phase) = startup.lock() {
+        *phase = BackendStartup::Starting(backend_root.join("upgrades").join("pending.json"));
     }
 
     let event_app = app.clone();
@@ -656,19 +691,15 @@ fn start_backend_sidecar(
                 CommandEvent::Terminated(payload) => {
                     let state = event_app.state::<BackendSidecar>();
                     if let Ok(mut guard) = state.0.lock() {
-                        let is_current = guard
-                            .as_ref()
-                            .map(CommandChild::pid)
-                            .is_some_and(|current_pid| current_pid == pid);
-                        if is_current {
-                            guard.take();
-                            if payload.code == Some(72) {
-                                let desktop = event_app.state::<DesktopState>();
-                                if let Ok(mut issue) = desktop.startup_issue.lock() {
-                                    *issue = Some("本地数据检查失败，已停止启动。请检查磁盘空间、数据目录和启动日志，关闭其他实例后重试。");
-                                };
-                            }
+                        if !matches!(&*guard, BackendSlot::Running { child, .. } if child.pid() == pid)
+                        {
+                            break;
                         }
+                        *guard = BackendSlot::Idle;
+                        let desktop = event_app.state::<DesktopState>();
+                        if let Ok(mut phase) = desktop.backend_startup.lock() {
+                            phase.terminated(payload.code);
+                        };
                     }
                     if payload.code == Some(0) {
                         log::info!("TabKeep 后端已退出");
@@ -686,7 +717,18 @@ fn start_backend_sidecar(
     });
 
     tauri::async_runtime::spawn(async move {
-        for _ in 0..BACKEND_READY_ATTEMPTS {
+        let mut attempts = 0;
+        while attempts < BACKEND_READY_ATTEMPTS {
+            // 升级完成前后端不会监听端口。校验备份的时间不占用服务启动的重试次数。
+            let upgrading = match startup.lock() {
+                Ok(phase) if phase.starting() => phase.upgrading(),
+                _ => return,
+            };
+            if upgrading {
+                sleep(Duration::from_millis(BACKEND_READY_INTERVAL_MS)).await;
+                continue;
+            }
+            attempts += 1;
             let ready = match health_client
                 .get(format!("{BACKEND_URL}/"))
                 .timeout(Duration::from_secs(2))
@@ -707,6 +749,9 @@ fn start_backend_sidecar(
                 _ => false,
             };
             if ready {
+                if let Ok(mut phase) = startup.lock() {
+                    phase.finish_waiting();
+                }
                 log::info!("TabKeep 后端已就绪");
                 if std::env::var_os("TABKEEP_ACCEPTANCE_EXIT_AFTER_READY").is_some() {
                     sleep(Duration::from_secs(1)).await;
@@ -715,6 +760,9 @@ fn start_backend_sidecar(
                 return;
             }
             sleep(Duration::from_millis(BACKEND_READY_INTERVAL_MS)).await;
+        }
+        if let Ok(mut phase) = startup.lock() {
+            phase.finish_waiting();
         }
         log::error!("TabKeep 后端在等待时间内未就绪，请查看应用日志");
     });
@@ -725,24 +773,23 @@ fn start_backend_sidecar(
 
 fn stop_backend_sidecar(app: &tauri::AppHandle) {
     let state = app.state::<BackendSidecar>();
-    let child = state.0.lock().ok().and_then(|mut guard| guard.take());
-    if let Some(child) = child {
+    let running = {
+        let mut slot = state.0.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::replace(&mut *slot, BackendSlot::Closed)
+    };
+    if let BackendSlot::Running {
+        child,
+        #[cfg(windows)]
+        job,
+    } = running
+    {
         let pid = child.pid();
 
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let status = std::process::Command::new("taskkill.exe")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            if status.is_ok_and(|status| status.success()) {
-                log::info!("已停止 TabKeep 后端进程树，pid={pid}");
-                return;
-            }
-            log::warn!("结束 TabKeep 后端进程树失败，改为结束直接子进程，pid={pid}");
+        if let Some(job) = job {
+            drop(job);
+            log::info!("已释放 TabKeep 后端进程树，pid={pid}");
+            return;
         }
 
         match child.kill() {
@@ -4322,9 +4369,12 @@ async fn translate_desktop_text(
 
 fn status_payload(state: &DesktopState) -> DesktopStatus {
     let usage = current_usage_stats(state);
+    let startup = state.backend_startup.lock().map(|s| s.clone()).unwrap_or(BackendStartup::Idle);
     DesktopStatus {
         ok: true,
-        startup_issue: state.startup_issue.lock().ok().and_then(|issue| *issue),
+        startup_issue: startup.issue(),
+        backend_starting: startup.starting(),
+        data_upgrading: startup.upgrading(),
         app: "TabKeep",
         version: env!("CARGO_PKG_VERSION"),
         backend_url: BACKEND_URL,

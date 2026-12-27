@@ -133,6 +133,8 @@ export interface NotebookInfo {
 export interface DesktopStatus {
   ok: boolean
   startup_issue?: string | null
+  backend_starting?: boolean
+  data_upgrading?: boolean
   app: string
   version: string
   backend_url: string

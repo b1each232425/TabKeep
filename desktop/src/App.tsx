@@ -128,7 +128,7 @@ function DesktopApp() {
   const [translations, setTranslations] = useState<TranslationEntry[]>([])
   const reminders = new URLSearchParams(window.location.search).get("reminders") === "1"
   const [section, setSection] = useState<Section>(reminders ? "stickyNotes" : "overview")
-  const { desktopStatus, backendReady, connectionError, refreshing, refreshAll, revision } = useDesktopConnection()
+  const { desktopStatus, backendReady, connection, refreshing, refreshAll, revision } = useDesktopConnection()
   const settingsRevision = backendReady ? revision : 0
   const graphNotes = useSettingsData(loadNoteSettings, section === "graph" ? settingsRevision : 0)
   const [stickyReminderFocusKey, setStickyReminderFocusKey] = useState(reminders ? 1 : 0)
@@ -362,7 +362,7 @@ function DesktopApp() {
         <div className="mt-2 flex items-center justify-between border-t border-border px-3 pt-2">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <PlugZap className="h-3.5 w-3.5" />
-            <span>{backendReady ? "服务已连接" : desktopStatus?.startup_issue ? "启动失败" : "等待连接"}</span>
+            <span>{connection.label}</span>
           </div>
           <Button variant="ghost" aria-label="刷新连接" title="刷新连接" onClick={refreshAll} disabled={refreshing}>
             <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
@@ -386,7 +386,7 @@ function DesktopApp() {
             newsError={newsReaderError}
             backendReady={backendReady}
             desktopStatus={desktopStatus}
-            connectionError={connectionError}
+            connection={connection}
             onRefresh={refreshAll}
             refreshing={refreshing}
           />
