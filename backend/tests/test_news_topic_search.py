@@ -332,6 +332,39 @@ class TopicSearchTests(unittest.TestCase):
             send.assert_awaited_with("edge1", "bilibili", "searchExisting", query="测试", page=1)
             self.assertIsNone(sessions._playwright)
 
+    def test_douyin_reconnect_keeps_bound_extension_with_multiple_clients(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge2")
+        clients = [{"browser": "edge", "id": "edge1"}, {"browser": "edge", "id": "edge2"}]
+        with (
+            patch("routers.tab_groups.clients", return_value=clients),
+            patch.object(topic_search.topic_extension, "request", return_value={"state": "pending", "tabId": 42}) as send,
+        ):
+            asyncio.run(sessions.start_login("douyin", "edge"))
+            send.assert_awaited_once_with("edge2", "douyin", "start")
+
+    def test_douyin_reconnect_never_switches_to_another_client(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge2")
+        for bound in ([], [{"browser": "chrome", "id": "edge2"}]):
+            with (
+                self.subTest(bound=bound),
+                patch("routers.tab_groups.clients", return_value=[{"browser": "edge", "id": "edge1"}, *bound]),
+                patch.object(topic_search.topic_extension, "request") as send,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "原先连接"):
+                    asyncio.run(sessions.start_login("douyin", "edge"))
+                send.assert_not_awaited()
+                self.assertEqual(sessions._extension_client("douyin"), "edge2")
+
+    def test_unbound_login_requires_unambiguous_client(self) -> None:
+        clients = [{"browser": "chrome", "id": "chrome1"}, {"browser": "edge", "id": "edge1"}]
+        with patch("routers.tab_groups.clients", return_value=clients):
+            self.assertEqual(asyncio.run(topic_search.topic_extension.select_client("edge")), "edge1")
+            clients.append({"browser": "edge", "id": "edge2"})
+            with self.assertRaisesRegex(RuntimeError, "多个浏览器连接"):
+                asyncio.run(topic_search.topic_extension.select_client("edge"))
+
     def test_douyin_reconnect_after_verification(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
         sessions._save_login("douyin")
@@ -486,6 +519,166 @@ class TopicSearchTests(unittest.TestCase):
             self.assertFalse(result.use_authenticated)
             self.assertTrue(sessions._has_saved_login("bilibili"))
 
+    def test_douyin_permission_retry_keeps_binding_and_restores_search(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge1")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(storage, "get_news_search_preferences", return_value={"douyin": True}),
+            patch.object(topic_search.topic_extension, "request") as send,
+            patch.object(topic_search, "_anonymous_search") as anonymous,
+            patch.object(topic_search.video_comment_jobs, "create", return_value=None),
+        ):
+            send.return_value = {"state": "unknown", "failure": "permission"}
+            first = asyncio.run(topic_search.search_topics("blg", ["douyin"], "7d", None))
+            state = next(row for row in first["states"] if row["provider"] == "douyin")
+            self.assertIn("允许访问抖音", state["message"])
+            self.assertFalse(state["connected"])
+            self.assertEqual(sessions._extension_client("douyin"), "edge1")
+            self.assertEqual(sessions.status("douyin")["state"], "unavailable")
+            video = {"url": "https://www.douyin.com/video/123"}
+            with self.assertRaisesRegex(topic_search.VideoCommentCollectionError, "允许访问抖音"):
+                asyncio.run(topic_search.topic_extension.comments("edge1", "douyin", video))
+            send.return_value = {"state": "connected", "items": [
+                {**video, "title": "blg", "time": topic_search._now_iso()},
+                {"url": "https://www.douyin.com/video/124", "title": "old", "time": "2020-01-01T00:00:00Z"},
+            ]}
+            result = asyncio.run(topic_search.search_topics("blg", ["douyin"], "7d", None))
+            self.assertEqual([row["url"] for row in result["items"]], [video["url"]])
+            self.assertTrue(sessions._is_connected("douyin"))
+            anonymous.assert_not_awaited()
+
+    def test_douyin_existing_page_only_reads_matching_tab(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge2")
+        storage.set_news_search_preference("douyin", True)
+        storage._state["apiToken"] = "topic-search-test"
+        headers = {"X-TabKeep-Token": "topic-search-test"}
+        query = {"query": "blg", "providers": ["douyin"], "douyinExistingPage": True, "timeRange": "7d"}
+        video = {"title": "比赛", "url": "https://www.douyin.com/video/42", "time": "· 3天前"}
+        visible = {"title": "解说", "author": "玩家", "visibleCard": True, "time": "昨天"}
+        rows = [video, {**video, "url": video["url"] + "/"}, visible, visible, {**visible, "author": "选手"},
+                {"title": "图文", "url": "https://www.douyin.com/note/2", "time": "刚刚"},
+                {**visible, "url": "https://example.org/video/123"},
+                {**visible, "title": "需要过滤", "visibleCard": False}, None]
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(sessions, "_remember_verified") as verify,
+            patch.object(topic_search, "_search_provider") as search,
+            patch.object(topic_search.video_comment_jobs, "create") as comments,
+            patch.object(topic_search.topic_extension, "request",
+                         return_value={"state": "unknown", "items": rows, "hasMore": True}) as send,
+        ):
+            client = TestClient(app)
+            for invalid in ({"providers": ["douyin", "local"]}, {"cursor": "bad"}):
+                self.assertEqual(client.post("/news/topic-search", headers=headers, json={**query, **invalid}).status_code, 400)
+            response = client.post("/news/topic-search", headers=headers, json=query)
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            send.assert_awaited_once_with("edge2", "douyin", "searchExisting", query="blg", page=1)
+            self.assertEqual(len(data["items"]), 4)
+            self.assertEqual({i["author"] for i in data["items"] if i["url"] is None}, {"玩家", "选手"})
+            self.assertIn("4 条", data["states"][0]["message"])
+            self.assertIsNone(data["nextCursor"])
+            self.assertIsNone(data["commentTaskId"])
+            search.assert_not_awaited()
+            comments.assert_not_awaited()
+            verify.assert_not_called()
+
+    def test_douyin_existing_page_requires_opt_in_and_filters_uncertain_dates(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        read = topic_search.search_topics
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request") as send,
+            patch.object(topic_search.video_comment_jobs, "create") as comments,
+        ):
+            for enabled, client in [(True, ""), (False, "edge2")]:
+                storage.set_news_search_preference("douyin", enabled)
+                sessions._save_login("douyin", client)
+                result = asyncio.run(read("blg", ["douyin"], "7d", None, douyin_existing_page=True))
+                self.assertEqual(result["states"][0]["state"], "login_required")
+            send.assert_not_awaited()
+            storage.set_news_search_preference("douyin", True)
+            send.return_value = {"state": "connected", "items": [
+                {"title": "未知", "visibleCard": True},
+                {"title": "旧", "url": "https://www.douyin.com/video/123", "time": "2001-01-01"},
+            ]}
+            limited = asyncio.run(read("blg", ["douyin"], "7d", None, douyin_existing_page=True))
+            self.assertFalse(limited["items"])
+            self.assertIn("不限时间", limited["states"][0]["message"])
+            full = asyncio.run(read("blg", ["douyin"], "all", None, douyin_existing_page=True))
+            self.assertEqual(len(full["items"]), 2)
+            self.assertEqual(topic_search._published_datetime(topic_search._normalize_page_time("12-23"))
+                             .astimezone(topic_search.timezone(topic_search.timedelta(hours=8))).strftime("%m-%d"), "12-23")
+            comments.assert_not_awaited()
+
+    def test_douyin_existing_page_rejects_challenges_and_keeps_login(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge2")
+        storage.set_news_search_preference("douyin", True)
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search.topic_extension, "request") as send,
+            patch.object(sessions, "expire") as expire,
+            patch.object(topic_search, "_anonymous_search") as anonymous,
+        ):
+            for state, failure, retry in [
+                ("verify", "verification", False), ("signedOut", None, False),
+                ("unknown", "permission", False), ("closed", None, True),
+            ]:
+                send.return_value = {"state": state, "failure": failure, "message": "private",
+                                     "items": [{"title": "private", "visibleCard": True}]}
+                result = asyncio.run(topic_search.search_topics("blg", ["douyin"], "all", None, douyin_existing_page=True))
+                self.assertFalse(result["items"])
+                self.assertNotIn("private", result["states"][0]["message"])
+                self.assertEqual(result["states"][0]["canReadExistingPage"], retry)
+            self.assertEqual(send.await_count, 4)
+            expire.assert_not_awaited()
+            anonymous.assert_not_awaited()
+
+    def test_douyin_manual_import_is_offered_only_on_eligible_failures(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge2")
+        storage.set_news_search_preference("douyin", True)
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(topic_search, "_search_provider") as search,
+            patch.object(topic_search.video_comment_jobs, "create", return_value=None),
+        ):
+            for code in ["RESTRICTED", "RESTRICTED_0", "NETWORK", "EMPTY_BODY_12",
+                         "VERIFICATION", "LOGIN", "PERMISSION", "RATE_LIMIT_429", "RISK"]:
+                search.return_value = topic_search.ProviderResult([], "error", error_code=code)
+                result = asyncio.run(topic_search.search_topics("blg", ["douyin"], "7d", None))
+                self.assertEqual(result["states"][0]["canReadExistingPage"],
+                                 code in {"RESTRICTED", "RESTRICTED_0", "NETWORK", "EMPTY_BODY_12"})
+
+    def test_douyin_video_paging(self) -> None:
+        sessions = topic_search.TopicSearchBrowser()
+        sessions._save_login("douyin", "edge1")
+        with (
+            patch.object(topic_search, "browser_sessions", sessions),
+            patch.object(storage, "get_news_search_preferences", return_value={"douyin": True}),
+            patch.object(topic_search.topic_extension, "request") as send,
+            patch.object(topic_search.video_comment_jobs, "create", return_value=None),
+        ):
+            rows = [{"title": "blg", "url": "https://www.douyin.com/video/" + str(i),
+                     "time": topic_search._now_iso()} for i in [123, 456]]
+            send.return_value = {"state": "connected", "hasMore": True, "searchId": "page_1", "items": rows[:1]}
+            first = asyncio.run(topic_search.search_topics("blg", ["douyin"], "7d", None))
+            send.assert_awaited_once_with("edge1", "douyin", "searchBackground", query="blg", page=1, timeRange="7d")
+            self.assertTrue(first["nextCursor"])
+            send.return_value = {"state": "connected", "hasMore": False, "items": rows}
+            second = asyncio.run(topic_search.search_topics("blg", ["douyin"], "7d", first["nextCursor"]))
+            self.assertEqual(send.await_args.kwargs["searchId"], "page_1")
+            self.assertEqual([r["url"] for r in second["items"]], [rows[1]["url"]])
+            self.assertIsNone(second["nextCursor"])
+            self.assertEqual(topic_search._douyin_search_id("bad&query"), "")
+            send.return_value = {"state": "unknown", "failure": "check_login", "code": 8}
+            result = asyncio.run(topic_search._search_provider("douyin", "blg", 1, True))
+            self.assertEqual(result.error_code, "CHECK_LOGIN_8")
+            self.assertTrue(sessions._has_saved_login("douyin"))
+
     def test_douyin_account_search_background_only(self) -> None:
         sessions = topic_search.TopicSearchBrowser()
         sessions._save_login("douyin", "edge1")
@@ -506,6 +699,9 @@ class TopicSearchTests(unittest.TestCase):
             for response, state in [
                 ({"state":"connected","items":[]}, "empty"),
                 ({"state":"unknown","failure":"empty_body"}, "error"),
+                ({"state":"unknown","failure":"redirect"}, "error"),
+                ({"state":"unknown","failure":"permission"}, "error"),
+                ({"state":"unknown","failure":"body_read","httpStatus":200}, "error"),
                 ({"state":"unknown","failure":"timeout"}, "timeout"),
                 ({"state":"unknown","failure":"extension_timeout"}, "timeout"),
                 ({"state":"verify","failure":"risk","httpStatus":200,"code":0}, "error"),
@@ -516,6 +712,9 @@ class TopicSearchTests(unittest.TestCase):
                 send.return_value = response
                 result = asyncio.run(topic_search._search_provider("douyin", "blg", 1, True))
                 self.assertEqual(result.state, state)
+                if response.get("failure") in {"redirect", "permission", "body_read"}:
+                    self.assertEqual(result.error_code, response["failure"].upper())
+                    self.assertTrue(sessions._has_saved_login("douyin"))
                 if response["state"] == "verify":
                     self.assertTrue(sessions._has_saved_login("douyin"))
                     self.assertEqual(result.error_code, {"risk":"RISK_0", "verification":"VERIFICATION",
@@ -662,6 +861,33 @@ class TopicSearchTests(unittest.TestCase):
         self.assertTrue(all(result is browser for result in results))
         start.assert_awaited_once()
         launch.assert_awaited_once_with(channel="msedge", headless=True)
+
+    def test_idle_browser_preserves_active_search_and_login(self) -> None:
+        async def check() -> None:
+            manager = topic_search.TopicSearchBrowser()
+            driver, browser, login = AsyncMock(), AsyncMock(), AsyncMock()
+            manager._playwright = driver
+            manager._browser = browser
+            manager._authenticated_contexts["test"] = login
+            with manager.anonymous_use():
+                with manager.anonymous_use():
+                    await manager._release_idle(0)
+                self.assertIsNone(manager._idle_task)
+                browser.close.assert_not_awaited()
+            pending = manager._idle_task
+            with manager.anonymous_use():
+                await asyncio.sleep(0)
+                self.assertTrue(pending.cancelled())
+            manager._idle_task.cancel()
+            await manager._release_idle(0)
+            browser.close.assert_awaited_once()
+            driver.stop.assert_not_awaited()
+            login.close.assert_not_awaited()
+            manager._authenticated_contexts.clear()
+            await manager._release_idle(0)
+            driver.stop.assert_awaited_once()
+
+        asyncio.run(check())
 
     def test_month_local_pages(self) -> None:
         rows = [{"id": str(i), "title": "topic", "url": f"https://example.org/{i}"} for i in range(705)]

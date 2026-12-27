@@ -3,20 +3,24 @@
 import hashlib
 import json
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 
 from services import history_archive, storage
+from services.news import tracking_rules
 from services.news.tieba import parse_forum_name
 from services.news.forums import COOLAPK_ROUTE
 from urllib.parse import urlsplit
 from services.news.url_utils import canonicalize_url
 
 TRACKED_TYPES = ("github", "civitai", "huggingface", "steam")
+MARK_READ_UNDO_SECONDS = 15
 NEWS_AGENT_PIPELINE_VERSION = "news-enrichment-v1"
 
 
@@ -71,16 +75,7 @@ def _github_activity_event_fingerprint(event: dict[str, object]) -> str:
 
 
 def _visible_item_predicate(alias: str = "i") -> str:
-    """新仓库摘要存在时，隐藏迁移前的按日动态卡片。"""
-    return f"""NOT (
-        {alias}.dedupe_key LIKE 'github-digest:%'
-        AND {alias}.dedupe_key <> 'github-digest:repository'
-        AND EXISTS (
-            SELECT 1 FROM news_items AS repository_digest
-            WHERE repository_digest.source_id = {alias}.source_id
-                AND repository_digest.dedupe_key = 'github-digest:repository'
-        )
-    )"""
+    return tracking_rules.visible_predicate(alias)
 
 
 def get_db_path() -> Path:
@@ -117,11 +112,13 @@ _AGENT_ALLOWED_SQL = """
                 AND julianday(COALESCE(original.first_seen_at,original.fetched_at))<=julianday(m.value))))
     )
 """
-_AGENT_STATUS_SQL = f"""
-    (SELECT CASE WHEN t.status IN ('pending','waiting_model','retry')
+_AGENT_VISIBLE_STATUS_SQL = f"""CASE WHEN t.status IN ('pending','waiting_model','retry')
         AND NOT {_AGENT_ALLOWED_SQL} THEN NULL ELSE t.status END
-     FROM news_agent_tasks t WHERE t.target_id = i.id
-     ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1)
+"""
+_LATEST_AGENT_SQL = """FROM news_agent_tasks t WHERE t.target_id = i.id
+     ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1"""
+_AGENT_STATUS_SQL = f"""
+    (SELECT {_AGENT_VISIBLE_STATUS_SQL} {_LATEST_AGENT_SQL})
 """
 
 
@@ -193,6 +190,9 @@ def init_db() -> None:
                 fetched_at TEXT NOT NULL,
                 first_seen_at TEXT,
                 is_historical INTEGER NOT NULL DEFAULT 0,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                reading_progress REAL NOT NULL DEFAULT 0,
+                last_read_at TEXT,
                 UNIQUE(source_id, dedupe_key)
             );
             CREATE TABLE IF NOT EXISTS news_item_translations (
@@ -202,6 +202,15 @@ def init_db() -> None:
                 model TEXT NOT NULL,
                 translated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS news_read_batches (
+                token TEXT PRIMARY KEY,
+                expires_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS news_read_batch_items (
+                item_id TEXT PRIMARY KEY REFERENCES news_items(id) ON DELETE CASCADE,
+                token TEXT NOT NULL REFERENCES news_read_batches(token) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_read_batch_items ON news_read_batch_items(token);
             CREATE TABLE IF NOT EXISTS civitai_subscriptions (
                 source_id TEXT PRIMARY KEY REFERENCES news_sources(id) ON DELETE CASCADE,
                 model_id INTEGER NOT NULL UNIQUE,
@@ -295,8 +304,11 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_news_items_published
                 ON news_items(published_at DESC, fetched_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_news_items_source
-                ON news_items(source_id, published_at DESC, fetched_at DESC);
+            -- 单源列表的排序也要把缺失的发布时间回退到抓取时间，并按编号打破并列。
+            CREATE INDEX IF NOT EXISTS idx_news_source_feed
+                ON news_items(source_id, COALESCE(published_at, fetched_at) DESC, fetched_at DESC, id);
+            DROP INDEX IF EXISTS idx_news_items_source;
+            CREATE INDEX IF NOT EXISTS idx_news_items_url ON news_items(url) WHERE url IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_news_sources_active
                 ON news_sources(is_active, last_checked_at);
             CREATE INDEX IF NOT EXISTS idx_github_activity_events_day
@@ -305,8 +317,10 @@ def init_db() -> None:
                 ON github_repository_digest_events(source_id, summarized_at);
             CREATE INDEX IF NOT EXISTS idx_news_agent_tasks_ready
                 ON news_agent_tasks(status, next_attempt_at, created_at);
-            CREATE INDEX IF NOT EXISTS idx_news_agent_tasks_target
-                ON news_agent_tasks(task_type, target_id, created_at DESC);
+            -- 列表、推荐和历史按条目查最近状态，不限定任务类型。
+            CREATE INDEX IF NOT EXISTS idx_news_agent_target_recent
+                ON news_agent_tasks(target_id, created_at DESC);
+            DROP INDEX IF EXISTS idx_news_agent_tasks_target;
             CREATE TABLE IF NOT EXISTS interest_import_batches (
                 id TEXT PRIMARY KEY,
                 browser TEXT NOT NULL,
@@ -338,6 +352,8 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_interest_events_time
                 ON interest_events(occurred_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_interest_subscription_source
+                ON interest_events(source_id) WHERE event_type = 'subscription_added';
             CREATE INDEX IF NOT EXISTS idx_interest_events_item
                 ON interest_events(news_item_id, occurred_at DESC);
             CREATE INDEX IF NOT EXISTS idx_interest_events_url
@@ -398,6 +414,13 @@ def init_db() -> None:
             connection.execute(
                 "ALTER TABLE news_sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'rss'"
             )
+        # 暂停刷新保留订阅和历史，不能使用旧版中代表已退订的 is_active。
+        if "refresh_paused" not in columns:
+            connection.execute("ALTER TABLE news_sources ADD COLUMN refresh_paused INTEGER NOT NULL DEFAULT 0")
+        if "refresh_minutes" not in columns:
+            connection.execute("ALTER TABLE news_sources ADD COLUMN refresh_minutes INTEGER NOT NULL DEFAULT 0")
+        if "retry_after_minutes" not in columns:
+            connection.execute("ALTER TABLE news_sources ADD COLUMN retry_after_minutes INTEGER NOT NULL DEFAULT 0")
         if "feed_url" not in columns:
             connection.execute("ALTER TABLE news_sources ADD COLUMN feed_url TEXT")
         if "icon_url" not in columns:
@@ -424,6 +447,7 @@ def init_db() -> None:
                 AND status IN ('pending', 'waiting_model', 'processing', 'retry', 'failed')
             """
         )
+        tracking_rules.initialize(connection)
         item_columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(news_items)").fetchall()
@@ -432,6 +456,7 @@ def init_db() -> None:
             connection.execute("ALTER TABLE news_items ADD COLUMN image_url TEXT")
         if "image_asset" not in item_columns:
             connection.execute("ALTER TABLE news_items ADD COLUMN image_asset TEXT")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_news_image_asset ON news_items(image_asset) WHERE image_asset IS NOT NULL")
         if "canonical_url" not in item_columns:
             connection.execute("ALTER TABLE news_items ADD COLUMN canonical_url TEXT")
         if "first_seen_at" not in item_columns:
@@ -440,6 +465,52 @@ def init_db() -> None:
             connection.execute(
                 "ALTER TABLE news_items ADD COLUMN is_historical INTEGER NOT NULL DEFAULT 0"
             )
+        if "is_read" not in item_columns:
+            connection.execute("ALTER TABLE news_items ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0")
+            # 只回填已有的有效阅读，选中、喜欢和批量标记都不产生浏览记录。
+            connection.execute("""
+                UPDATE news_items SET is_read = 1 WHERE id IN (
+                    SELECT news_item_id FROM interest_events
+                    WHERE news_item_id IS NOT NULL
+                        AND event_type IN ('reader_read', 'reader_deep_read', 'open_original')
+                )
+            """)
+        if "reading_progress" not in item_columns:
+            connection.execute("ALTER TABLE news_items ADD COLUMN reading_progress REAL NOT NULL DEFAULT 0")
+        if "last_read_at" not in item_columns:
+            connection.execute("ALTER TABLE news_items ADD COLUMN last_read_at TEXT")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_news_resume ON news_items(last_read_at DESC)
+            WHERE last_read_at IS NOT NULL
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_news_unread ON news_items(source_id, dedupe_key)
+            WHERE is_read = 0
+        """)
+        # 排序表达式与列表一致，发布时间缺失时仍可直接按索引分页。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_news_feed ON news_items(
+                COALESCE(published_at, fetched_at) DESC, fetched_at DESC, id
+            ) WHERE tracking_hidden = 0
+        """)
+        # 来源计数和可见性判断无需读取含正文的数据页。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_news_counts ON news_items(
+                source_id, tracking_hidden, is_read, dedupe_key, id
+            )
+        """)
+        connection.execute("DELETE FROM news_read_batches WHERE expires_at <= ?", (time.time(),))
+        # 旧版触发器只同步已读状态。有效阅读还要脱离撤销范围，保留实际的阅读进度。
+        connection.execute("DROP TRIGGER IF EXISTS news_record_read")
+        connection.execute("""
+            CREATE TRIGGER news_record_read AFTER INSERT ON interest_events
+            WHEN NEW.news_item_id IS NOT NULL
+                AND NEW.event_type IN ('reader_read', 'reader_deep_read', 'open_original')
+            BEGIN
+                UPDATE news_items SET is_read = 1 WHERE id = NEW.news_item_id AND is_read = 0;
+                DELETE FROM news_read_batch_items WHERE item_id = NEW.news_item_id;
+            END
+        """)
         civitai_subscription_columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(civitai_subscriptions)").fetchall()
@@ -500,22 +571,18 @@ def init_db() -> None:
                     "UPDATE news_sources SET source_type = 'tieba', title = ? WHERE id = ?",
                     (forum_name, source["id"]),
                 )
-        # 把已有订阅作为低权重正向信号纳入首次兴趣分析。
+        # 仅补齐没有订阅记录的旧来源，包含早期没有去重键的记录。
         sources = connection.execute(
-            "SELECT id, url, title, created_at FROM news_sources"
+            """
+            SELECT s.id, s.url, s.title, s.created_at FROM news_sources AS s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM interest_events AS e
+                WHERE e.source_id = s.id AND e.event_type = 'subscription_added'
+            )
+            """
         ).fetchall()
         for source in sources:
             dedupe_key = f"migration:subscription:{source['id']}"
-            existing_subscription_event = connection.execute(
-                """
-                SELECT 1 FROM interest_events
-                WHERE source_id = ? AND event_type = 'subscription_added'
-                LIMIT 1
-                """,
-                (source["id"],),
-            ).fetchone()
-            if existing_subscription_event:
-                continue
             connection.execute(
                 """
                 INSERT OR IGNORE INTO interest_events (
@@ -553,7 +620,7 @@ def init_db() -> None:
                 WHERE s.source_type IN ('github', 'civitai', 'huggingface', 'steam')
                     AND i.dedupe_key NOT LIKE 'github-digest:%'
                 """
-            ).fetchall()
+            )
             baseline_at = "1970-01-01T00:00:00Z"
             for item in existing_items:
                 content_hash = news_agent_content_hash(
@@ -740,6 +807,7 @@ def save_github_activity_batch(
                 [(source_id, kind, url, context, since_at, cursor_at)
                  for kind, url, context in pending],
             )
+        tracking_rules.after_activity(connection, source_id)
     return inserted
 
 
@@ -748,7 +816,7 @@ def next_github_backfill(now: int) -> dict[str, object] | None:
         row = connection.execute(
             """SELECT b.*, s.url AS source_url, s.created_at AS subscribed_at
                FROM github_backfill b JOIN news_sources s ON s.id = b.source_id
-               WHERE s.is_active = 1 AND s.is_deleted = 0 AND b.retry_at <= ?
+               WHERE s.is_active = 1 AND s.is_deleted = 0 AND s.refresh_paused = 0 AND b.retry_at <= ?
                  AND NOT EXISTS (SELECT 1 FROM github_backfill_limit WHERE retry_at > ?)
                ORDER BY b.kind IN ('timeline', 'reviews'), b.id LIMIT 1""", (now, now),
         ).fetchone()
@@ -1045,7 +1113,7 @@ def list_github_activity_changed_days(
 
 
 def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
-    """为已采集的 GitHub Release 和 Civitai 版本建立幂等处理任务。"""
+    """逐条检查已采集的动态，避免一次性把所有历史正文加载到内存。"""
     if not source_ids:
         return 0
     placeholders = ",".join("?" for _ in source_ids)
@@ -1064,7 +1132,7 @@ def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
                 AND i.dedupe_key NOT LIKE 'github-digest:%'
             """,
             tuple(source_ids),
-        ).fetchall()
+        )
         for item in items:
             source_type = str(item["source_type"])
             title = str(item["title"])
@@ -1073,7 +1141,7 @@ def enqueue_news_agent_item_tasks(source_ids: list[str]) -> int:
             content_hash = news_agent_content_hash(source_type, title, content, url)
             task_key = f"item:{item['id']}:{content_hash}:{NEWS_AGENT_PIPELINE_VERSION}"
             existing = connection.execute(
-                "SELECT id, status FROM news_agent_tasks WHERE task_key = ?", (task_key,)
+                "SELECT 1 FROM news_agent_tasks WHERE task_key = ?", (task_key,)
             ).fetchone()
             if existing:
                 continue
@@ -1265,6 +1333,14 @@ def enqueue_github_repository_digest_task(
         title = f"{repository_name} · 仓库动态"
         url = repository_url.rstrip("/") + "/activity"
         if digest:
+            # 同一仓库复用一张卡片。只有出现更新的动态时才重置，重试或补历史不打断续读。
+            connection.execute(
+                """
+                UPDATE news_items SET is_read = 0, reading_progress = 0, last_read_at = NULL
+                WHERE id = ? AND julianday(published_at) < julianday(?)
+                """,
+                (item_id, latest_event_at),
+            )
             connection.execute(
                 """
                 UPDATE news_items
@@ -1747,7 +1823,7 @@ def delete_source_subscription(source_id: str) -> None:
     """从订阅列表移除来源并停止采集，保留来源记录和历史文章。"""
     with connect() as connection:
         connection.execute(
-            "UPDATE news_sources SET is_active = 0, is_deleted = 1 WHERE id = ?",
+            "UPDATE news_sources SET is_active = 0, is_deleted = 1, retry_after_minutes = 0 WHERE id = ?",
             (source_id,),
         )
 
@@ -1806,35 +1882,42 @@ def count_items() -> int:
     return int(row[0]) if row else 0
 
 
-def list_due_source_ids(cutoff: str, daily_cutoff: str | None = None) -> list[str]:
-    """读取到达轮询时间的启用源；GitHub 和 Civitai 可使用独立的每日截止时间。"""
+def update_source_schedule(ids: list[str], paused: bool | None, minutes: int | None) -> int:
+    """整批校验再保存。零分钟表示恢复平台默认频率。"""
+    unique = list(dict.fromkeys(ids))
+    placeholders = ",".join("?" for _ in unique)
     with connect() as connection:
-        if daily_cutoff is None:
-            rows = connection.execute(
-                """
-                SELECT id FROM news_sources
-                WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor'
-                    AND (last_checked_at IS NULL OR last_checked_at <= ?)
-                ORDER BY created_at
-                """,
-                (cutoff,),
-            ).fetchall()
-        else:
-            rows = connection.execute(
-                """
-                SELECT id FROM news_sources
-                WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor'
-                    AND (
-                        (source_type IN ('github', 'civitai', 'huggingface', 'steam')
-                            AND (last_checked_at IS NULL OR last_checked_at <= ?))
-                        OR
-                        (source_type NOT IN ('github', 'civitai', 'huggingface', 'steam')
-                            AND (last_checked_at IS NULL OR last_checked_at <= ?))
-                    )
-                ORDER BY created_at
-                """,
-                (daily_cutoff, cutoff),
-            ).fetchall()
+        connection.execute("BEGIN IMMEDIATE")
+        count = connection.execute(f"""
+            UPDATE news_sources
+            SET refresh_paused = COALESCE(?, refresh_paused), refresh_minutes = COALESCE(?, refresh_minutes),
+                retry_after_minutes = CASE WHEN ? THEN 0 ELSE retry_after_minutes END
+            WHERE id IN ({placeholders}) AND is_deleted = 0 AND is_active = 1 AND source_type <> 'web_monitor'
+        """, (paused, minutes, paused, *unique)).rowcount
+        if count != len(unique):
+            raise ValueError("选择中有不可用的订阅源，请刷新列表后重试。")
+    return count
+
+
+def list_due_source_ids(cutoff: str, daily_cutoff: str | None = None, now: str | None = None) -> list[str]:
+    """重试和正常刷新从最近一次检查起算，取较早者。关闭期间错过的检查只执行一次。"""
+    with connect() as connection:
+        rows = connection.execute("""
+            SELECT id FROM news_sources
+            WHERE is_active = 1 AND is_deleted = 0 AND source_type <> 'web_monitor' AND refresh_paused = 0
+              AND (last_checked_at IS NULL OR (
+                    retry_after_minutes > 0 AND
+                    CAST(strftime('%s', last_checked_at) AS INTEGER) + retry_after_minutes * 60
+                      <= CAST(strftime('%s', :now) AS INTEGER)
+                ) OR CASE
+                WHEN refresh_minutes > 0 THEN
+                    CAST(strftime('%s', last_checked_at) AS INTEGER) + refresh_minutes * 60
+                      <= CAST(strftime('%s', :now) AS INTEGER)
+                WHEN source_type IN ('github', 'civitai', 'huggingface', 'steam') THEN last_checked_at <= :daily
+                ELSE last_checked_at <= :regular
+              END)
+            ORDER BY created_at
+        """, {"now": now or "now", "daily": daily_cutoff or cutoff, "regular": cutoff}).fetchall()
     return [str(row["id"]) for row in rows]
 
 
@@ -1849,6 +1932,7 @@ def complete_fetch(
     historical_dedupe_keys: set[str] | None = None,
     civitai_history_loaded: bool = False,
     github_history_loaded: bool = False,
+    awaiting_activity: bool = False,
 ) -> int:
     """写入成功抓取的条目和 HTTP 缓存信息，返回新增条目数。"""
     inserted = 0
@@ -1860,10 +1944,13 @@ def complete_fetch(
             UPDATE news_sources
             SET title = COALESCE(NULLIF(?, ''), title),
                 etag = ?, last_modified = ?, last_checked_at = ?,
-                last_success_at = ?, last_error = NULL
+                retry_after_minutes = CASE WHEN ? THEN retry_after_minutes ELSE 0 END,
+                last_success_at = CASE WHEN ? THEN last_success_at ELSE ? END,
+                last_error = CASE WHEN ? THEN last_error ELSE NULL END
             WHERE id = ?
             """,
-            (title, etag, last_modified, timestamp, timestamp, source_id),
+            (title, etag, last_modified, timestamp, awaiting_activity, awaiting_activity, timestamp,
+             awaiting_activity, source_id),
         )
         for entry in entries:
             existing = connection.execute(
@@ -1944,6 +2031,7 @@ def complete_fetch(
                 "UPDATE news_sources SET initial_history_loaded = 1 WHERE id = ?",
                 (source_id,),
             )
+        tracking_rules.after_fetch(connection, source_id, timestamp)
     return inserted
 
 
@@ -1968,7 +2056,7 @@ def list_pending_github_translations(source_id: str, limit: int = 10) -> list[di
                         LIMIT 1
                     )
                 )
-            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC
+            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC, i.id
             LIMIT ?
             """,
             (source_id, limit),
@@ -2008,18 +2096,23 @@ def complete_unchanged(
     etag: str | None,
     last_modified: str | None,
     timestamp: str,
+    awaiting_activity: bool = False,
 ) -> None:
-    """记录 304 未变化响应。"""
+    """记录检查结果，仓库动态未完成时先保留上次成功时间和错误。"""
     with connect() as connection:
         connection.execute(
             """
             UPDATE news_sources
             SET etag = COALESCE(?, etag),
                 last_modified = COALESCE(?, last_modified),
-                last_checked_at = ?, last_success_at = ?, last_error = NULL
+                last_checked_at = ?,
+                retry_after_minutes = CASE WHEN ? THEN retry_after_minutes ELSE 0 END,
+                last_success_at = CASE WHEN ? THEN last_success_at ELSE ? END,
+                last_error = CASE WHEN ? THEN last_error ELSE NULL END
             WHERE id = ?
             """,
-            (etag, last_modified, timestamp, timestamp, source_id),
+            (etag, last_modified, timestamp, awaiting_activity, awaiting_activity, timestamp,
+             awaiting_activity, source_id),
         )
 
 
@@ -2029,12 +2122,20 @@ def set_steam_forum_title(source_id: str, title: str) -> None:
                            (title[:180], source_id))
 
 
-def record_failure(source_id: str, timestamp: str, message: str) -> None:
-    """记录本次采集失败，同时保留上次成功条目。"""
+def record_failure(source_id: str, timestamp: str, message: str, *, transient: bool = False) -> None:
+    """动态追踪遇到临时断连时逐次延长等待，第三次重试仍失败就恢复正常周期。"""
     with connect() as connection:
         connection.execute(
-            "UPDATE news_sources SET last_checked_at = ?, last_error = ? WHERE id = ?",
-            (timestamp, message[:1000], source_id),
+            """
+            UPDATE news_sources SET last_checked_at = ?, last_error = ?,
+                retry_after_minutes = CASE
+                    WHEN ? AND is_active = 1 AND is_deleted = 0 AND refresh_paused = 0
+                         AND source_type IN ('github', 'civitai', 'huggingface', 'steam')
+                    THEN CASE retry_after_minutes WHEN 0 THEN 5 WHEN 5 THEN 30 WHEN 30 THEN 120 ELSE 0 END
+                    ELSE 0 END
+            WHERE id = ?
+            """,
+            (timestamp, message[:1000], transient, source_id),
         )
 
 
@@ -2110,6 +2211,197 @@ def daily_candidates(day: str) -> list[dict[str, object]]:
                   key=lambda item: str(item["fetched_at"]), reverse=True)
 
 
+@dataclass(frozen=True)
+class ItemFilter:
+    """阅读器搜索只查本地条目和已有译文，日期采用阅读器显示的本地日期。"""
+
+    query: str = ""
+    date_from: date | None = None
+    date_to: date | None = None
+
+    def sql(self) -> tuple[str, list[object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        day = "date(COALESCE(NULLIF(i.published_at, ''), i.fetched_at), 'localtime')"
+        if self.date_from:
+            clauses.append(f"{day} >= ?")
+            params.append(self.date_from.isoformat())
+        if self.date_to:
+            clauses.append(f"{day} <= ?")
+            params.append(self.date_to.isoformat())
+        for term in dict.fromkeys(self.query.split()):
+            # 允许不同词命中不同字段，保留用户输入的百分号和下划线。
+            escaped = term.replace("^", "^^").replace("%", "^%").replace("_", "^_")
+            clauses.append("""(
+                i.title LIKE ? ESCAPE '^' OR s.title LIKE ? ESCAPE '^' OR i.author LIKE ? ESCAPE '^'
+                OR i.content LIKE ? ESCAPE '^' OR EXISTS (
+                    SELECT 1 FROM news_item_translations tx WHERE tx.item_id = i.id
+                    AND (tx.translated_title LIKE ? ESCAPE '^' OR tx.translated_content LIKE ? ESCAPE '^')
+                )
+            )""")
+            params.extend([f"%{escaped}%"] * 6)
+        return "".join(f" AND {clause}" for clause in clauses), params
+
+
+@dataclass
+class _ItemScope:
+    where: str
+    params: list[object]
+    needs_text: bool
+
+
+def _item_scope(
+    connection: sqlite3.Connection,
+    source_id: str | None,
+    source_types: list[str] | None,
+    monitor_scope: str | None,
+    *,
+    recommendation_fallback: bool = False,
+    include_monitors: bool = False,
+    filters: ItemFilter = ItemFilter(),
+) -> _ItemScope:
+    """列表、未读计数和批量标记共用可见范围。普通资讯默认不含网页监控。"""
+    conditions: list[str] = [_visible_item_predicate()]
+    if recommendation_fallback:
+        conditions.append(f"{_ITEM_FEEDBACK_SQL} IS NOT 'not_interested'")
+    params: list[object] = []
+    if monitor_scope in ("current", "stopped"):
+        conditions.append("s.source_type = 'web_monitor' AND s.is_deleted = ?")
+        params.append(int(monitor_scope == "stopped"))
+    elif not include_monitors and not source_id and not source_types:
+        conditions.append("s.source_type <> 'web_monitor'")
+    if source_id:
+        conditions.append("i.source_id = ?")
+        params.append(source_id)
+    if source_types:
+        placeholders = ", ".join("?" for _ in source_types)
+        conditions.append(f"s.source_type IN ({placeholders})")
+        params.extend(source_types)
+    blocks = connection.execute("SELECT kind,value,action FROM interest_preferences WHERE action='block'").fetchall()
+    # 只屏蔽来源时可在索引内判断，避免逐条从数据库读取正文。
+    if any(row["kind"] == "source" for row in blocks):
+        conditions.append("""i.source_id NOT IN (
+            SELECT value FROM interest_preferences WHERE kind='source' AND action='block'
+        )""")
+    content_blocks = [dict(row) for row in blocks if row["kind"] in ("author", "topic")]
+    if content_blocks:
+        from .personalization import block_filter
+        connection.create_function("news_allowed", 4, block_filter(content_blocks), deterministic=True)
+        if any(row["kind"] == "topic" for row in content_blocks):
+            conditions.append("news_allowed(i.source_id,i.author,i.title,i.content)")
+        else:
+            conditions.append("(i.author IS NULL OR news_allowed(i.source_id,i.author,NULL,NULL))")
+    filter_sql, filter_params = filters.sql()
+    return _ItemScope(
+        "WHERE " + " AND ".join(conditions) + filter_sql, params + filter_params,
+        bool(content_blocks or filters.query.strip()),
+    )
+
+
+def source_overview() -> tuple[list[dict[str, object]], int, int]:
+    """一次统计侧栏的可见条目和未读数，已移除来源仅保留在历史总数中。"""
+    with connect() as connection:
+        connection.execute("BEGIN")
+        scope = _item_scope(connection, None, None, None, include_monitors=True)
+        # 统计所有来源且需要读作者或正文时，按来源索引逐条回表会反复读取同一数据页。
+        scan = "NOT INDEXED" if scope.needs_text else ""
+        rows = connection.execute(f"""
+            WITH counts AS (
+                SELECT i.source_id, COUNT(*) AS item_count,
+                       COUNT(*) FILTER (WHERE i.is_read = 0) AS unread_count
+                FROM news_items AS i {scan}
+                {scope.where}
+                GROUP BY i.source_id
+            )
+            SELECT s.*, COALESCE(c.item_count, 0) AS item_count, COALESCE(c.unread_count, 0) AS unread_count
+            FROM news_sources AS s LEFT JOIN counts AS c ON c.source_id = s.id
+            ORDER BY s.is_active DESC, s.created_at DESC, s.id
+        """, scope.params).fetchall()
+    sources = []
+    total = unread = 0
+    for row in rows:
+        if not row["is_deleted"]:
+            sources.append(dict(row))
+        if row["source_type"] != "web_monitor":
+            total += row["item_count"]
+            unread += row["unread_count"]
+    return sources, total, unread
+
+
+def unread_counts() -> tuple[dict[str, int], int]:
+    """按来源统计可见未读条目。总数保留已移除来源，但排除网页监控。"""
+    with connect() as connection:
+        scope = _item_scope(connection, None, None, None, include_monitors=True)
+        rows = connection.execute(f"""
+            SELECT i.source_id, s.source_type, COUNT(*) AS unread
+            FROM news_items AS i JOIN news_sources AS s ON s.id = i.source_id
+            {scope.where} AND i.is_read = 0 GROUP BY i.source_id
+        """, scope.params).fetchall()
+    return (
+        {row["source_id"]: row["unread"] for row in rows},
+        sum(row["unread"] for row in rows if row["source_type"] != "web_monitor"),
+    )
+
+
+def mark_items_read(
+    source_id: str | None, source_types: list[str] | None, monitor_scope: str | None,
+    filters: ItemFilter = ItemFilter(),
+) -> tuple[int, str | None]:
+    """只标记当前范围的未读项，不伪造阅读行为或覆盖滚动位置。"""
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM news_read_batches WHERE expires_at <= ?", (time.time(),))
+        scope = _item_scope(connection, source_id, source_types, monitor_scope, filters=filters)
+        token = uuid.uuid4().hex
+        connection.execute("INSERT INTO news_read_batches(token, expires_at) VALUES (?, 0)", (token,))
+        count = connection.execute(f"""
+            INSERT OR REPLACE INTO news_read_batch_items (item_id, token)
+            SELECT i.id, ? FROM news_items AS i JOIN news_sources AS s ON s.id = i.source_id
+            {scope.where} AND i.is_read = 0
+        """, (token, *scope.params)).rowcount
+        if not count:
+            connection.execute("DELETE FROM news_read_batches WHERE token = ?", (token,))
+            return 0, None
+        connection.execute("""
+            UPDATE news_items SET is_read = 1 WHERE id IN (
+                SELECT item_id FROM news_read_batch_items WHERE token = ?
+            )
+        """, (token,))
+        connection.execute(
+            "UPDATE news_read_batches SET expires_at = ? WHERE token = ?",
+            (time.time() + MARK_READ_UNDO_SECONDS, token),
+        )
+        return count, token
+
+
+def undo_mark_read(token: str) -> int | None:
+    """一次性撤销本次批量操作，期间真实阅读、已删除或收到新动态的条目不回滚。"""
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM news_read_batches WHERE expires_at <= ?", (time.time(),))
+        if not connection.execute("SELECT 1 FROM news_read_batches WHERE token = ?", (token,)).fetchone():
+            return None
+        count = connection.execute("""
+            UPDATE news_items SET is_read = 0 WHERE is_read = 1 AND id IN (
+                SELECT item_id FROM news_read_batch_items WHERE token = ?
+            )
+        """, (token,)).rowcount
+        connection.execute("DELETE FROM news_read_batches WHERE token = ?", (token,))
+        return count
+
+
+def save_reading_progress(item_id: str, progress: float, mark_read: bool) -> bool | None:
+    """滚动位置可以回退，延迟到达的进度更新不能把已读改回未读。"""
+    with connect() as connection:
+        row = connection.execute("""
+            UPDATE news_items
+            SET reading_progress = ?, last_read_at = ?, is_read = MAX(is_read, ?)
+            WHERE id = ? RETURNING is_read
+        """, (progress, datetime.now(timezone.utc).isoformat(), int(mark_read), item_id)).fetchone()
+        connection.execute("DELETE FROM news_read_batch_items WHERE item_id = ?", (item_id,))
+        return bool(row["is_read"]) if row else None
+
+
 def list_items(
     source_id: str | None,
     limit: int,
@@ -2119,38 +2411,109 @@ def list_items(
     recommendation_fallback: bool = False,
     monitor_scope: str | None = None,
 ) -> tuple[list[dict[str, object]], int]:
-    """分页读取条目，可选按来源 ID 或来源类型筛选。"""
-    conditions: list[str] = [_visible_item_predicate()]
-    if recommendation_fallback:
-        conditions.append(f"{_ITEM_FEEDBACK_SQL} IS NOT 'not_interested'")
-    params: list[object] = []
-    if monitor_scope in ("current", "stopped"):
-        conditions.append("s.source_type = 'web_monitor' AND s.is_deleted = ?")
-        params.append(int(monitor_scope == "stopped"))
-    if source_id:
-        conditions.append("i.source_id = ?")
-        params.append(source_id)
-    if source_types:
-        placeholders = ", ".join("?" for _ in source_types)
-        conditions.append(f"s.source_type IN ({placeholders})")
-        params.extend(source_types)
+    """内部调用保留未指定来源时可读取所有类型的行为。"""
+    rows, total, _ = list_item_page(
+        source_id, limit, offset, source_types, recommendation_fallback=recommendation_fallback,
+        monitor_scope=monitor_scope, include_monitors=True,
+    )
+    return rows, total
+
+
+_SHELF_CONTENT = "trim(i.content, ' ' || char(9) || char(10) || char(13) || char(12288)) <> ''"
+
+
+def shelf_content_urls(urls: list[str]) -> set[str]:
+    """分批匹配清单中的原始链接，只检查当前可阅读的非监控正文。"""
+    matches: set[str] = set()
     with connect() as connection:
-        blocks = connection.execute("SELECT kind,value,action FROM interest_preferences WHERE action='block'").fetchall()
-        if blocks:
-            from .personalization import block_filter
-            connection.create_function("news_allowed", 4, block_filter([dict(row) for row in blocks]), deterministic=True)
-            conditions.append("news_allowed(i.source_id,i.author,i.title,i.content)")
-        where_sql = "WHERE " + " AND ".join(conditions)
-        total = int(
-            connection.execute(
-                f"""
-                SELECT COUNT(*) FROM news_items AS i
-                JOIN news_sources AS s ON s.id = i.source_id
-                {where_sql}
-                """,
-                tuple(params),
-            ).fetchone()[0]
+        scope = _item_scope(connection, None, None, None)
+        for start in range(0, len(urls), 500):
+            chunk = urls[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = connection.execute(f"""
+                SELECT DISTINCT i.url FROM news_items i JOIN news_sources s ON s.id = i.source_id
+                {scope.where} AND i.url IN ({marks}) AND {_SHELF_CONTENT}
+            """, (*scope.params, *chunk))
+            matches.update(row["url"] for row in rows)
+    return matches
+
+
+def item_processing_updates(ids: list[str]) -> list[dict[str, object]]:
+    """只查当前可见且指定的条目。普通文章不回传原文，仓库摘要完成时正文也会更新。"""
+    if not ids:
+        return []
+    with connect() as connection:
+        connection.execute("BEGIN")
+        scope = _item_scope(connection, None, None, None, include_monitors=True)
+        placeholders = ", ".join("?" for _ in ids)
+        rows = connection.execute(f"""
+            SELECT i.id, {_AGENT_VISIBLE_STATUS_SQL} AS agent_status,
+                   CASE WHEN t.status = 'completed' THEN t.result_json END AS agent_result_json,
+                   tx.translated_title, tx.translated_content,
+                   CASE WHEN t.status = 'completed' AND i.dedupe_key LIKE 'github-digest:%'
+                        THEN i.content END AS content,
+                   CASE WHEN t.status = 'completed' AND i.dedupe_key LIKE 'github-digest:%'
+                        THEN i.fetched_at END AS fetched_at
+            FROM news_items AS i
+            LEFT JOIN news_agent_tasks AS t ON t.rowid = (SELECT t.rowid {_LATEST_AGENT_SQL})
+            LEFT JOIN news_item_translations AS tx ON t.status = 'completed' AND tx.item_id = i.id
+            {scope.where} AND i.id IN ({placeholders})
+        """, (*scope.params, *ids)).fetchall()
+    return _add_agent_results(rows)
+
+
+def list_item_page(
+    source_id: str | None,
+    limit: int,
+    offset: int,
+    source_types: list[str] | None = None,
+    *,
+    recommendation_fallback: bool = False,
+    monitor_scope: str | None = None,
+    include_monitors: bool = False,
+    unread_only: bool = False,
+    read_only: bool = False,
+    resume: bool = False,
+    filters: ItemFilter = ItemFilter(),
+    shelf_url: str | None = None,
+    item_id: str | None = None,
+) -> tuple[list[dict[str, object]], int, int]:
+    """先筛选再分页，返回条目、筛选后总数和未读数。"""
+    with connect() as connection:
+        connection.execute("BEGIN")
+        scope = _item_scope(
+            connection, source_id, source_types, monitor_scope,
+            recommendation_fallback=recommendation_fallback, include_monitors=include_monitors,
+            filters=filters,
         )
+        where_sql, params = scope.where, scope.params
+        order_sql = "COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC, i.id"
+        if resume:
+            where_sql += " AND i.last_read_at IS NOT NULL"
+            order_sql = "i.last_read_at DESC"
+        if unread_only:
+            where_sql += " AND i.is_read = 0"
+        if read_only:
+            where_sql += " AND i.is_read = 1"
+        if item_id is not None:
+            where_sql += " AND i.id = ?"
+            params.append(item_id)
+        if shelf_url is not None:
+            where_sql += f" AND i.url = ? AND {_SHELF_CONTENT}"
+            params.append(shelf_url)
+        # 普通列表从少量来源逐个计数，可直接使用覆盖索引。精确查找仍让 SQLite 先定位目标文章。
+        count_from = "news_items AS i JOIN news_sources AS s ON s.id = i.source_id"
+        plain_count = not (resume or item_id is not None or shelf_url is not None
+                           or filters.date_from or filters.date_to or recommendation_fallback)
+        if plain_count and not scope.needs_text:
+            count_from = "news_sources AS s CROSS JOIN news_items AS i ON i.source_id = s.id"
+        elif plain_count and not (source_id or source_types or monitor_scope or unread_only or read_only):
+            count_from = "news_items AS i NOT INDEXED JOIN news_sources AS s ON s.id = i.source_id"
+        total, unread = connection.execute(f"""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE i.is_read = 0)
+            FROM {count_from}
+            {where_sql}
+        """, params).fetchone()
         rows = connection.execute(
             f"""
             SELECT i.*, s.source_type, s.title AS source_title, s.icon_asset AS source_icon_asset,
@@ -2177,12 +2540,12 @@ def list_items(
             JOIN news_sources AS s ON s.id = i.source_id
             LEFT JOIN news_item_translations AS t ON t.item_id = i.id
             {where_sql}
-            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),
         ).fetchall()
-    return _add_agent_results(rows), total
+    return _add_agent_results(rows), total, unread
 
 
 def search_items(
@@ -2220,7 +2583,7 @@ def search_items(
             JOIN news_sources AS s ON s.id = i.source_id
             LEFT JOIN news_item_translations AS t ON t.item_id = i.id
             {where_sql}
-            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC
+            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC, i.id
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),
@@ -2231,6 +2594,7 @@ def search_items(
 def list_recommendation_candidates(
     source_id: str | None = None,
     source_types: list[str] | None = None,
+    filters: ItemFilter = ItemFilter(),
 ) -> list[dict[str, object]]:
     """读取启用订阅源的资讯，供本地推荐排序使用。"""
     params: list[object] = ["web_monitor", *TRACKED_TYPES]
@@ -2243,6 +2607,9 @@ def list_recommendation_candidates(
         placeholders = ", ".join("?" for _ in source_types)
         where_sql += f" AND s.source_type IN ({placeholders})"
         params.extend(source_types)
+    filter_sql, filter_params = filters.sql()
+    where_sql += filter_sql
+    params.extend(filter_params)
     with connect() as connection:
         rows = connection.execute(
             f"""
@@ -2270,7 +2637,7 @@ def list_recommendation_candidates(
             JOIN news_sources AS s ON s.id = i.source_id
             LEFT JOIN news_item_translations AS t ON t.item_id = i.id
             {where_sql}
-            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC
+            ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.fetched_at DESC, i.id
             """,
             tuple(params),
         ).fetchall()

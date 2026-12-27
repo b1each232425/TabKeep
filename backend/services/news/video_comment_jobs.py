@@ -1,6 +1,7 @@
 """话题搜索评论的短期内存任务管理。"""
 
 import asyncio
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -66,6 +67,7 @@ class VideoCommentJobManager:
 
     def __init__(self) -> None:
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._pending_pages: dict[str, dict[str, Any]] = {}
         self._running: dict[str, asyncio.Task[None]] = {}
         self._expired_ids: dict[str, float] = {}
         self._provider_semaphores: dict[str, asyncio.Semaphore] = {}
@@ -74,13 +76,8 @@ class VideoCommentJobManager:
         self._janitor: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
 
-    async def create(
-        self,
-        items: list[VideoItem],
-        collector: CommentCollector,
-        request_id: str | None = None,
-    ) -> str | None:
-        """筛选并复制评论任务所需字段，然后立即启动短期评论任务。"""
+    @staticmethod
+    def _videos(items: list[VideoItem]) -> list[VideoItem]:
         videos: list[dict[str, Any]] = []
         bilibili_count = 0
         for item in items:
@@ -109,6 +106,42 @@ class VideoCommentJobManager:
                     "comments": [],
                 }
             )
+        return videos
+
+    def _ensure_janitor(self) -> None:
+        if self._janitor is None or self._janitor.done():
+            self._janitor = asyncio.create_task(self._run_janitor(), name="tabkeep-video-comment-janitor")
+
+    async def reserve_douyin_page(self, items: list[VideoItem], client: str, request_id: str) -> str | None:
+        """只暂存本次读取中可供选择的视频，不启动采集，也不挤占已启动的任务。"""
+        videos = self._videos([
+            item for item in items[:20] if item.get("provider") == "douyin"
+            and re.fullmatch(r"https://www\.douyin\.com/video/[0-9]{1,24}", str(item.get("url") or ""))
+        ])
+        if not client or not videos:
+            return None
+        async with self._lock:
+            self._cleanup()
+            if len(self._pending_pages) >= MAX_RETAINED_TASKS:
+                oldest = next(iter(self._pending_pages))
+                self._expire(oldest, self._pending_pages.pop(oldest))
+            task_id = uuid.uuid4().hex
+            self._pending_pages[task_id] = {
+                "taskId": task_id, "requestId": request_id, "boundClient": client,
+                "expiresMonotonic": time.monotonic() + ACTIVE_TASK_TTL_SECONDS,
+                "videos": videos,
+            }
+            self._ensure_janitor()
+            return task_id
+
+    async def create(
+        self,
+        items: list[VideoItem],
+        collector: CommentCollector,
+        request_id: str | None = None,
+    ) -> str | None:
+        """筛选并复制评论任务所需字段，然后立即启动短期评论任务。"""
+        videos = self._videos(items)
         if not videos:
             return None
 
@@ -148,13 +181,61 @@ class VideoCommentJobManager:
                     state="queued",
                     video_count=video_count,
                 )
-            if self._janitor is None or self._janitor.done():
-                self._janitor = asyncio.create_task(self._run_janitor(), name="tabkeep-video-comment-janitor")
+            self._ensure_janitor()
             self._running[task_id] = asyncio.create_task(
                 self._run(task_id, collector),
                 name=f"tabkeep-video-comments-{task_id}",
             )
         return task_id
+
+    async def retry(
+        self, task_id: str, provider: str, collector: CommentCollector, *,
+        keys: list[str] | None = None, client: str = "",
+    ) -> bool:
+        """首次采集只接受已读取视频的键，后续只补采原任务未完成的条目。"""
+        async with self._lock:
+            self._cleanup()
+            page = self._pending_pages.get(task_id)
+            job = page or self._jobs.get(task_id)
+            if not job or job.get("state") == "expired":
+                return False
+            videos = [v for v in job["videos"] if v["provider"] == provider]
+            if not videos:
+                raise ValueError("该任务不含此平台的评论。")
+            if job.get("boundClient") and job["boundClient"] != client:
+                raise ValueError("请连接读取该页面时的抖音账号并启用「使用账号搜索」。")
+            if page or keys is not None:
+                selected = set(keys or [])
+                allowed = {v["key"] for v in videos}
+                if not job.get("boundClient") or not selected or not selected <= allowed:
+                    raise ValueError("请选择本次读取的抖音视频。")
+                if not page:
+                    # 用户重发同一次启动请求时只返回已有进度，不重复采集。
+                    if selected != allowed:
+                        raise ValueError("本次采集已启动，不能更改选择。")
+                    return True
+                self._make_room()
+                job["videos"] = [v for v in videos if v["key"] in selected]
+                job["createdAt"] = _iso(_now())
+                self._jobs[task_id] = self._pending_pages.pop(task_id)
+            # 前端若未收到上次响应，直接恢复轮询，不重复排队。
+            elif job["state"] in {"queued", "running"}:
+                return True
+            else:
+                pending = [v for v in videos if v["state"] in {"failed", "partial", "limited", "login_required"}]
+                if not pending:
+                    return True
+                for video in pending:
+                    video.update(state="queued", message="")
+            job.update(
+                state="queued",
+                expiresAt=_iso(_now() + timedelta(seconds=ACTIVE_TASK_TTL_SECONDS)),
+                expiresMonotonic=time.monotonic() + ACTIVE_TASK_TTL_SECONDS,
+            )
+            self._running[task_id] = asyncio.create_task(
+                self._run(task_id, collector), name=f"tabkeep-comment-retry-{task_id}",
+            )
+            return True
 
     def get(self, task_id: str) -> dict[str, Any] | None:
         """返回经过 Pydantic 白名单校验的任务快照。"""
@@ -190,6 +271,7 @@ class VideoCommentJobManager:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
         self._jobs.clear()
+        self._pending_pages.clear()
         self._expired_ids.clear()
         self._provider_semaphores.clear()
         self._provider_pacing_locks.clear()
@@ -209,11 +291,10 @@ class VideoCommentJobManager:
             state="running",
             video_count=len(job["videos"]),
         )
-        stopped_providers: dict[str, str] = {}
+        stopped_providers: dict[str, tuple[str, str]] = {}
 
         def mark_provider_paused(video: dict[str, Any], provider: str, video_hash: str) -> None:
-            video["state"] = "limited"
-            video["message"] = stopped_providers[provider]
+            video["state"], video["message"] = stopped_providers[provider]
             log_topic_search_diagnostic(
                 "video_comment_task",
                 request_id=request_id,
@@ -221,7 +302,7 @@ class VideoCommentJobManager:
                 provider=provider,
                 video_hash=video_hash,
                 stage="provider_paused",
-                state="limited",
+                state=video["state"],
                 error_code="PROVIDER_PAUSED",
             )
 
@@ -233,7 +314,11 @@ class VideoCommentJobManager:
                 mark_provider_paused(video, provider, video_hash)
                 return
 
-            semaphore = self._provider_semaphores.setdefault(provider, asyncio.Semaphore(1 if provider in {"weibo", "xiaoheihe", "bilibili", "tieba", "zhihu"} else MAX_PROVIDER_CONCURRENCY))
+            # 等待当前视频返回后再读下一条，避免验证提示到达时已有后续请求在途。
+            serial = provider in {"weibo", "xiaoheihe", "bilibili", "tieba", "zhihu", "douyin"}
+            semaphore = self._provider_semaphores.setdefault(
+                provider, asyncio.Semaphore(1 if serial else MAX_PROVIDER_CONCURRENCY),
+            )
             pacing_lock = self._provider_pacing_locks.setdefault(provider, asyncio.Lock())
             async with semaphore:
                 # 等待并发名额期间，平台上的其他视频可能已经触发了限流或登录墙。
@@ -265,11 +350,14 @@ class VideoCommentJobManager:
                     state="running",
                 )
                 try:
-                    comments = await collector(provider, dict(video))
+                    item = dict(video)
+                    if job.get("boundClient"):
+                        item["boundClient"] = job["boundClient"]
+                    comments = await collector(provider, item)
                 except asyncio.CancelledError:
                     raise
                 except VideoCommentCollectionError as error:
-                    video["comments"] = self._safe_comments(video, error.partial_comments)
+                    video["comments"] = self._merge_comments(video, error.partial_comments)
                     video["state"] = "partial" if video["comments"] else error.state
                     video["message"] = error.message
                     log_topic_search_diagnostic(
@@ -286,10 +374,10 @@ class VideoCommentJobManager:
                         **error.diagnostics,
                     )
                     if error.stop_provider:
-                        stopped_providers[provider] = error.message or "平台暂时不可用，已暂停该平台的评论采集。"
+                        stopped_providers[provider] = (error.state, error.message or "平台暂时不可用，已暂停该平台的评论采集。")
                 except Exception as error:
                     video["state"] = "failed"
-                    video["message"] = "评论暂时无法读取。"
+                    video["message"] = "评论请求超时。" if isinstance(error, TimeoutError) else "评论暂时无法读取。"
                     log_topic_search_diagnostic(
                         "video_comment_task",
                         request_id=request_id,
@@ -303,7 +391,7 @@ class VideoCommentJobManager:
                         duration_ms=round((time.perf_counter() - started) * 1000),
                     )
                 else:
-                    video["comments"] = self._safe_comments(video, comments)
+                    video["comments"] = self._merge_comments(video, comments)
                     video["state"] = "completed"
                     log_topic_search_diagnostic(
                         "video_comment_task",
@@ -318,7 +406,7 @@ class VideoCommentJobManager:
                     )
 
         try:
-            await asyncio.gather(*(collect_one(video) for video in job["videos"]))
+            await asyncio.gather(*(collect_one(video) for video in job["videos"] if video["state"] == "queued"))
         except asyncio.CancelledError:
             log_topic_search_diagnostic(
                 "video_comment_task",
@@ -350,6 +438,13 @@ class VideoCommentJobManager:
             video_count=len(job["videos"]),
             comment_count=sum(len(video["comments"]) for video in job["videos"]),
         )
+
+    def _merge_comments(self, video: VideoItem, comments: list[CommentPayload]) -> list[CommentPayload]:
+        """保留补采前可用的评论，按平台评论编号去重。"""
+        merged = {row["key"]: row for row in video["comments"]}
+        for row in self._safe_comments(video, comments):
+            merged[row["key"]] = row
+        return list(merged.values())[:MAX_COMMENTS_PER_VIDEO]
 
     def _safe_comments(self, video: dict[str, Any], comments: list[CommentPayload]) -> list[dict[str, Any]]:
         safe: list[dict[str, Any]] = []
@@ -432,6 +527,9 @@ class VideoCommentJobManager:
 
     def _cleanup(self) -> None:
         now_monotonic = time.monotonic()
+        for task_id, page in list(self._pending_pages.items()):
+            if now_monotonic >= page["expiresMonotonic"]:
+                self._expire(task_id, self._pending_pages.pop(task_id))
         for task_id, job in list(self._jobs.items()):
             if job["state"] != "expired" and now_monotonic >= float(job["expiresMonotonic"]):
                 self._expire(task_id, job)

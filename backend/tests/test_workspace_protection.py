@@ -1,4 +1,8 @@
 import unittest
+from contextlib import contextmanager
+from sqlite3 import Connection
+from typing import Iterator
+from unittest.mock import patch
 from uuid import uuid4
 
 from tests.helpers import IsolatedBackendState
@@ -26,6 +30,44 @@ class WorkspaceProtectionTests(unittest.TestCase):
         snapshot.windows[0].tabs[1].lastVisitedAt = 1700000000000
         key = workspaces.change(snapshot)["id"]
         self.assertEqual(workspaces.read(key, 1), snapshot)
+
+    def test_latest_revision_wins_after_clock_rollback(self) -> None:
+        key = workspaces.change(self.sample(2))["id"]
+        workspaces.change(self.sample(3), key, 1, True)
+        with workspaces._connection() as conn:
+            conn.execute("UPDATE workspace_versions SET saved='2099-12-31' WHERE revision=1")
+        self.assertEqual([v["revision"] for v in workspaces.versions()], [2, 1])
+
+    def test_reading_committed_snapshots_during_tab_group_write(self) -> None:
+        snapshot = self.sample(2)
+        key = workspaces.change(snapshot)["id"]
+        connection = workspaces._connection
+
+        @contextmanager
+        def no_wait() -> Iterator[Connection]:
+            with connection() as conn:
+                conn.execute("PRAGMA busy_timeout = 0")
+                yield conn
+
+        # 另一个连接正在写标签组，概览和继续工作仍应读到最后一次提交的快照。
+        with connection() as writer, patch.object(workspaces, "_connection", no_wait):
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(workspaces.versions()[0]["id"], key)
+            self.assertEqual(workspaces.read(key, 1), snapshot)
+
+    def test_old_schema_read_migrates_without_losing_snapshots(self) -> None:
+        snapshot = self.sample(3)
+        with workspaces._connection() as conn:
+            conn.execute("""CREATE TABLE workspace_versions (
+                id TEXT, revision INTEGER, name TEXT, browser TEXT, saved TEXT,
+                windows INTEGER, groups INTEGER, tabs INTEGER, data TEXT, PRIMARY KEY(id, revision)
+            )""")
+            conn.execute("INSERT INTO workspace_versions VALUES('old',1,'旧快照','edge','2025',1,0,3,?)",
+                         (snapshot.model_dump_json(),))
+        self.assertEqual(workspaces.read("old", 1), snapshot)
+        self.assertEqual(workspaces.versions()[0]["protected"], 0)
+        self.assertEqual(workspaces.change(self.sample(2), "old", 1, True)["revision"], 2)
+        self.assertEqual(workspaces.versions()[0]["automatic"], 1)
 
     def test_large_drop_retains_full_version_after_rotation(self) -> None:
         key = workspaces.change(self.sample(65))["id"]

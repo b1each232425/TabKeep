@@ -24,4 +24,6 @@ logger.add(
     ),
     level="INFO",
     colorize=True,
+    # 异常追踪不展开业务变量，避免把请求正文或凭据写入控制台。
+    diagnose=False,
 )

@@ -6,9 +6,10 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from services import storage
 from services.knowledge.embeddings import embedding_config_ready
@@ -154,8 +155,9 @@ async def _extract(samples: list[Row], *, retry: bool = True) -> dict[str, Row]:
     return result
 
 
-def _complete_link(links: np.ndarray, threshold: float) -> list[list[int]]:
+def _complete_link(links: "np.ndarray", threshold: float) -> list[list[int]]:
     """只在所有跨组配对都达标时合并。"""
+    import numpy as np
     groups = [[i] for i in range(len(links))]
     while links.max() >= threshold:
         i, j = np.unravel_index(links.argmax(), links.shape)
@@ -174,6 +176,7 @@ def _article_groups(samples: list[Row], axes: dict[str, Row], vectors: dict[str,
     actions = [axes[s["hash"]].get("activity") for s in samples]
     if not any(actions):
         return []
+    import numpy as np
     bodies = np.asarray([vectors[s["text"]] for s in samples], dtype=float)
     if bodies.ndim != 2 or not np.isfinite(bodies).all():
         raise ValueError("无效的文章向量")
@@ -212,6 +215,7 @@ def _group(kind: str, entries: list[Row], vectors: list[list[float]]) -> list[Ro
     """同维度内完整链接，最弱成员对也须达标，避免传递合并。"""
     if len(entries) < 2:
         return []
+    import numpy as np
     matrix = np.asarray(vectors, dtype=float)
     if matrix.ndim != 2 or not np.isfinite(matrix).all():
         raise ValueError("无效的兴趣向量")

@@ -83,6 +83,7 @@ def get_config() -> KnowledgeConfig:
 @router.post("/config", response_model=KnowledgeConfig, summary="保存知识库配置", dependencies=[Depends(require_owner)])
 def set_config(config: KnowledgeConfig) -> KnowledgeConfig:
     storage.set_knowledge_config(config)
+    background.wake()
     automation.sync()
     return get_config()
 

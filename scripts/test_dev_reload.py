@@ -51,7 +51,7 @@ def run() -> None:
     client = build_opener(ProxyHandler({}))
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        source = root / "main.py"
+        source = root / "dev_app.py"
         source.write_text(APP + "from services.version import VERSION\n", encoding="utf-8")
         (root / "services").mkdir()
         (root / "services/__init__.py").touch()
@@ -96,13 +96,15 @@ def run() -> None:
                     diagnostics = [line for line in lines if "200 OK" not in line]
                     raise RuntimeError("\n".join(diagnostics[-30:]))
                 previous = result["pid"]
-                with client.open(url + "driver", timeout=8) as response:
+                with client.open(url + "driver?session=private-test-reload", timeout=8) as response:
                     if json.load(response)["driver"] != "chromium":
                         raise RuntimeError("Playwright 驱动没有启动")
                 with client.open(url + "session", timeout=2) as response:
                     if json.load(response) != [False, True]:
                         raise RuntimeError("会话有效期或管理权限不一致")
-                print(f"PASS version={version}, pid={previous}, HTTP + Playwright + sessions")
+                if b"private-test-reload" in log.read_bytes():
+                    raise RuntimeError("开发服务器打印了请求中的会话标识")
+                print(f"PASS version={version}, pid={previous}, HTTP + Playwright + sessions + logs")
                 if version == 1:
                     test_file.write_text("# test", encoding="utf-8")
                     time.sleep(1.2)

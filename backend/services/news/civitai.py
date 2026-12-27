@@ -5,6 +5,8 @@ from typing import TypedDict
 
 import httpx
 
+from services.news.feed_retry import retry_read
+
 API_BASE_URL = "https://civitai.com/api/v1"
 REQUEST_TIMEOUT_SECONDS = 20.0
 PAGE_SIZE = 100
@@ -68,7 +70,7 @@ async def _request_json(
     params: dict[str, str | int | bool] | None = None,
 ) -> dict[str, object]:
     try:
-        response = await client.get(f"{API_BASE_URL}{path}", headers=headers, params=params)
+        response = await retry_read(lambda: client.get(f"{API_BASE_URL}{path}", headers=headers, params=params))
     except httpx.TimeoutException as error:
         raise CivitaiError("连接 Civitai 超时，请稍后重试。", 504) from error
     except httpx.HTTPError as error:

@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-import jieba
 
 from schemas.config import ModelConfig
 from services import llm, storage
@@ -170,6 +169,7 @@ def _tokens(value: str) -> set[str]:
             tokens.add(raw)
             continue
         if _CJK_RE.fullmatch(raw):
+            import jieba
             words = [word.strip().lower() for word in jieba.cut(raw, cut_all=False)]
         else:
             words = [raw]
@@ -1191,9 +1191,18 @@ def _recommendation_page(
     limit: int,
     offset: int,
     recommendation_state: str,
+    unread_only: bool = False,
+    read_only: bool = False,
 ) -> dict[str, object]:
+    # 快照只保持顺序，翻页按当前的阅读状态筛选。
+    if read_only:
+        ranked = [item for item in ranked if item["row"].get("is_read")]
+    unread = [item for item in ranked if not item["row"].get("is_read")]
+    if unread_only:
+        ranked = unread
     page = ranked[offset:offset + limit]
     return {
+        "unread_count": len(unread),
         "items": [
             {**item["row"], "recommendation_reason": item["reason"],
              "recommendation_topic": item.get("topic"), "related_sources": item.get("links", [])}
@@ -1234,10 +1243,11 @@ def _keyword_ranked_items(
 
 def _recommendable_items(
     source_id: str | None, source_types: list[str] | None,
+    filters: db.ItemFilter = db.ItemFilter(),
 ) -> list[dict[str, object]]:
     """在分词和向量请求前排除点踩条目，保留最新列表和独立评估样本。"""
     return [
-        row for row in db.list_recommendation_candidates(source_id, source_types)
+        row for row in db.list_recommendation_candidates(source_id, source_types, filters)
         if row.get("user_feedback") != "not_interested"
     ]
 
@@ -1248,6 +1258,7 @@ class _RecommendationRun:
     def __init__(
         self, source_id: str | None, source_types: list[str] | None,
         *, candidates: list[dict[str, object]] | None = None,
+        filters: db.ItemFilter = db.ItemFilter(),
     ) -> None:
         profile = current_profile()
         self.preferences = db.interest_preferences()
@@ -1260,10 +1271,10 @@ class _RecommendationRun:
                        if t.get("examples") else t for t in self.topics]
         self.profile = {**profile, "topics": self.topics}
         self.source_id = source_id
-        # 日报仅包含一天的候选，不能据此清理其他日期的推荐分词。
-        self.prune_cache = candidates is None
+        # 日报、检索结果仅包含部分候选，不能据此清理其余推荐分词。
+        self.prune_cache = candidates is None and filters == db.ItemFilter()
         self.candidates = personalization.apply_preferences(
-            _recommendable_items(source_id, source_types) if candidates is None else candidates,
+            _recommendable_items(source_id, source_types, filters) if candidates is None else candidates,
             self.preferences,
         )
         self.now = _now()
@@ -1385,9 +1396,13 @@ async def recommended_items(
     offset: int,
     source_types: list[str] | None = None,
     snapshot: str | None = None,
+    *,
+    unread_only: bool = False,
+    read_only: bool = False,
+    filters: db.ItemFilter = db.ItemFilter(),
 ) -> dict[str, object]:
     """正式推荐在两榜融合或关键词回退后统一编排。"""
-    run = await asyncio.to_thread(_RecommendationRun, source_id, source_types)
+    run = await asyncio.to_thread(_RecommendationRun, source_id, source_types, filters=filters)
     config = storage.get_knowledge_config().embedding
     enabled = run.has_topics and embedding_config_ready(config)
     cache_key = personalization.page_key(
@@ -1403,7 +1418,8 @@ async def recommended_items(
             reuse_key = (snapshot, *cache_key[1:])
         cached = personalization.recall(reuse_key, run.candidates)
         if cached is not None:
-            return {**_recommendation_page(cached[0], limit, offset, cached[1]), "snapshot": reuse_key[0]}
+            page = _recommendation_page(cached[0], limit, offset, cached[1], unread_only, read_only)
+            return {**page, "snapshot": reuse_key[0]}
 
     ranked = await asyncio.to_thread(run.keyword_rank)
     exploratory = []
@@ -1465,7 +1481,8 @@ async def recommended_items(
             if added >= 10:
                 break
     personalization.remember(cache_key, ordered, state)
-    return {**_recommendation_page(ordered, limit, offset, state), "snapshot": cache_key[0]}
+    page = _recommendation_page(ordered, limit, offset, state, unread_only, read_only)
+    return {**page, "snapshot": cache_key[0]}
 
 
 def _local_topic_rank(

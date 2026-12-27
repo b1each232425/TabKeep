@@ -58,6 +58,12 @@ def game_name(title: str) -> str:
         r"Steam\s*(Community|社区|社群)(?:\s*[-:：].*)?|Sign In|登录", part, re.I)), "")
 
 
+def _client_order(client: dict[str, str]) -> tuple[tuple[int, ...], str]:
+    # 版本号按数字排序，同版本保持固定顺序，避免随机切换连接。
+    parts = client.get("version", "").split(".")
+    return tuple(int(part) if part.isdecimal() else 0 for part in parts), client["id"]
+
+
 async def browser_posts(url: str) -> tuple[str, list["NormalizedEntry"]]:
     from fastapi import HTTPException
     from routers.tab_groups import clients, tab_tool
@@ -65,14 +71,30 @@ async def browser_posts(url: str) -> tuple[str, list["NormalizedEntry"]]:
     available = await clients()
     if not available:
         raise ValueError("请打开已配对的浏览器，连接 TabKeep 扩展并登录 Steam 后重试。")
-    if len(available) != 1:
-        raise ValueError("有多个浏览器连接，请仅保留已登录 Steam 的浏览器连接后重试。")
-    try:
-        result = await asyncio.wait_for(tab_tool(available[0]["id"], {
-            "action": "steam-forum", "url": url,
-        }), 20)
-    except (HTTPException, asyncio.TimeoutError) as exc:
-        raise ValueError("浏览器未响应，请检查扩展连接后重试。") from exc
+    if not re.fullmatch(r"https://steamcommunity\.com/app/[0-9]+/discussions/[0-9]+/", url):
+        raise ValueError("请检查 Steam 讨论区地址。")
+    # 多个已配对扩展按顺序读取同一讨论区，拿到有效帖子后立即停止。
+    deadline = asyncio.get_running_loop().time() + 36
+    problem = "浏览器未响应，请检查扩展连接后重试。"
+    for client in sorted(available, key=_client_order, reverse=True):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        try:
+            result = await asyncio.wait_for(tab_tool(client["id"], {
+                "action": "steam-forum", "url": url,
+            }), min(18, remaining))
+        except (HTTPException, asyncio.TimeoutError):
+            continue
+        try:
+            return _browser_entries(url, result)
+        except ValueError as exc:
+            if problem != STEAM_DENIED:
+                problem = str(exc)
+    raise ValueError(problem)
+
+
+def _browser_entries(url: str, result: object) -> tuple[str, list["NormalizedEntry"]]:
     if not isinstance(result, dict) or "state" not in result:
         raise ValueError("请更新并重新加载 TabKeep 扩展后重试。")
     if result["state"] == "verify":

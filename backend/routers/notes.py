@@ -85,7 +85,8 @@ async def test_draft(config: NoteAdapterConfig) -> dict[str, Any]:
     if config.provider == "siyuan":
         try:
             books = await adapter.list_notebooks()
-        except (RuntimeError, KeyError, TypeError, AttributeError):
+        except (RuntimeError, KeyError, TypeError, AttributeError) as e:
+            logger.warning(f"/notes/test-draft 思源笔记本检测失败: {type(e).__name__}")
             return {"ok": False, "error": "无法读取思源笔记本，请检查服务地址和 API Token"}
         return {"ok": True, "provider": adapter.name, "notebooks": books}
     ok, error = await adapter.test_connection()
@@ -95,14 +96,13 @@ async def test_draft(config: NoteAdapterConfig) -> dict[str, Any]:
 @router.post("/test", summary="测试当前 adapter 连通性")
 async def test_connection() -> dict[str, Any]:
     """前端"测试连接"按钮直接调。返回 ok + provider + 可选 error。"""
-    logger.info("POST /notes/test")
     config = storage.get_note_adapter()
     if not config:
         logger.warning("/notes/test: 未配置 noteAdapter")
         return {"ok": False, "provider": None, "error": "未配置 noteAdapter"}
-    logger.info(f"/notes/test: provider={config.provider} endpoint={config.endpoint}")
     adapter = build_note_adapter(config)
     ok, err = await adapter.test_connection()
+    logger.info(f"POST /notes/test provider={adapter.name} ok={ok}")
     return {"ok": ok, "provider": adapter.name, "error": err}
 
 
@@ -117,7 +117,7 @@ async def get_notebooks() -> list[NotebookInfo]:
     try:
         return await adapter.list_notebooks()
     except Exception as e:
-        logger.exception(f"/notes/notebooks 失败: {e}")
+        logger.error(f"/notes/notebooks 失败 provider={adapter.name} error={type(e).__name__}")
         raise
 
 
@@ -126,19 +126,17 @@ async def get_notebook_docs(notebook_id: str) -> list[DocNode]:
     """弹窗里展开笔记本时调一次。SiYuan / Obsidian 会返回文档树,Local 返回空。"""
     config = storage.get_note_adapter()
     if not config:
-        logger.warning(f"/notes/notebooks/{notebook_id}/docs: 未配置 noteAdapter")
+        logger.warning("读取笔记文档树: 未配置 noteAdapter")
         return []
     adapter = build_note_adapter(config)
     if not hasattr(adapter, "list_docs"):
-        logger.info(
-            f"/notes/notebooks/{notebook_id}/docs: provider={adapter.name} 不支持文档树,返回空"
-        )
+        logger.info(f"读取笔记文档树: provider={adapter.name} 不支持文档树,返回空")
         return []
-    logger.info(f"GET /notes/notebooks/{notebook_id}/docs: provider={adapter.name}")
+    logger.info(f"读取笔记文档树 provider={adapter.name}")
     try:
         return await adapter.list_docs(notebook_id)
     except Exception as e:
-        logger.exception(f"/notes/notebooks/{notebook_id}/docs 失败: {e}")
+        logger.error(f"读取笔记文档树失败 provider={adapter.name} error={type(e).__name__}")
         return []
 
 
@@ -153,7 +151,6 @@ async def save_tab(req: SaveRequest) -> SaveResult:
     - effective_target: 优先用请求里的,缺省用 config.defaultTargetDoc
     - content 字段复用:存全文 / 存 LLM 摘录(走同一条路径)
     """
-    content_len = len(req.content) if req.content else 0
     config = storage.get_note_adapter()
     if not config:
         logger.warning("/notes/save: 未配置 noteAdapter")
@@ -173,15 +170,13 @@ async def save_tab(req: SaveRequest) -> SaveResult:
         manual_folder=req.manual_folder,
         mode=effective_mode,
     )
-    logger.info(
-        f"/notes/save effective: provider={config.provider} notebook={effective_notebook!r} "
-        f"target_doc={effective_target!r} mode={effective_mode!r} content_len={content_len}"
-    )
-
     adapter = build_note_adapter(config)
+    # 请求里的模式和配置里的平台是自由文本，仅记录已知模式与实际适配器。
+    log_mode = effective_mode if effective_mode in {"link", "full", "summary"} else "unknown"
+    logger.info(f"POST /notes/save provider={adapter.name} mode={log_mode}")
     result = await adapter.save(effective_req)
     if result.ok:
-        logger.info(f"/notes/save ok provider={adapter.name} doc={result.note_id}")
+        logger.info(f"/notes/save ok provider={adapter.name} duplicate={result.duplicate}")
         if not result.duplicate:
             await index_saved_note(effective_req, result)
             try:
@@ -190,15 +185,26 @@ async def save_tab(req: SaveRequest) -> SaveResult:
             except Exception:
                 logger.warning("收藏已保存，未能更新资讯兴趣")
     else:
-        logger.warning(f"/notes/save fail provider={adapter.name} error={result.error}")
+        logger.warning(f"/notes/save fail provider={adapter.name}")
     return result
 
 
 # ─────────────────────────────────────────────────────────────
-# 3. summarize: LLM 摘录
+# 3. 收藏目录和整理偏好
 # ─────────────────────────────────────────────────────────────
-async def _collection_config(settings: CollectionSettings) -> tuple[dict, SiyuanCatalog | None]:
-    cfg = storage.get_note_adapter()
+_CHANGED = "收藏位置或归档设置已更改，请重新加载后再试。"
+
+
+def _collection_snapshot(revision: str | None = None) -> tuple[NoteAdapterConfig | None, CollectionSettings, str]:
+    cfg, options, current = storage.collection_snapshot()
+    if revision is not None and revision != current:
+        raise HTTPException(409, _CHANGED)
+    return cfg, options, current
+
+
+async def _collection_config(
+    cfg: NoteAdapterConfig | None, settings: CollectionSettings,
+) -> tuple[dict, SiyuanCatalog | None]:
     vault = Path(cfg.vault).expanduser() if cfg and cfg.provider == "obsidian" and cfg.vault else None
     index = None
     if cfg and cfg.provider == "siyuan" and not cfg.defaultTargetDoc:
@@ -206,22 +212,26 @@ async def _collection_config(settings: CollectionSettings) -> tuple[dict, Siyuan
             index = await catalog(SiYuanAdapter(cfg))
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(422, str(exc)) from exc
-    return dict(settings=settings, kinds=list(GUIDES), siyuan=index is not None,
-                folders=index.choices if index else folders(vault) if vault else [],
+    choices = index.choices if index else await asyncio.to_thread(folders, vault) if vault else []
+    return dict(settings=settings, kinds=list(GUIDES), siyuan=index is not None, folders=choices,
                 obsidian=bool(vault and not cfg.defaultTargetDoc)), index
 
 
 @router.get("/collection")
 async def collection_config() -> dict:
-    return (await _collection_config(storage.get_collection()))[0]
+    cfg, settings, revision = _collection_snapshot()
+    config, _ = await _collection_config(cfg, settings)
+    _collection_snapshot(revision)
+    return dict(config, revision=revision)
 
 
 @router.post("/collection")
-async def update_collection(settings: CollectionSettings) -> dict:
+async def update_collection(settings: CollectionSettings, revision: str | None = None) -> dict:
+    cfg, _, current = _collection_snapshot(revision)
     keys = {(bool(r.domain), r.domain or r.kind) for r in settings.rules}
     if settings.enabled and len(keys) != len(settings.rules):
         raise HTTPException(422, "同一域名或同一类型的通用规则只能设置一次")
-    config, index = await _collection_config(settings)
+    config, index = await _collection_config(cfg, settings)
     if settings.enabled and (config["obsidian"] or index):
         if any(r.folder and r.folder not in config["folders"] for r in settings.rules):
             raise HTTPException(422, "目录已变更，请重新选择保存目录")
@@ -232,12 +242,15 @@ async def update_collection(settings: CollectionSettings) -> dict:
                 preferences(settings, config["folders"])
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-    storage.set_collection(settings)
-    return config
+    try:
+        config["revision"] = await asyncio.to_thread(storage.set_collection, settings, current)
+        return config
+    except storage.CollectionChanged as exc:
+        raise HTTPException(409, _CHANGED) from exc
 
 
 @router.post("/collection/preview")
-async def preview_collection(req: CollectionPreview) -> dict:
+async def preview_collection(req: CollectionPreview, revision: str | None = None) -> dict:
     try:
         url = urlsplit(req.url)
         if url.scheme not in ("http", "https") or not url.hostname:
@@ -245,12 +258,13 @@ async def preview_collection(req: CollectionPreview) -> dict:
 
     except ValueError as exc:
         raise HTTPException(422, "请输入完整的网页地址") from exc
-    cfg = storage.get_note_adapter()
-    options = req.settings or storage.get_collection()
+    cfg, saved, current = _collection_snapshot(revision)
+    options = req.settings or saved
     if cfg and cfg.provider == "siyuan" and not cfg.defaultTargetDoc:
         try:
             index = await catalog(SiYuanAdapter(cfg), options)
-            info = index.preview(options, req.title, req.url, req.content)
+            info = await asyncio.to_thread(index.preview, options, req.title, req.url, req.content)
+            _collection_snapshot(current)
             return await recommend_folder(info, options, req.title, req.content)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -258,8 +272,10 @@ async def preview_collection(req: CollectionPreview) -> dict:
         return plan(options, req.title, req.url, [])
     try:
         vault = Path(cfg.vault).expanduser()
-        choices = folders(vault)
-        info = {**recommend(options, req.title, req.url, req.content, choices, vault), "folders": choices}
+        choices = await asyncio.to_thread(folders, vault)
+        info = await asyncio.to_thread(recommend, options, req.title, req.url, req.content, choices, vault)
+        info["folders"] = choices
+        _collection_snapshot(current)
         return await recommend_folder(info, options, req.title, req.content)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -317,9 +333,7 @@ async def summarize(req: SummarizeRequest) -> SummarizeResponse:
     端到端摘录:content 是前端 defuddle 提取的 markdown,这里送 LLM 拿 markdown 摘录。
     失败时 error 字段填好(不 raise 500),让前端可以回退保存全文。
     """
-    logger.info(
-        f"POST /notes/summarize title={req.title!r} url={req.url!r} content_len={len(req.content)}"
-    )
+    logger.info("POST /notes/summarize")
     from services.summarizer import summarize_content
 
     cfg = storage.get_model_config()
@@ -339,5 +353,5 @@ async def summarize(req: SummarizeRequest) -> SummarizeResponse:
         md, _ = await summarize_content(cfg, req.title, req.url, req.content, template, guidance=guide)
         return SummarizeResponse(ok=True, summary_markdown=md)
     except Exception as e:
-        logger.exception(f"/notes/summarize 失败: {e}")
+        logger.error(f"/notes/summarize 失败: {type(e).__name__}")
         return SummarizeResponse(ok=False, error=f"LLM 调用失败:{type(e).__name__}:{e}")

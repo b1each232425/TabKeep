@@ -250,6 +250,29 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(loaded.status_code, 200)
         self.assertEqual(loaded.json()[0]["title"], "TabKeep")
 
+    def test_tab_summary_returns_only_web_host_counts(self) -> None:
+        self.initialize_config()
+        self.assertEqual(self.client.get("/tabs/summary").status_code, 401)
+        urls = [
+            "https://private-test:private-test@Docs.Example.test:8040/private-test?token=private-test",
+            "http://docs.example.test./other", "https://one.test", "http://127.0.0.1:38471",
+            "https://[::1]/", "not a url", "https://[bad", "edge://settings",
+            "file:///private-test.txt", "data:text/plain,private-test",
+        ]
+        rows = [{"id": i, "url": url, "title": "private-test", "favIconUrl": "private-test"}
+                for i, url in enumerate(urls)]
+        from routers import tabs
+        with patch.object(tabs, "_legacy", []):
+            self.client.post("/tabs/", json=rows, headers=self.headers).raise_for_status()
+            summary = self.client.get("/tabs/summary", headers=self.headers)
+            self.assertEqual(summary.status_code, 200)
+            self.assertEqual(summary.json(), {
+                "total": len(urls),
+                "hosts": {"docs.example.test": 2, "one.test": 1, "127.0.0.1": 1, "::1": 1},
+            })
+            self.assertNotIn("private-test", summary.text)
+            self.assertEqual(len(self.client.get("/tabs/", headers=self.headers).json()), len(rows))
+
     def test_note_discovery(self) -> None:
         import httpx
         self.initialize_config()

@@ -93,7 +93,8 @@ async def worker() -> None:
     await asyncio.sleep(0.5)
     while True:
         try:
-            count = await asyncio.to_thread(refresh)
+            # 收藏关联在读取时核对，空闲时只检查增量索引队列。
+            count = await asyncio.to_thread(batch)
         except sqlite3.Error:
             count = 0
         await asyncio.sleep(0.05 if count else 10)

@@ -1,4 +1,5 @@
 """使用平台 JSON API 搜索抖音和 B 站；快手继续读取正常网页已加载的数据。"""
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -9,10 +10,13 @@ import time
 from collections.abc import Awaitable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
-from playwright.async_api import BrowserContext, Page, Route, TimeoutError as PlaywrightTimeoutError
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, Page, Route
+
+from services.news.browser_runtime import browser_timeout
 
 from services.news.url_utils import canonicalize_url
 from services.news.video_comment_jobs import VideoCommentCollectionError
@@ -516,7 +520,7 @@ async def _bilibili_api_json(
             wait_until="domcontentloaded",
             timeout=SEARCH_TIMEOUT_MS,
         )
-    except PlaywrightTimeoutError as exc:
+    except browser_timeout() as exc:
         if page is not None:
             try:
                 await page.close()
@@ -756,7 +760,7 @@ async def _search_douyin_api(
         try:
             response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
             navigation_status = response.status if response else None
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoTopicSearchError("抖音搜索页面加载超时。", "PAGE_NAVIGATION_TIMEOUT", state="timeout") from exc
         except Exception as exc:
             raise VideoTopicSearchError("无法连接抖音搜索页面。", "PAGE_NAVIGATION_FAILED") from exc
@@ -846,7 +850,7 @@ async def timed_search_step(provider: str, request_id: str | None, stage: str, o
     except asyncio.CancelledError:
         state = "cancelled"
         raise
-    except (PlaywrightTimeoutError, asyncio.TimeoutError):
+    except (browser_timeout(), asyncio.TimeoutError):
         state = "timeout"
         raise
     except Exception:
@@ -878,7 +882,7 @@ async def _search_bilibili_api(
         try:
             response = await timed_search_step("bilibili", request_id, "navigation",
                 page.goto(target_url, wait_until="domcontentloaded", timeout=9000))
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoTopicSearchError("B 站搜索页面加载超时。", "PAGE_NAVIGATION_TIMEOUT", state="timeout") from exc
         except Exception as exc:
             raise VideoTopicSearchError("无法连接 B 站搜索页面。", "PAGE_NAVIGATION_FAILED") from exc
@@ -891,7 +895,7 @@ async def _search_bilibili_api(
         try:
             await timed_search_step("bilibili", request_id, "wait_cards",
                 page.locator(".bili-video-card__info--tit, .video-list .video-item").first.wait_for(timeout=3500))
-        except PlaywrightTimeoutError:
+        except browser_timeout():
             pass
         cards, _ = await timed_search_step("bilibili", request_id, "read_cards", _extract_video_items(page, "bilibili"))
         if cards:
@@ -995,7 +999,7 @@ async def search_video_page(
         try:
             response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
             response_status = response.status if response else None
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoTopicSearchError("平台搜索页面加载超时。", "navigation_timeout") from exc
         except Exception as exc:
             raise VideoTopicSearchError("无法连接平台搜索页面。", "navigation_failed") from exc
@@ -1287,7 +1291,7 @@ async def _collect_douyin_api_comments(
         try:
             response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
             navigation_status = response.status if response else None
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoCommentCollectionError("failed", "抖音视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT") from exc
         except Exception as exc:
             raise VideoCommentCollectionError("failed", "无法连接抖音视频页面。", error_code="PAGE_NAVIGATION_FAILED") from exc
@@ -1304,7 +1308,7 @@ async def _collect_douyin_api_comments(
                 )
                 navigation_status = response.status if response else navigation_status
                 body = await _page_body(page)
-            except PlaywrightTimeoutError as exc:
+            except browser_timeout() as exc:
                 raise VideoCommentCollectionError(
                     "failed", "抖音视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT", diagnostics=diagnostics()
                 ) from exc
@@ -1495,7 +1499,7 @@ async def _collect_bilibili_api_comments(
         await _install_platform_navigation_guard(page, "bilibili")
         try:
             response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoCommentCollectionError("failed", "B 站视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT") from exc
         except Exception as exc:
             raise VideoCommentCollectionError("failed", "无法连接 B 站视频页面。", error_code="PAGE_NAVIGATION_FAILED") from exc
@@ -1647,7 +1651,7 @@ async def collect_video_comments(
         await _install_platform_navigation_guard(page, provider)
         try:
             response = await page.goto(target_url, wait_until="domcontentloaded", timeout=SEARCH_TIMEOUT_MS)
-        except PlaywrightTimeoutError as exc:
+        except browser_timeout() as exc:
             raise VideoCommentCollectionError(
                 "failed", "视频页面加载超时。", error_code="PAGE_NAVIGATION_TIMEOUT", diagnostics=diagnostics
             ) from exc
@@ -1704,7 +1708,7 @@ async def collect_video_comments(
         return comments[:COMMENT_LIMIT]
     except VideoCommentCollectionError:
         raise
-    except PlaywrightTimeoutError as exc:
+    except browser_timeout() as exc:
         raise VideoCommentCollectionError(
             "failed", "读取平台评论超时。", error_code="COMMENT_READ_TIMEOUT", diagnostics=diagnostics
         ) from exc

@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from services.news import topic_search_auth, topic_search
 from services.news.topic_search_auth import _normalize_tieba_qr_image_url, _read_tieba_channel
 
@@ -152,7 +154,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
 
     def test_authenticated_timeout_mentions_forbidden_anonymous_fallback(self) -> None:
         page = SimpleNamespace(
-            goto=AsyncMock(side_effect=topic_search.PlaywrightTimeoutError("navigation timeout")),
+            goto=AsyncMock(side_effect=PlaywrightTimeoutError("navigation timeout")),
         )
         fallback = topic_search.ProviderResult([], "error", "platform blocked", http_status=403)
 
@@ -176,7 +178,7 @@ class TopicSearchQrAuthTests(unittest.TestCase):
     def test_authenticated_body_timeout_logs_auth_and_fallback_status_separately(self) -> None:
         response = SimpleNamespace(status=200)
         body_locator = SimpleNamespace(
-            inner_text=AsyncMock(side_effect=topic_search.PlaywrightTimeoutError("body timeout")),
+            inner_text=AsyncMock(side_effect=PlaywrightTimeoutError("body timeout")),
         )
         page = SimpleNamespace(
             goto=AsyncMock(return_value=response),

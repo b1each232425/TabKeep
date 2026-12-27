@@ -1,10 +1,6 @@
-"""
-Pydantic 数据模型 — /classify 请求 / 响应。
+"""标签页主题分类和本地按域名整理的协商。"""
+from typing import Literal
 
-ClassifyRequest:  携带一组待分类的 tab
-ClassifyResponse: result 是 {tabId: category} 映射,raw 是 LLM 原始响应(前端 debug 用)
-                  error 字段非空时表示失败(此时 result 为空 dict)
-"""
 from pydantic import BaseModel
 from schemas.tab import TabData
 from schemas.config import TabCategory
@@ -13,9 +9,12 @@ from schemas.config import TabCategory
 class ClassifyRequest(BaseModel):
     tabs: list[TabData]
     categories: list[TabCategory] | None = None
+    # 只有支持域名分组的新版客户端才会请求回退。
+    domainFallback: bool = False
 
 
 class ClassifyResponse(BaseModel):
+    mode: Literal["topic", "domain"] = "topic"
     result: dict[int, str] = {}      # tabId(int) → 分类名(str)
-    raw: str | None = None           # LLM 原始响应,前端 console.log 看
+    raw: str | None = None
     error: str | None = None         # 失败时填错误信息

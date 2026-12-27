@@ -15,6 +15,9 @@ from pathlib import Path
 from contextlib import asynccontextmanager, suppress
 from collections.abc import AsyncIterator
 
+# 在业务模块加载 NumPy 前限制 OpenBLAS 线程池，保留启动环境的显式配置。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from routers.chatgpt import router as chatgpt_router
@@ -36,6 +39,7 @@ from routers.news import router as news_router  # /news —— 本地资讯订�
 
 # 跨域 + 启动钩子
 from services import ocr_components, storage
+from services.request_log import RequestLogMiddleware
 from services.history_recall import indexing as recall_index
 from services.knowledge import background as knowledge_background
 from services.news import collector as news_collector
@@ -105,7 +109,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 # ─────────────────────────────────────────────────────────────
 # FastAPI 实例
 # ─────────────────────────────────────────────────────────────
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 38471
 
@@ -123,6 +127,7 @@ def backend_port() -> int:
 
 
 app = FastAPI(title="TabKeep API", version=APP_VERSION, lifespan=lifespan)
+app.add_middleware(RequestLogMiddleware)
 
 
 def register_news_evaluation_router(application: FastAPI) -> bool:
@@ -179,9 +184,9 @@ def read_root() -> dict[str, str]:
 
 
 # ─────────────────────────────────────────────────────────────
-# 命令行启动:`python main.py` 等价于 `uvicorn main:app --host 127.0.0.1 --port 38471`
+# 访问日志由应用处理，避免输出地址中的会话标识和查询参数。
 # ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=backend_host(), port=backend_port())
+    uvicorn.run(app, host=backend_host(), port=backend_port(), access_log=False)

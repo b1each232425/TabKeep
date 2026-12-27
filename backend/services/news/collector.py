@@ -6,7 +6,7 @@ import re
 import threading
 import uuid
 import weakref
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import NotRequired, TypedDict
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -15,7 +15,8 @@ import feedparser
 import httpx
 
 from services.news import agent, civitai, db, forums, github_activity, tracking
-from services.news import images
+from services.news import images, image_cache
+from services.news.feed_retry import is_transient, retry_read
 from services.news import tieba, xiaoheihe, xiaoheihe_auth
 from logger import logger
 
@@ -35,17 +36,21 @@ async def _refresh_github_activity(
 ) -> tuple[int, int, str | None]:
     """动态采集失败时保留旧游标，便于下一轮重试。"""
     try:
-        return await github_activity.collect_github_activity_with_history(source_id, source_url) + (None,)
-    except github_activity.GitHubActivityError as error:
-        message = str(error)
+        current, historical = await github_activity.collect_github_activity_with_history(source_id, source_url)
     except Exception as error:
-        message = "GitHub 动态同步失败，将在下次轮询时重试。"
-        logger.warning(
-            "GitHub 动态同步失败 "
-            f"source_id={source_id} error={type(error).__name__}"
-        )
-    await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
-    return 0, 0, message
+        if isinstance(error, github_activity.GitHubActivityError):
+            message = str(error)
+        else:
+            message = "GitHub 动态同步失败，将在下次轮询时重试。"
+            logger.warning(
+                "GitHub 动态同步失败 "
+                f"source_id={source_id} error={type(error).__name__}"
+            )
+        await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message, transient=is_transient(error))
+        return 0, 0, message
+    # 版本源和仓库动态都完成后才算本次同步成功，保留版本源的缓存信息。
+    await asyncio.to_thread(db.complete_unchanged, source_id, None, None, _now_iso())
+    return current, historical, None
 
 
 class NormalizedEntry(TypedDict):
@@ -229,6 +234,24 @@ def _parse_utc_datetime(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def next_failed_check(source: dict[str, object]) -> tuple[str | None, str | None]:
+    """返回失败来源下一次重试或常规刷新时间，二者只显示较早的一项。"""
+    kind = str(source.get("source_type") or "rss")
+    if (not source.get("last_error") or not source.get("is_active") or source.get("is_deleted")
+            or source.get("refresh_paused") or kind == "web_monitor"):
+        return None, None
+    checked = _parse_utc_datetime(str(source.get("last_checked_at") or ""))
+    if checked is None:
+        return None, None
+    default = DAILY_PROVIDER_POLL_INTERVAL_SECONDS if kind in db.TRACKED_TYPES else POLL_INTERVAL_SECONDS
+    interval = int(source.get("refresh_minutes") or 0) * 60 or default
+    retry = int(source.get("retry_after_minutes") or 0) * 60
+    retry_first = 0 < retry <= interval
+    due = checked + timedelta(seconds=retry if retry_first else interval)
+    stamp = due.isoformat(timespec="seconds").replace("+00:00", "Z")
+    return (stamp, None) if retry_first else (None, stamp)
 
 
 def _plain_text(value: str) -> str:
@@ -523,6 +546,10 @@ def _error_message(error: Exception, source_type: str = "rss") -> str:
         return "连接订阅源超时，请检查地址或稍后重试"
     if isinstance(error, httpx.TooManyRedirects):
         return "订阅地址重定向次数过多"
+    if isinstance(error, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+        platform = {"github": "GitHub", "huggingface": "Hugging Face", "steam_forum": "Steam 社区"}.get(source_type)
+        if platform:
+            return f"暂时无法连接 {platform}，请检查网络后重试。"
     if isinstance(error, httpx.HTTPError):
         return f"订阅请求失败（{type(error).__name__}）"
     if isinstance(error, ValueError):
@@ -821,7 +848,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                         "historicalItems": len(history), "notModified": not count and not history, "error": None}
             except Exception as error:
                 message = _error_message(error, source_type)
-                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message, transient=is_transient(error))
                 return {"sourceId": source_id, "sourceTitle": source_title, "newItems": 0,
                         "notModified": False, "error": message}
         if source_type == "tieba":
@@ -858,7 +885,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                     return await _refresh_civitai_source(source_id, source, source_title)
             except Exception as error:
                 message = _error_message(error, source_type)
-                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+                await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message, transient=is_transient(error))
                 return {
                     "sourceId": source_id,
                     "sourceTitle": source_title,
@@ -892,7 +919,15 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                         request_url = str(source["url"]) + ("?l=schinese" if source_type == "steam_forum" else "")
                         request_headers["Accept"] = "text/html"
                     try:
-                        downloaded = await _download_response(client, request_url, request_headers)
+                        if source_type == "github":
+                            downloaded = await retry_read(lambda: _download_response(client, request_url, request_headers))
+                        else:
+                            downloaded = await _download_response(client, request_url, request_headers)
+                    except httpx.TransportError as exc:
+                        # Steam 社区公开请求断连时，直接让配对扩展读取，避免重复等待。
+                        if source_type != "steam_forum" or not is_transient(exc):
+                            raise
+                        downloaded = None
                     except httpx.HTTPStatusError as exc:
                         if not native_forum or exc.response.status_code not in (401, 403):
                             raise
@@ -912,6 +947,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                             downloaded["etag"],
                             downloaded["last_modified"],
                             _now_iso(),
+                            awaiting_activity=source_type == "github",
                         )
                         await _cache_source_icon(client, source_id, source)
                         activity_items = 0
@@ -1083,6 +1119,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                         entries,
                         historical_dedupe_keys=historical_keys,
                         github_history_loaded=initial_github_history,
+                        awaiting_activity=source_type == "github",
                     )
                     activity_items = 0
                     historical_activity_items = 0
@@ -1105,7 +1142,7 @@ async def _refresh_source(source_id: str) -> RefreshResult:
                     }
         except Exception as error:
             message = _error_message(error, source_type)
-            await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message)
+            await asyncio.to_thread(db.record_failure, source_id, _now_iso(), message, transient=is_transient(error))
             return {
                 "sourceId": source_id,
                 "sourceTitle": source_title,
@@ -1138,7 +1175,7 @@ async def refresh_sources(source_ids: list[str]) -> list[RefreshResult]:
 
 
 async def refresh_due_sources() -> list[RefreshResult]:
-    """普通订阅源每小时检查；GitHub 和 Civitai 每天检查。"""
+    """按来源检查到期时间。普通订阅默认每小时，动态追踪默认每天。"""
     now = datetime.now(timezone.utc).timestamp()
     cutoff_iso = datetime.fromtimestamp(
         now - POLL_INTERVAL_SECONDS,
@@ -1148,15 +1185,19 @@ async def refresh_due_sources() -> list[RefreshResult]:
         now - DAILY_PROVIDER_POLL_INTERVAL_SECONDS,
         timezone.utc,
     ).isoformat(timespec="seconds").replace("+00:00", "Z")
-    source_ids = await asyncio.to_thread(db.list_due_source_ids, cutoff_iso, daily_cutoff_iso)
+    source_ids = await asyncio.to_thread(db.list_due_source_ids, cutoff_iso, daily_cutoff_iso, _now_iso())
     return await refresh_sources(source_ids)
 
 
 async def run_scheduler() -> None:
-    """启动时采集到期源，之后每小时检查到期状态。"""
+    """每分钟只在本机判断到期时间，频率变化不必等下一次整点。"""
     while True:
         try:
             await refresh_due_sources()
         except Exception as error:
             logger.warning(f"资讯订阅轮询失败（{type(error).__name__}）")
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(image_cache.maintain)
+        except Exception as error:
+            logger.warning(f"资讯图片清理失败（{type(error).__name__}）")
+        await asyncio.sleep(60)

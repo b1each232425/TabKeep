@@ -1,11 +1,17 @@
 """从微博网页的搜索卡片和原帖自行加载的评论中提取公开内容。"""
+from __future__ import annotations
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.async_api import BrowserContext, Page, Response, TimeoutError as BrowserTimeout
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, Page, Response
+
+from services.news.browser_runtime import browser_timeout
 
 from services.news.video_comment_jobs import VideoCommentCollectionError
 from services.news.xiaoheihe import _clean_text
@@ -72,7 +78,7 @@ async def search(page: Page, url: str) -> tuple[list[dict], bool, str | None]:
         await page.locator('.card-wrap[mid], .card-no-result, .m-error, input[type=password], .login_wrap').first.wait_for(
             state="attached", timeout=3500
         )
-    except BrowserTimeout:
+    except browser_timeout():
         pass
     body = (await page.locator("body").inner_text(timeout=4000))[:12000]
     state = access_state(page.url, await page.title(), "" if await cards.count() else body,
@@ -184,7 +190,7 @@ async def comments(context: BrowserContext, item: dict) -> list[dict]:
                 return []
             raise VideoCommentCollectionError("failed", "微博暂未显示评论，请打开原帖查看。")
         return ranked_comments(await response.json())
-    except BrowserTimeout as exc:
+    except browser_timeout() as exc:
         raise VideoCommentCollectionError("failed", "微博评论加载超时。") from exc
     finally:
         await page.close()

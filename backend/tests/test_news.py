@@ -1228,6 +1228,20 @@ class NewsTestCase(unittest.TestCase):
 
         self.assertEqual(replay.status_code, 401)
 
+    def test_reader_expiration_is_distinct_from_provider_login_failure(self) -> None:
+        storage._state["apiToken"] = "reader-test"
+        client = TestClient(app)
+        expired = client.get("/news/background")
+        self.assertEqual(expired.status_code, 401)
+        self.assertEqual(expired.headers.get("X-TabKeep-News-Session"), "expired")
+        self.assertEqual(expired.headers.get("Cache-Control"), "no-store")
+
+        with patch.object(xiaoheihe_auth.auth_service, "list_topics",
+                          side_effect=xiaoheihe_auth.XiaoheiheCredentialsExpiredError("已过期")):
+            provider = client.get("/news/xiaoheihe/topics", headers={"X-TabKeep-Token": "reader-test"})
+        self.assertEqual(provider.status_code, 401)
+        self.assertNotIn("X-TabKeep-News-Session", provider.headers)
+
     def test_news_background_requires_desktop_session_and_trusted_origin(self) -> None:
         storage._state["apiToken"] = "desktop-token"
         origin = {"Origin": "http://testserver"}

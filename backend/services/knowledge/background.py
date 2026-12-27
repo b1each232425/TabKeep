@@ -20,6 +20,19 @@ from services.note.siyuan import SiYuanAdapter
 
 INTERVAL = 900
 maintenance_lock = asyncio.Lock()
+_waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+
+def wake() -> None:
+    # 入队可能发生在同步路由线程，必须在事务提交后通知消费者。
+    waiter = _waiter
+    if waiter:
+        loop, event = waiter
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
 
 def initialize() -> None:
@@ -42,6 +55,7 @@ def put(kind: str, key: str, payload: dict, *, replace: bool = False) -> None:
         action = "REPLACE" if replace else "IGNORE"
         conn.execute(f"INSERT OR {action} INTO knowledge_jobs(id,kind,payload,revision) VALUES(?,?,?,?)",
                      (kind + ":" + key, kind, json.dumps(payload, ensure_ascii=False), uuid4().hex))
+    wake()
 
 
 def enqueue_saved(data: dict) -> None:
@@ -292,18 +306,35 @@ async def step() -> bool:
 
 
 async def worker() -> None:
+    global _waiter
+    event = asyncio.Event()
+    _waiter = (asyncio.get_running_loop(), event)
+    try:
+        await _consume(event)
+    finally:
+        _waiter = None
+
+
+async def _consume(event: asyncio.Event) -> None:
     due = 0.0
     previous = None
     while True:
         try:
+            event.clear()
             config = storage.get_knowledge_config()
-            signature = (config, scope())
+            signature = (config, scope() if config.enabled else "")
             if config.enabled and (previous != signature or time.monotonic() >= due):
                 await asyncio.to_thread(request_sync)
                 due = time.monotonic() + INTERVAL
             previous = signature
-            busy = await step()
-            await asyncio.sleep(0.25 if busy else 2)
+            if config.enabled and await step():
+                await asyncio.sleep(0.25)
+            else:
+                # 定时兜底处理到期重试和其他进程的写入。
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=15 if config.enabled else 60)
+                except TimeoutError:
+                    pass
         except Exception as exc:
             logger.warning(f"后台笔记维护暂缓 {type(exc).__name__}")
             await asyncio.sleep(15)

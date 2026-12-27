@@ -21,5 +21,5 @@ def build_note_adapter(config: NoteAdapterConfig) -> NoteAdapter:
         return ObsidianAdapter(config)
     if provider == "local":
         return LocalFileAdapter(config)
-    logger.warning(f"未知 noteAdapter provider: {config.provider!r},回退到 local")
+    logger.warning("未知 noteAdapter provider，回退到 local")
     return LocalFileAdapter(config)

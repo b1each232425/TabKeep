@@ -7,14 +7,25 @@ LLM 调用统一封装。
 - 推理方式由模型服务决定
 - 统一捕获鉴权 / 限流 / 网络 / API 错误,让上层用 try/except 处理
 """
+import asyncio
 import sys
 import time
+from types import ModuleType
 from collections.abc import Awaitable, Callable
 
 from loguru import logger
-from openai import APIError, AsyncOpenAI
 
 from schemas.config import ModelConfig
+
+
+def _load_sdk() -> ModuleType:
+    import openai
+    return openai
+
+
+async def model_sdk() -> ModuleType:
+    # 首次导入较慢，避免阻塞本地服务的事件循环。
+    return await asyncio.to_thread(_load_sdk)
 
 
 def build_chat_completion_kwargs(
@@ -75,14 +86,15 @@ async def complete_request(config: ModelConfig, messages: list[dict],
         from services.chatgpt_plan import complete
         return await complete(config.chatgptAccount, config.chatgptModel, _responses_input(messages),
                               report_model=report_model)
-    client = AsyncOpenAI(
+    sdk = await model_sdk()
+    client = sdk.AsyncOpenAI(
         api_key=config.apiKey,
         base_url=config.baseURL,
     )
     start = time.time()
     try:
         resp = await client.chat.completions.create(**build_chat_completion_kwargs(config, messages))
-    except APIError as exc:
+    except sdk.APIError as exc:
         # 接口错误可能回显截图或用户输入，只记录类型和状态码。
         logger.error(f"LLM 请求失败 {type(exc).__name__} status={getattr(exc, 'status_code', None)}")
         raise

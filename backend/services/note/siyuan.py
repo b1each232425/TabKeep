@@ -11,14 +11,14 @@ SiYuan 笔记适配器。
   5. save                               — 主入口:新建文档或追加到现有文档
   6. _create_doc / _append_to_doc       — save 内部辅助
   7. _resolve_doc_id                    — 解析 doc 路径成 block id
-  8. _safe_name / _truncate             — 字符串辅助
+  8. _safe_name                          — 字符串辅助
 """
 from datetime import date
 from typing import Any
 
 import httpx
-from loguru import logger
 
+from logger import logger
 from schemas.config import NoteAdapterConfig
 from services import storage
 from services.note.siyuan_collection import organize
@@ -37,11 +37,6 @@ class SiYuanAdapter:
         # endpoint 兜底 127.0.0.1:6806,末尾 / 去掉
         self.endpoint = (config.endpoint or "http://127.0.0.1:6806").rstrip("/")
         self.token = config.token or ""
-        logger.info(
-            f"siyuan adapter init: endpoint={self.endpoint} "
-            f"token={'<empty>' if not self.token else f'{len(self.token)} chars'} "
-            f"defaultNotebook={config.defaultNotebook!r} defaultTargetDoc={config.defaultTargetDoc!r}"
-        )
 
     def _headers(self) -> dict[str, str]:
         """有 Token 时带 Authorization；未启用鉴权的本机 SiYuan 允许空 header。"""
@@ -52,21 +47,24 @@ class SiYuanAdapter:
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """通用 POST:把网络错误 / 401 / 404 / 非 JSON 响应都包成可读错误 raise 出去。"""
         url = f"{self.endpoint}{path}"
-        logger.debug(f"siyuan POST {url} payload={_truncate(payload)}")
+        # 请求、响应和异常都可能包含笔记正文与凭据，调试日志也只记录状态和异常类别。
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.post(url, json=payload, headers=self._headers())
         except httpx.ConnectError as e:
-            logger.error(f"siyuan 连接失败 {url}: {e}")
+            logger.error(f"siyuan 连接失败: {type(e).__name__}")
             raise RuntimeError(f"无法连接 SiYuan endpoint: {self.endpoint},请确认思源已启动且端口正确") from e
         except httpx.TimeoutException as e:
-            logger.error(f"siyuan 超时 {url}: {e}")
+            logger.error(f"siyuan 超时: {type(e).__name__}")
             raise RuntimeError(f"连接 SiYuan 超时: {self.endpoint}") from e
         except httpx.HTTPError as e:
-            logger.error(f"siyuan HTTP 错误 {url}: {e}")
+            logger.error(f"siyuan HTTP 错误: {type(e).__name__}")
             raise RuntimeError(f"请求 SiYuan 失败:{type(e).__name__}:{e}") from e
 
-        logger.debug(f"siyuan POST {url} -> status={resp.status_code} body={_truncate(resp.text)}")
+        if resp.status_code >= 400:
+            logger.warning(f"siyuan POST status={resp.status_code}")
+        else:
+            logger.debug(f"siyuan POST status={resp.status_code}")
         if resp.status_code == 401:
             raise RuntimeError("SiYuan Token 无效或未开启 API 授权,请检查 Token")
         if resp.status_code == 404:
@@ -79,7 +77,7 @@ class SiYuanAdapter:
         try:
             data = resp.json()
         except ValueError as e:
-            logger.error(f"siyuan 响应不是 JSON: {resp.text[:200]}")
+            logger.error(f"siyuan 响应不是 JSON: {type(e).__name__}")
             raise RuntimeError(f"SiYuan 响应不是合法 JSON:{e}") from e
         return data
 
@@ -88,21 +86,21 @@ class SiYuanAdapter:
     # ─────────────────────────────────────────────────────────
     async def test_connection(self) -> tuple[bool, str | None]:
         """POST /api/notebook/lsNotebooks 试探。"""
-        logger.info(f"siyuan test_connection -> {self.endpoint}/api/notebook/lsNotebooks")
+        logger.info("siyuan test_connection")
         try:
             data = await self._post("/api/notebook/lsNotebooks", {})
         except RuntimeError as e:
             err = str(e)
-            logger.warning(f"siyuan test fail: {err}")
+            logger.warning(f"siyuan test fail: {type(e).__name__}")
             return False, err
         except Exception as e:
             err = f"未知错误:{type(e).__name__}:{e}"
-            logger.exception(f"siyuan test 异常: {e}")
+            logger.error(f"siyuan test 异常: {type(e).__name__}")
             return False, err
 
         if data.get("code") != 0:
             err = f"SiYuan 返回错误 code={data.get('code')} msg={data.get('msg')!r}"
-            logger.warning(f"siyuan test fail: {err}")
+            logger.warning("siyuan test fail: 服务返回错误")
             return False, err
 
         nb_count = len(data.get("data", {}).get("notebooks", []))
@@ -142,19 +140,16 @@ class SiYuanAdapter:
             try:
                 return await organize(self, req, settings)
             except (RuntimeError, ValueError, OSError) as exc:
+                logger.warning(f"siyuan 自动归档失败: {type(exc).__name__}")
                 return SaveResult(ok=False, error=str(exc))
         notebook_id = req.notebook_id or (self.config.defaultNotebook or "")
         if not notebook_id:
             err = "未指定 SiYuan 笔记本,请在弹窗选择或在 Options 设置默认笔记本"
-            logger.warning(f"siyuan save 拒绝: {err}")
+            logger.warning("siyuan save 拒绝: 未指定笔记本")
             return SaveResult(ok=False, error=err)
 
         target_doc = req.target_doc or self.config.defaultTargetDoc
-        content_len = len(req.content) if req.content else 0
-        logger.info(
-            f"siyuan save url={req.url} mode={req.mode!r} content_len={content_len} "
-            f"notebook_id={notebook_id!r} target_doc={target_doc!r}"
-        )
+        logger.info("siyuan save 追加文档" if target_doc else "siyuan save 新建文档")
 
         try:
             if target_doc:
@@ -165,12 +160,12 @@ class SiYuanAdapter:
                     return SaveResult(ok=False, error=f"SiYuan 笔记本不存在或不可用:{notebook_id}")
                 doc_id = await self._create_doc(notebook_id, req.title, req.url, req.content, req.mode)
         except RuntimeError as e:
-            logger.exception(f"siyuan save 失败: {e}")
+            logger.error(f"siyuan save 失败: {type(e).__name__}")
             return SaveResult(ok=False, error=str(e))
         except OSError as e:
-            logger.exception(f"siyuan save 本地处理失败: {e}")
+            logger.error(f"siyuan save 本地处理失败: {type(e).__name__}")
             return SaveResult(ok=False, error=f"本地生成 Markdown 失败:{e}")
-        logger.info(f"siyuan save ok url={req.url} mode={req.mode} doc={doc_id}")
+        logger.info("siyuan save ok")
         return SaveResult(ok=True, note_id=doc_id)
 
     # ─────────────────────────────────────────────────────────
@@ -183,14 +178,14 @@ class SiYuanAdapter:
         优先走 SiYuan 的 blocks SQL 索引,这是最稳定的文档清单来源。
         如果 SQL 不可用,再回退到文件树接口。
         """
-        logger.info(f"siyuan list_docs notebook={notebook_id}")
+        logger.info("siyuan list_docs")
         try:
             tree = await self._list_docs_by_sql(notebook_id)
             if tree:
                 logger.info(f"siyuan list_docs sql ok: {len(tree)} 个文档")
                 return tree
         except RuntimeError as e:
-            logger.warning(f"siyuan list_docs sql fallback: {e}")
+            logger.warning(f"siyuan list_docs sql fallback: {type(e).__name__}")
 
         tree = await self._list_docs_by_path(notebook_id, "/", set())
         logger.info(f"siyuan list_docs ok: 拼出 {len(tree)} 个根节点")
@@ -276,7 +271,7 @@ class SiYuanAdapter:
         返回 hPath + content,其中 content 是可用于 Obsidian/Markdown/RAG 的 Markdown。
         如果导出接口不可用,回退到 blocks SQL 拼接基础文本。
         """
-        logger.info(f"siyuan export markdown doc={doc_id}")
+        logger.info("siyuan export markdown")
         try:
             data = await self._post("/api/export/exportMdContent", {"id": doc_id})
             if data.get("code") != 0:
@@ -288,9 +283,9 @@ class SiYuanAdapter:
             content = str(payload.get("content") or "")
             if content.strip():
                 return h_path, content
-            logger.warning(f"siyuan export markdown empty, fallback sql doc={doc_id}")
+            logger.warning("siyuan export markdown empty, fallback sql")
         except RuntimeError as e:
-            logger.warning(f"siyuan export markdown fallback sql doc={doc_id}: {e}")
+            logger.warning(f"siyuan export markdown fallback sql: {type(e).__name__}")
         return await self._export_markdown_from_blocks(doc_id)
 
     async def _export_markdown_from_blocks(self, doc_id: str) -> tuple[str, str]:
@@ -371,7 +366,7 @@ class SiYuanAdapter:
         """新建 doc,正文使用统一 Markdown 模板。"""
         doc_name = f"{_safe_name(title)[:50]}-{date.today().isoformat()}"
         md = markdown_note(title, url, content, mode, include_frontmatter=True)
-        logger.info(f"siyuan createDocWithMd doc={doc_name} notebook={notebook_id} md_len={len(md)}")
+        logger.debug("siyuan createDocWithMd")
         data = await self._post(
             "/api/filetree/createDocWithMd",
             {"notebook": notebook_id, "path": doc_name, "markdown": md},
@@ -379,7 +374,6 @@ class SiYuanAdapter:
         if data.get("code") != 0:
             raise RuntimeError(f"创建 SiYuan 文档失败: code={data.get('code')} msg={data.get('msg')!r}")
         doc_id = data.get("data", "")
-        logger.info(f"siyuan createDocWithMd ok doc_id={doc_id}")
         return doc_id
 
     async def _append_to_doc(self, doc_path: str, markdown: str) -> str:
@@ -393,9 +387,9 @@ class SiYuanAdapter:
                 f"找不到 SiYuan 目标文档:{doc_path!r}。"
                 f"请确认文档存在,或在设置里填写正确的 block id / 文档路径。"
             )
-            logger.warning(f"siyuan append fail: {err}")
+            logger.warning("siyuan append fail: 找不到目标文档")
             raise RuntimeError(err)
-        logger.info(f"siyuan insertBlock parent_id={resolved} md_len={len(markdown)}")
+        logger.debug("siyuan insertBlock")
         data = await self._post(
             "/api/block/insertBlock",
             {"dataType": "markdown", "data": markdown, "parentID": resolved},
@@ -415,7 +409,7 @@ class SiYuanAdapter:
         失败返回空字符串(让 _append_to_doc 报错)。
         """
         if "/" not in doc_path and len(doc_path) >= 20:
-            logger.info(f"siyuan resolve: doc_path={doc_path!r} 视为 block id 直接使用")
+            logger.debug("siyuan resolve: 直接使用 block id")
             return doc_path
 
         raw = doc_path.strip().replace("'", "''")
@@ -425,21 +419,20 @@ class SiYuanAdapter:
             f"WHERE path = '{raw}' OR name = '{raw}' OR path = '{safe_name}' OR name = '{safe_name}' "
             "LIMIT 1"
         )
-        logger.info(f"siyuan resolve: doc_path={doc_path!r} sql 查询")
+        logger.debug("siyuan resolve: sql 查询")
         try:
             data = await self._post("/api/query/sql", {"stmt": sql})
         except RuntimeError as e:
-            logger.warning(f"siyuan 查询 doc_id 失败: {e}")
+            logger.warning(f"siyuan 查询 doc_id 失败: {type(e).__name__}")
             return ""
         if data.get("code") != 0:
-            logger.warning(f"siyuan SQL 失败: code={data.get('code')} msg={data.get('msg')!r}")
+            logger.warning("siyuan resolve: SQL 查询失败")
             return ""
         rows = data.get("data", [])
         if not rows:
-            logger.warning(f"siyuan resolve: 没找到 {doc_path!r}")
+            logger.warning("siyuan resolve: 没找到文档")
             return ""
         resolved = rows[0].get("id", "")
-        logger.info(f"siyuan resolve: {doc_path!r} -> {resolved}")
         return resolved
 
 
@@ -449,14 +442,6 @@ class SiYuanAdapter:
 def _safe_name(text: str) -> str:
     """把任意文本转成"只能含字母数字/-_"的文件名安全字符串(其他字符替成 _)。"""
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in text.strip()) or "tab"
-
-
-def _truncate(obj: Any, limit: int = 200) -> str:
-    """debug 日志里长对象截断,避免刷屏。"""
-    s = str(obj)
-    if len(s) > limit:
-        return s[:limit] + f"... (truncated, total {len(s)} chars)"
-    return s
 
 
 def _strip_siyuan_suffix(name: str) -> str:

@@ -51,7 +51,7 @@ if ($StartDesktop -and ($Ports.Desktop -ne 38474 -or $Ports.Backend -ne 38471 -o
 $BackendCommand = if ($env:OS -eq "Windows_NT") {
   "python -m dev_server --port $($Ports.Backend)"
 } else {
-  "python -m uvicorn dev_app:app --host 127.0.0.1 --port $($Ports.Backend) --reload"
+  "python -m uvicorn dev_app:app --host 127.0.0.1 --port $($Ports.Backend) --reload --no-access-log"
 }
 $AllTargets = @(
   @{

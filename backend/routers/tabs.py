@@ -1,4 +1,6 @@
 """当前在线浏览器的标签快照，仅保留在内存中。"""
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Depends, Header
 
 from routers import tab_groups
@@ -29,3 +31,19 @@ async def receive_tabs(
 async def get_tabs() -> list[TabData]:
     snapshots = tab_groups.open_tab_snapshots()
     return [tab for snapshot in snapshots for tab in snapshot] if snapshots else _legacy.copy()
+
+
+@router.get("/summary", summary="概览中的标签页总数和网页域名分布")
+async def tab_summary() -> dict[str, int | dict[str, int]]:
+    # 概览不需要页面标题、完整链接、图标。非网页标签只计入总数。
+    tabs = await get_tabs()
+    hosts: dict[str, int] = {}
+    for tab in tabs:
+        try:
+            parsed = urlsplit(tab.url)
+            host = (parsed.hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        if parsed.scheme in {"http", "https"} and host:
+            hosts[host] = hosts.get(host, 0) + 1
+    return {"total": len(tabs), "hosts": hosts}

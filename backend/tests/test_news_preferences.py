@@ -109,6 +109,37 @@ class NewsPreferencesTests(unittest.TestCase):
         self.assertFalse(sparse["player"]["positive_labels"])
         self.assertFalse(sparse["sale"]["positive_labels"])
 
+    def test_topic_filter_preserves_normalized_matches_and_boundaries(self) -> None:
+        cases = [
+            ("ai", "Mail", True),
+            ("ai", "文字 AI 教程", False),
+            ("ai", "&#65;I", False),
+            ("中文", "中[文](https://example.test/)", False),
+            ("x y", "x<span> y</span>", False),
+            ("hello", "HELLO", False),
+            ("strasse", "Straße", False),
+            ("读，写", "读  ，写", False),
+            ("ai", "https://example.org/ai", True),
+            ("ai", "<script>AI</script>正常内容", True),
+            ("++", "C++", False),
+            ("x", None, True),
+        ]
+        for term, content, allowed in cases:
+            with self.subTest(term=term, content=content):
+                matches = personalization.block_filter([{"kind": "topic", "value": term, "action": "block"}])
+                self.assertEqual(matches("a", None, "", content), allowed)
+
+    def test_topic_filter_skips_cleanup_when_no_term_can_match(self) -> None:
+        matches = personalization.block_filter([
+            {"kind": "topic", "value": "测试", "action": "block"},
+            {"kind": "topic", "value": "chat gpt", "action": "block"},
+        ])
+        with patch.object(personalization, "readable_text", wraps=personalization.readable_text) as clean:
+            self.assertTrue(matches("a", "author", "普通文章", "内容很长 " * 400))
+            self.assertEqual(clean.call_count, 0)
+        self.assertFalse(matches("a", None, "测试", "正文"))
+        self.assertFalse(matches("a", None, "标题", "Chat  GPT"))
+
     def test_placeholder_and_generic_terms_do_not_drive_recommendation(self) -> None:
         for content in ["<a href='https://example.org'>Comments</a>", "查看原文", "Read more…"]:
             self.assertFalse(semantic.body_embedding_text({"content": content}))

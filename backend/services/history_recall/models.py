@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -42,21 +43,49 @@ def identity(name: str, cfg: Any) -> dict[str, str] | None:
     return {"endpoint": base, "model": cfg.model, "token": digest}
 
 
-def settings(change: Grants | None = None) -> dict:
+def _resolve_grants(conn: sqlite3.Connection, change: Grants | None = None,
+                    revision: int | None = None) -> tuple[Grants, int, dict, bool]:
+    values = dict(conn.execute(
+        "SELECT name,value FROM history_recall_meta WHERE name IN ('grants','grants_revision')"
+    ))
+    current = int(values.get("grants_revision", 0))
+    if revision is not None and revision != current:
+        raise HTTPException(409, "搜索设置已更新，请确认后重试")
+    # 旧版 POST 仍整份保存，新版只修改本次操作的开关。
+    if change is not None and revision is None:
+        grants = change
+    else:
+        grants = Grants.model_validate_json(values["grants"]) if "grants" in values else Grants()
+        if change is not None:
+            grants = grants.model_copy(update=change.model_dump(exclude_unset=True))
     services = {name: identity(name, cfg) for name, cfg in configs().items()}
+    expired = False
+    for name, service in services.items():
+        token = getattr(grants, name)
+        if token and (not service or token != service["token"]):
+            if change is not None and name in change.model_fields_set:
+                raise HTTPException(409, "模型配置已更改，请刷新后重新授权")
+            setattr(grants, name, "")
+            expired = True
+    return grants, current, services, expired
+
+
+def settings(change: Grants | None = None, *, revision: int | None = None) -> dict:
+    if revision is not None and (change is None or len(change.model_fields_set) != 1):
+        raise HTTPException(422, "一次只能修改一项搜索设置")
     with connect() as conn:
-        row = conn.execute("SELECT value FROM history_recall_meta WHERE name='grants'").fetchone()
-        grants = change or (Grants.model_validate_json(row[0]) if row else Grants())
-        for name, service in services.items():
-            token = getattr(grants, name)
-            if token and (not service or token != service["token"]):
-                if change:
-                    raise HTTPException(409, "模型配置已更改，请刷新后重新授权")
-                setattr(grants, name, "")
-        if change or (row and row[0] != grants.model_dump_json()):
-            conn.execute("INSERT OR REPLACE INTO history_recall_meta VALUES('grants',?)",
-                         (grants.model_dump_json(),))
-    return {"grants": grants.model_dump(), "services": services}
+        # 普通搜索只读。保存和清理过期授权时，在同一写事务内重新核对最新设置。
+        if change is not None:
+            conn.execute("BEGIN IMMEDIATE")
+        grants, current, services, expired = _resolve_grants(conn, change, revision)
+        if expired and change is None:
+            conn.execute("BEGIN IMMEDIATE")
+            grants, current, services, expired = _resolve_grants(conn)
+        if change is not None or expired:
+            current += 1
+            conn.executemany("INSERT OR REPLACE INTO history_recall_meta VALUES(?,?)",
+                             [("grants", grants.model_dump_json()), ("grants_revision", str(current))])
+    return {"grants": grants.model_dump(), "services": services, "revision": current}
 
 
 def clean(text: str) -> str:

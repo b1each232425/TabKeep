@@ -12,6 +12,7 @@ import httpx
 
 from logger import logger
 from services.news import db, provider_credentials
+from services.news.feed_retry import retry_read
 
 
 GITHUB_API = "https://api.github.com"
@@ -125,7 +126,7 @@ async def _get_json(
     if parsed_url.scheme != "https" or parsed_url.hostname != "api.github.com":
         raise GitHubActivityError("GitHub 分页地址无效，已停止请求。")
     try:
-        response = await client.get(url, headers=headers, params=params)
+        response = await retry_read(lambda: client.get(url, headers=headers, params=params))
     except httpx.TimeoutException as error:
         raise GitHubActivityError("连接 GitHub 超时，动态将在下次同步时重试。") from error
     except httpx.HTTPError as error:

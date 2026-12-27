@@ -76,7 +76,7 @@ async def search_knowledge(
             vector_items = vector_rows_to_citations(vector_rows)
             vector_used = bool(vector_items)
         except Exception as exc:
-            logger.warning(f"向量检索失败,回退 FTS: {type(exc).__name__}: {exc}")
+            logger.warning(f"向量检索失败，回退 FTS: {type(exc).__name__}")
 
     merged = rrf_merge(fts_items, vector_items, candidate_limit * 3)
     rerank_used = False
@@ -89,8 +89,9 @@ async def search_knowledge(
             rerank_used = reranked.used
             rerank_message = reranked.message
         except Exception as exc:
-            rerank_message = f"Rerank 失败，已使用 RRF 排序: {type(exc).__name__}: {exc}"
-            logger.warning(rerank_message)
+            diagnostic = f"Rerank 失败，已使用 RRF 排序: {type(exc).__name__}"
+            rerank_message = f"{diagnostic}: {exc}"
+            logger.warning(diagnostic)
     merged = deduplicate_citations(merged)
     source_mode = "hybrid" if vector_used and fts_items else "vector" if vector_used else "fts"
     return KnowledgeSearchResponse(
@@ -226,8 +227,9 @@ async def hit_test_knowledge(
                     else vector_store.search(vectors[0], candidate_limit * 3)
                 )
             except Exception as exc:
-                vector_error = f"向量检索失败: {type(exc).__name__}: {exc}"
-                logger.warning(vector_error)
+                diagnostic = f"向量检索失败: {type(exc).__name__}"
+                vector_error = f"{diagnostic}: {exc}"
+                logger.warning(diagnostic)
         elif normalized_mode == "vector":
             return KnowledgeHitTestResponse(
                 ok=False,
@@ -326,8 +328,9 @@ async def hit_test_knowledge(
                     for index, item in enumerate(reranked.items, start=1)
                 ]
         except Exception as exc:
-            rerank_message = f"Rerank 失败，已使用 RRF 排序: {type(exc).__name__}: {exc}"
-            logger.warning(rerank_message)
+            diagnostic = f"Rerank 失败，已使用 RRF 排序: {type(exc).__name__}"
+            rerank_message = f"{diagnostic}: {exc}"
+            logger.warning(diagnostic)
 
     deduplicated = deduplicate_citations(result_items)
     result_items = [

@@ -41,3 +41,8 @@ def read_settings() -> dict:
 @router.post("/settings")
 def save_settings(change: Grants) -> dict:
     return models.settings(change)
+
+
+@router.put("/settings")
+def update_grant(change: Grants, revision: int) -> dict:
+    return models.settings(change, revision=revision)
