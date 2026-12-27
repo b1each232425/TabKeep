@@ -1,0 +1,42 @@
+.tk-rich { min-height:0; overflow:auto; position:relative; z-index:1; color:var(--ink,#16263c); line-height:1.8; font-size:15px; overflow-wrap:anywhere }
+.tk-rich>div:first-child,.tk-rich .tiptap { min-height:100%; }
+.tk-rich>div:first-child { display:flex; flex-direction:column }
+.tk-rich .tiptap { padding:12px var(--note-gutter,16px) 48px; outline:0; flex:1 }
+.tk-rich .tiptap>p:only-child:has(>br:only-child)::before { content:"写下想法或待办…"; opacity:.55; pointer-events:none; float:left; height:0 }
+.tk-rich :is(h1,h2,h3,h4) { font-size:1.16em; font-weight:650; margin:.4em 0 }
+.tk-rich h1 {font-size:1.4em}
+.tk-rich ul,.tk-rich ol { padding-left:1.7em; list-style:disc }
+.tk-rich ol {list-style:decimal}
+.tk-rich blockquote {border-left:3px solid var(--accent,#7db7e5); padding-left:12px}
+.tk-rich code {background:#8094ad24; padding:2px 4px; border-radius:4px}
+.tk-rich pre {white-space:pre-wrap}
+.tk-rich a {text-decoration:underline; color:var(--accent,#1769aa);cursor:pointer}
+.tk-rich img {max-width:100%;max-height:55vh;border-radius:6px;margin:6px 0}
+.tk-rich ul[data-type=taskList] {padding-left:16px;list-style:none}
+.tk-rich li[data-checked] {display:flex;gap:8px;position:relative}
+.tk-rich li[data-checked]>div {flex:1;min-width:0}
+.tk-rich li[data-checked]::before {content:"";position:absolute;left:-16px;top:6px;width:12px;height:16px;cursor:grab;background:radial-gradient(currentColor 1px,transparent 1.5px) 0 0/5px 5px;opacity:.3}
+.tk-rich li[data-checked]:hover::before {opacity:.8}
+.tk-rich input,.tk-sticky-markdown-preview input[type=checkbox] {accent-color:var(--accent,#1674bb);cursor:pointer;pointer-events:auto}
+.tk-rich li[data-checked=true]>div>p,.tk-sticky-markdown-preview li[data-done=true] {text-decoration:line-through;opacity:.64}
+.tk-hide-done :is(li[data-checked=true],li[data-done=true]):not(:has(li[data-checked=false],li[data-done=false])) {display:none}
+.tk-format-bubble,.tk-note-find {display:flex;align-items:center;gap:6px;background:var(--base,white);color:var(--ink,#153450);padding:5px 10px;position:relative;z-index:5}
+.tk-format-bubble {color:#143759;background:white;box-shadow:0 3px 16px #16263c33;border-radius:8px;border:1px solid #dae6f1}
+.tk-format-bubble button,.tk-note-find button {padding:5px;border-radius:4px;font-size:13px}
+.tk-format-bubble button:hover,.tk-note-find button:hover {background:#659aca24}
+.tk-note-find input {min-width:0;flex:1;background:transparent;border:1px solid #8094ad80;border-radius:6px;padding:4px 8px}
+.tk-note-archive {margin:auto;width:min(500px,94vw);max-height:80vh;border-radius:14px;color:#193450;padding:20px;box-shadow:0 16px 64px #10233530}
+.tk-note-archive::backdrop {background:#122a4544}
+.tk-note-archive header,.tk-note-archive footer {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tk-note-archive section {border-top:1px solid #dbe6f1;padding:12px 0}
+.tk-note-archive p {font-size:14px;color:#516780;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}
+.tk-note-archive button {color:#126aaa;font-size:14px;padding:4px 6px}
+.tk-note-archive button[data-danger] {color:#b53932}
+.tk-note-archive strong {overflow-wrap:anywhere}
+.tk-sticky-list-preview mark {background:#ffe49f;color:#492d14}
+
+
+.tk-note-group {position:relative}
+.tk-note-options {position:absolute;top:100%;left:0;z-index:15;background:var(--base,white);color:var(--ink,#172d45);padding:5px;border-radius:9px;box-shadow:0 4px 18px #152c4730;border:1px solid #8499b344}
+.tk-note-options button {display:flex;align-items:center;gap:9px;padding:6px 10px;white-space:nowrap;border-radius:6px;font-size:14px}
+.tk-note-options button:hover,.tk-note-options button[aria-pressed=true] {background:#658ec126}

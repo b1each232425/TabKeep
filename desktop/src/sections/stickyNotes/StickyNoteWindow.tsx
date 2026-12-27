@@ -17,7 +17,7 @@ import { DESKTOP_URL } from "../../api/client"
 import { FeedbackLog } from "../../components/primitives"
 import type { StickyNote, StickyNoteSurfaceMode } from "../../types"
 import { DEFAULT_STICKY_NOTE_COLOR } from "./stickyNoteModel"
-import { StickyNoteEditor } from "./StickyNoteEditor"
+import { requestStickyEditorFlush, StickyNoteEditor } from "./StickyNoteEditor"
 import { StickyNoteTileSurface } from "./StickyNoteTileSurface"
 
 type StickyNotesChangedPayload = {
@@ -94,7 +94,7 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
     switchingSurface.current = true
     try {
       if (flushEditor && surfaceModeRef.current === "editor") {
-        const saved = await requestStickyEditorFlush()
+        const saved = await flushBeforeLeaving(noteId)
         if (!saved) throw new Error("便签未能保存，暂时无法切换显示模式")
         setNote(saved)
       }
@@ -214,7 +214,7 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
         await getCurrentWindow().destroy()
         return
       }
-      const saved = await requestStickyEditorFlush()
+      const saved = await flushBeforeLeaving(note.id)
       if (!saved) throw new Error("便签未能保存，窗口保持打开")
       setNote(saved)
       await getCurrentWindow().destroy()
@@ -252,8 +252,8 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
     let unlisten: (() => void) | undefined
 
     getCurrentWindow().onCloseRequested((event) => {
-      if (closing.current) return
       event.preventDefault()
+      if (closing.current) return
       if (surfaceModeRef.current === "tile") void destroyWindow()
       else void flushAndDestroyWindow()
     }).then((value) => {
@@ -395,7 +395,7 @@ export function StickyNoteWindow({ initialSurfaceMode = "editor" }: StickyNoteWi
               note={note}
               compact
               categories={categories}
-              onSaved={setNote}
+              onSaved={saved => { setNote(saved); setError("") }}
               onToggleTile={toggleTile}
               tileOpen={false}
               onDelete={note.systemKind === "dailyPoetry" ? undefined : deleteNote}
@@ -455,15 +455,14 @@ async function postStickyWindowDebugResult(payload: unknown) {
   }
 }
 
-function requestStickyEditorFlush(): Promise<StickyNote | null> {
-  return new Promise((resolve) => {
-    let resolved = false
-    const done = (saved: StickyNote | null) => {
-      if (resolved) return
-      resolved = true
-      resolve(saved)
-    }
-    window.dispatchEvent(new CustomEvent("tk-sticky-request-flush", { detail: { done } }))
-    window.setTimeout(() => done(null), 2500)
-  })
+async function flushBeforeLeaving(id: string): Promise<StickyNote | null> {
+  let timer: number | undefined
+  try {
+    return await Promise.race([
+      requestStickyEditorFlush(id),
+      new Promise<null>(resolve => { timer = window.setTimeout(() => resolve(null), 2500) }),
+    ])
+  } finally {
+    window.clearTimeout(timer)
+  }
 }

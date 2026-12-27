@@ -1,5 +1,5 @@
 import { createMangaMonitor, regionNotice } from "../lib/mangaMonitor"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { MouseEvent } from "react"
 import { emit, listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
@@ -79,7 +79,10 @@ export function CaptureOverlay() {
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !finishingRef.current) {
         finishingRef.current = true
-        cancelScreenSelection().catch(() => undefined)
+        cancelScreenSelection().catch((err) => {
+          finishingRef.current = false
+          setNotice(`取消截图失败：${errorMessage(err)}，请再按 Esc 重试`)
+        })
       }
     }
     window.addEventListener("keydown", handleKey)
@@ -157,26 +160,47 @@ export function CaptureOverlay() {
   )
 }
 
-export function OcrResultWindow() {
-  const [result, setResult] = useState<OcrFlowResult | null>(null)
+function useResultCopy(result: OcrFlowResult | SelectionTranslateResult | null, setNotice: (text: string) => void) {
+  const attempt = useRef(0)
+  // 复制完成时窗口可能已显示另一张截图或另一条译文。
+  useLayoutEffect(() => () => { attempt.current += 1 }, [result])
+  return async (value?: string | null) => {
+    if (!value) return
+    const id = ++attempt.current
+    try {
+      await navigator.clipboard.writeText(value)
+      if (id === attempt.current) setNotice("已复制")
+    } catch (err) {
+      if (id === attempt.current) setNotice(`复制失败：${errorMessage(err)}`)
+    }
+  }
+}
+
+function useWindowResult<T extends OcrFlowResult | SelectionTranslateResult>(
+  eventName: string,
+  getLatest: () => Promise<T | null>,
+) {
+  const [result, setResult] = useState<T | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let disposed = false
     let received = false
-    const display = (value: OcrFlowResult | null) => {
+    const display = (value: T | null) => {
       setResult(value)
       setNotice(value?.message ?? null)
     }
-    listen<OcrFlowResult | null>("ocr-result-updated", (event) => {
+    // 先订阅再读取快照。读取期间收到的新事件优先，避免旧进度覆盖已完成的结果。
+    listen<T | null>(eventName, (event) => {
       if (disposed) return
       received = true
       display(event.payload)
     }).then(async (stop) => {
       if (disposed) return stop()
       unlisten = stop
-      const initial = await getLatestOcrResult()
+      if (received) return
+      const initial = await getLatest()
       if (!disposed && !received) display(initial)
     }).catch((err) => {
       if (!disposed && !received) setNotice(errorMessage(err))
@@ -185,22 +209,18 @@ export function OcrResultWindow() {
       disposed = true
       unlisten?.()
     }
-  }, [])
+  }, [eventName, getLatest])
 
-  const copy = async (value?: string | null) => {
-    if (!value) return
-    try {
-      await navigator.clipboard.writeText(value)
-      setNotice("已复制")
-    } catch (err) {
-      setNotice(`复制失败: ${errorMessage(err)}`)
-    }
-  }
+  const copy = useResultCopy(result, setNotice)
+  return { result, setResult, notice, setNotice, copy }
+}
+
+export function OcrResultWindow() {
+  const { result, setResult, notice, setNotice, copy } = useWindowResult("ocr-result-updated", getLatestOcrResult)
 
   const translateRecognized = async () => {
     if (!result?.text || result.phase === "translate") return
-    const source = { ...result, error: null }
-    const pending = { ...result, error: null, phase: "translate" as const }
+    const pending = { ...result, error: null, model: null, message: null, phase: "translate" as const }
     setResult(pending)
     setNotice(null)
     try {
@@ -208,9 +228,10 @@ export function OcrResultWindow() {
         { text: result.text, sourceLang: "auto", targetLang: "简体中文" },
         "/input_translate",
       )
-      setResult(current => current === pending ? { ...source, translatedText, model } : current)
+      if (!translatedText?.trim()) throw new Error("未收到译文，请重试")
+      setResult(current => current === pending ? { ...pending, ok: true, phase: "done", translatedText, model } : current)
     } catch (err) {
-      setResult(current => current === pending ? { ...result, error: errorMessage(err) } : current)
+      setResult(current => current === pending ? { ...pending, ok: false, phase: "error", error: errorMessage(err) } : current)
     }
   }
 
@@ -251,7 +272,7 @@ export function OcrResultWindow() {
                 <Languages className="h-4 w-4" />
               </button>
             )}
-            <button className="tk-icon-button" onClick={() => copy(result?.text)} title="复制识别文本">
+            <button className="tk-icon-button" disabled={!result?.text} onClick={() => copy(result?.text)} title="复制识别文本">
               <Copy className="h-4 w-4" />
             </button>
           </div>
@@ -267,6 +288,7 @@ export function OcrResultWindow() {
             <h2 className="tk-panel-title">译文{result.model ? ` · ${result.model}` : ""}</h2>
             <button
               className="tk-icon-button"
+              disabled={!result.translatedText}
               onClick={() => copy(result.translatedText)}
               title="复制译文">
               <Copy className="h-4 w-4" />
@@ -308,6 +330,55 @@ function Dialogue({ text, width, fontSize, erase }: ReturnType<typeof buildInlin
   )}</span>
 }
 
+function subscribeRegionWindow(
+  configRef: { current: RegionBoxConfig },
+  setConfig: (config: RegionBoxConfig) => void,
+  syncGeometry: () => void,
+  showResult: (result: OcrFlowResult | null) => void,
+  showError?: (message: string) => void,
+) {
+  const win = getCurrentWindow()
+  const initial = configRef.current
+  const stops: (() => void)[] = []
+  let disposed = false
+  let movedBeforeReady = false
+  const report = (err: unknown) => { if (!disposed) showError?.(errorMessage(err)) }
+  const track = async (subscription: Promise<() => void>) => {
+    const stop = await subscription
+    // 开发环境重新挂载或窗口快速关闭时，注册可能晚于清理完成。
+    if (disposed) stop()
+    else stops.push(stop)
+  }
+  const geometry = () => {
+    if (disposed) return
+    if (configRef.current === initial) movedBeforeReady = true
+    else syncGeometry()
+  }
+  const apply = (value: RegionBoxConfig) => {
+    if (disposed) return
+    configRef.current = value
+    setConfig(value)
+    if (movedBeforeReady) syncGeometry()
+    movedBeforeReady = false
+  }
+
+  void track(listen<RegionBoxConfig>("region-config-updated", event => apply(event.payload)))
+    .catch(report).then(async () => {
+      if (disposed || configRef.current !== initial) return
+      const value = await getRegionBoxConfig()
+      if (configRef.current === initial) apply(value)
+    }).catch(report)
+  void track(win.onMoved(geometry)).catch(report)
+  void track(win.onResized(geometry)).catch(report)
+  void track(listen<OcrFlowResult | null>("region-result-updated", event => {
+    if (!disposed) showResult(event.payload)
+  })).catch(report)
+  return () => {
+    disposed = true
+    stops.forEach(stop => stop())
+  }
+}
+
 export function RegionBoxWindow() {
   const [repairs, setRepairs] = useState<Record<string, string>>({})
   const [original, setOriginal] = useState(false)
@@ -318,10 +389,6 @@ export function RegionBoxWindow() {
   const [config, setConfig] = useState<RegionBoxConfig>(DEFAULT_REGION_BOX_CONFIG)
   const [result, setResult] = useState<OcrFlowResult | null>(null)
   const configRef = useRef(config)
-
-  useEffect(() => {
-    configRef.current = config
-  }, [config])
 
   useEffect(() => {
     const previousHtmlBg = document.documentElement.style.background
@@ -335,10 +402,7 @@ export function RegionBoxWindow() {
 
     const currentWindow = getCurrentWindow()
     let timer: number | undefined
-    let unlistenMoved: (() => void) | undefined
-    let unlistenResized: (() => void) | undefined
-    let unlistenConfig: (() => void) | undefined
-    let unlistenResult: (() => void) | undefined
+    let disposed = false
 
     const syncGeometry = () => {
       if (timer) window.clearTimeout(timer)
@@ -348,13 +412,17 @@ export function RegionBoxWindow() {
             currentWindow.outerPosition(),
             currentWindow.innerSize(),
           ])
+          const current = configRef.current
+          if (disposed || (current.x === position.x && current.y === position.y &&
+              current.width === size.width && current.height === size.height)) return
           const next = await setRegionBoxConfig({
-            ...configRef.current,
+            ...current,
             x: position.x,
             y: position.y,
             width: size.width,
             height: size.height,
           })
+          if (disposed || configRef.current !== current) return
           configRef.current = next
           setConfig(next)
         } catch {
@@ -363,33 +431,14 @@ export function RegionBoxWindow() {
       }, 140)
     }
 
-    getRegionBoxConfig().then((value) => {
-      configRef.current = value
-      setConfig(value)
-    })
-    currentWindow.onMoved(syncGeometry).then((value) => {
-      unlistenMoved = value
-    })
-    currentWindow.onResized(syncGeometry).then((value) => {
-      unlistenResized = value
-    })
-    listen<RegionBoxConfig>("region-config-updated", (event) => {
-      configRef.current = event.payload
-      setConfig(event.payload)
-    }).then((value) => {
-      unlistenConfig = value
-    })
-    listen<OcrFlowResult | null>("region-result-updated", (event) => {
-      setResult(event.payload)
-    }).then((value) => {
-      unlistenResult = value
+    const unsubscribe = subscribeRegionWindow(configRef, setConfig, syncGeometry, value => {
+      setRepairs({})
+      setResult(value)
     })
     return () => {
+      disposed = true
       if (timer) window.clearTimeout(timer)
-      unlistenMoved?.()
-      unlistenResized?.()
-      unlistenConfig?.()
-      unlistenResult?.()
+      unsubscribe()
       document.documentElement.style.background = previousHtmlBg
       document.body.style.background = previousBodyBg
       document.documentElement.classList.remove("tk-region-window-root")
@@ -545,9 +594,10 @@ export function RegionPanelWindow() {
   const [mode, setMode] = useState<"normal" | "subtitle" | "manga">("normal")
   const mangaMode = mode === "manga"
   const [setup, setSetup] = useState<"live" | "once" | null>(null)
-  const [busy, setBusy] = useState<"translate" | null>(null)
+  const [busy, setBusy] = useState<"translate" | "stopping" | null>(null)
+  const actionPending = useRef(false)
   const [liveMonitoring, setLiveMonitoring] = useState(false)
-  const retryPage = useRef<(() => void) | null>(null)
+  const retryLive = useRef<(() => void) | null>(null)
   const [canRetry, setCanRetry] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const configRef = useRef(config)
@@ -558,12 +608,7 @@ export function RegionPanelWindow() {
   const lastObservedTextRef = useRef("")
   const lastRequestedCaptionRef = useRef("")
   const emptySamplesRef = useRef(0)
-  const translationInFlightRef = useRef(false)
   const languageOptions = ["auto", "简体中文", "English", "日本語", "한국어", "Français", "Deutsch"]
-
-  useEffect(() => {
-    configRef.current = config
-  }, [config])
 
   useEffect(() => {
     const previousHtmlBg = document.documentElement.style.background
@@ -585,10 +630,7 @@ export function RegionPanelWindow() {
   }, [])
 
   useEffect(() => {
-    let unlistenResult: (() => void) | undefined
-    let unlistenConfig: (() => void) | undefined
-    let unlistenMoved: (() => void) | undefined
-    let unlistenResized: (() => void) | undefined
+    let disposed = false
     let geometryTimer: number | undefined
     const currentWindow = getCurrentWindow()
 
@@ -601,6 +643,7 @@ export function RegionPanelWindow() {
             currentWindow.innerSize(),
           ])
           const current = configRef.current
+          if (disposed) return
           if (
             current.panelX === position.x &&
             current.panelY === position.y &&
@@ -616,6 +659,7 @@ export function RegionPanelWindow() {
             panelWidth: size.width,
             panelHeight: size.height,
           })
+          if (disposed || configRef.current !== current) return
           configRef.current = next
           setConfig(next)
         } catch {
@@ -624,50 +668,18 @@ export function RegionPanelWindow() {
       }, 140)
     }
 
-    getRegionBoxConfig().then((value) => {
-      configRef.current = value
-      setConfig(value)
-    })
-    currentWindow.onMoved(syncPanelGeometry).then((value) => {
-      unlistenMoved = value
-    })
-    currentWindow.onResized(syncPanelGeometry).then((value) => {
-      unlistenResized = value
-    })
-    listen<RegionBoxConfig>("region-config-updated", (event) => {
-      configRef.current = event.payload
-      setConfig(event.payload)
-    }).then((value) => {
-      unlistenConfig = value
-    })
-    listen<OcrFlowResult | null>("region-result-updated", (event) => {
-      setResult(event.payload)
-      if (!event.payload) return
-      setNotice(regionNotice(event.payload))
-      if (event.payload.phase !== "translate") {
-        setBusy(null)
-      }
-    }).then((value) => {
-      unlistenResult = value
-    })
+    const unsubscribe = subscribeRegionWindow(configRef, setConfig, syncPanelGeometry, value => {
+      setResult(value)
+      if (value) setNotice(regionNotice(value))
+    }, setNotice)
     return () => {
+      disposed = true
       if (geometryTimer) window.clearTimeout(geometryTimer)
-      unlistenMoved?.()
-      unlistenResized?.()
-      unlistenConfig?.()
-      unlistenResult?.()
+      unsubscribe()
     }
   }, [])
 
-  const copy = async (value?: string | null) => {
-    if (!value) return
-    try {
-      await navigator.clipboard.writeText(value)
-      setNotice("已复制")
-    } catch (err) {
-      setNotice(`复制失败: ${errorMessage(err)}`)
-    }
-  }
+  const copy = useResultCopy(result, setNotice)
 
   const close = async () => {
     liveMonitoringRef.current = false
@@ -701,99 +713,95 @@ export function RegionPanelWindow() {
     }
   }
 
-  async function startRegion(action: "live" | "once") {
-    if (liveMonitoringRef.current || busy) return
+  async function startRegion(action: "live" | "once", installed = false) {
+    if (liveMonitoringRef.current || actionPending.current || (setup && !installed)) return
+    const generation = liveGenerationRef.current
+    actionPending.current = true
     setBusy("translate")
     try {
-      const packages = await backendRequest<{ id: string; installed: boolean }[]>("GET", "/ocr/components")
-      if (!packages.some(p => p.id === (mangaMode ? "manga" : "paddle") && p.installed)) {
-        setSetup(action)
+      if (!installed) {
+        const packages = await backendRequest<{ id: string; installed: boolean }[]>("GET", "/ocr/components")
+        if (generation !== liveGenerationRef.current) return
+        if (!packages.some(p => p.id === (mangaMode ? "manga" : "paddle") && p.installed)) {
+          setSetup(action)
+          return
+        }
+      }
+      if (action === "live") {
+        await startLiveMonitoring(generation)
         return
       }
-      if (action === "live") await toggleLiveMonitoring()
-      else await runTranslate()
-    } catch (err) {
-      setNotice(errorMessage(err))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const runTranslate = async () => {
-    if (liveMonitoringRef.current) return
-    setBusy("translate")
-    setNotice("正在识别并翻译区域...")
-    try {
+      setNotice("正在识别并翻译区域...")
       const value = await runRegionTranslate(mangaMode)
+      if (generation !== liveGenerationRef.current) return
       setResult(value)
       setNotice(regionNotice(value))
     } catch (err) {
-      setNotice(errorMessage(err))
+      if (generation === liveGenerationRef.current) setNotice(errorMessage(err))
     } finally {
+      actionPending.current = false
       setBusy(null)
     }
   }
 
   const stopLiveMonitoring = async () => {
+    if (!liveMonitoringRef.current || actionPending.current) return
+    actionPending.current = true
+    setBusy("stopping")
     liveMonitoringRef.current = false
-    liveGenerationRef.current += 1
+    const generation = ++liveGenerationRef.current
     setLiveMonitoring(false)
     const previousPassThrough = previousPassThroughRef.current
     previousPassThroughRef.current = null
-    if (previousPassThrough !== null) {
-      try {
+    try {
+      if (previousPassThrough !== null) {
         const next = await setRegionBoxPassthrough(previousPassThrough)
+        if (generation !== liveGenerationRef.current) return
         configRef.current = next
         setConfig(next)
-      } catch (err) {
-        setNotice(`实时监测已停止，但无法恢复区域控制状态：${errorMessage(err)}`)
-        return
       }
+      setNotice("已停止自动翻译")
+    } catch (err) {
+      if (generation === liveGenerationRef.current) setNotice(`实时监测已停止，但无法恢复区域控制状态：${errorMessage(err)}`)
+    } finally {
+      actionPending.current = false
+      setBusy(null)
     }
-    setNotice("已停止自动翻译")
   }
 
-  const toggleLiveMonitoring = async () => {
-    if (liveMonitoringRef.current) {
-      await stopLiveMonitoring()
-      return
-    }
-    try {
-      const currentConfig = await getRegionBoxConfig()
-      configRef.current = currentConfig
-      setConfig(currentConfig)
-      const previousPassThrough = currentConfig.passThrough
-      const next = await setRegionBoxPassthrough(true)
-      configRef.current = next
-      setConfig(next)
-      previousPassThroughRef.current = previousPassThrough
-      if (result?.translatedText) {
-        const clearedResult: OcrFlowResult = {
-          ...result,
-          translatedText: null,
-          translatedRegions: [],
-          model: null,
-          phase: "ocr",
-          message: "实时监测已开启",
-        }
-        setResult(clearedResult)
-        try {
-          await emit("region-result-updated", clearedResult)
-        } catch {
-          // 实时识别仍可运行，结果框更新失败不会影响采样。
-        }
+  const startLiveMonitoring = async (generation: number) => {
+    const currentConfig = await getRegionBoxConfig()
+    if (generation !== liveGenerationRef.current) return
+    const next = await setRegionBoxPassthrough(true)
+    if (generation !== liveGenerationRef.current) return
+    configRef.current = next
+    setConfig(next)
+    previousPassThroughRef.current = currentConfig.passThrough
+    if (result?.translatedText) {
+      const clearedResult: OcrFlowResult = {
+        ...result,
+        translatedText: null,
+        translatedRegions: [],
+        model: null,
+        phase: "ocr",
+        message: "实时监测已开启",
       }
-      lastObservedCaptionRef.current = ""
-      lastObservedTextRef.current = ""
-      lastRequestedCaptionRef.current = ""
-      emptySamplesRef.current = 0
-      liveGenerationRef.current += 1
-      liveMonitoringRef.current = true
-      setLiveMonitoring(true)
-      setNotice(mangaMode ? "翻页后请稍停，画面稳定后自动翻译" : "字幕变化后自动翻译")
-    } catch (err) {
-      setNotice(errorMessage(err))
+      setResult(clearedResult)
+      try {
+        await emit("region-result-updated", clearedResult)
+      } catch {
+        // 实时识别仍可运行，结果框更新失败不会影响采样。
+      }
+      if (generation !== liveGenerationRef.current) return
     }
+    lastObservedCaptionRef.current = ""
+    lastObservedTextRef.current = ""
+    lastRequestedCaptionRef.current = ""
+    emptySamplesRef.current = 0
+    liveGenerationRef.current += 1
+    liveMonitoringRef.current = true
+    setLiveMonitoring(true)
+    setNotice(mangaMode ? "翻页后请稍停，画面稳定后自动翻译" : "字幕变化后自动翻译")
   }
 
   useEffect(() => {
@@ -802,8 +810,8 @@ export function RegionPanelWindow() {
     let timer: number | undefined
     const generation = liveGenerationRef.current
     const current = () => active && generation === liveGenerationRef.current
+    setCanRetry(false)
     if (mangaMode) {
-      setCanRetry(false)
       const monitor = createMangaMonitor({
         current,
         read: regionFrameKey,
@@ -813,7 +821,7 @@ export function RegionPanelWindow() {
         retryable: setCanRetry,
         error: errorMessage,
       })
-      retryPage.current = monitor.retry
+      retryLive.current = monitor.retry
       const scan = async () => {
         const delay = await monitor.scan()
         if (current()) timer = window.setTimeout(scan, delay)
@@ -821,7 +829,7 @@ export function RegionPanelWindow() {
       void scan()
       return () => {
         active = false
-        retryPage.current = null
+        retryLive.current = null
         window.clearTimeout(timer)
       }
     }
@@ -832,6 +840,8 @@ export function RegionPanelWindow() {
       if (cache.size > 80) cache.delete(cache.keys().next().value!)
     }
     let previous = ""
+    // 停止监测时已有请求可能还在执行，不能占用下一次监测的翻译机会。
+    let translating = false
 
     const translateCaption = (fingerprint: string) => {
       if (
@@ -839,7 +849,7 @@ export function RegionPanelWindow() {
         generation !== liveGenerationRef.current ||
         lastObservedCaptionRef.current !== fingerprint ||
         lastRequestedCaptionRef.current === fingerprint ||
-        translationInFlightRef.current
+        translating
       ) {
         return
       }
@@ -847,30 +857,31 @@ export function RegionPanelWindow() {
       const sourceText = lastObservedTextRef.current
       if (!sourceText) return
       lastRequestedCaptionRef.current = fingerprint
-      translationInFlightRef.current = true
+      translating = true
+      setCanRetry(false)
       setNotice("正在翻译字幕…")
       void Promise.resolve(cache.get(fingerprint) ?? translateRegionLiveText(sourceText))
         .then(async (translated) => {
-          remember(fingerprint, translated)
-          if (
-            !active ||
-            generation !== liveGenerationRef.current ||
-            lastObservedCaptionRef.current !== fingerprint
-          ) {
-            return
+          if (!current()) return
+          if (!translated.ok || !translated.translatedText?.trim()) {
+            throw new Error(translated.error || "未收到译文")
           }
+          remember(fingerprint, translated)
+          if (lastObservedCaptionRef.current !== fingerprint) return
           lastRequestedCaptionRef.current = fingerprint
           await emit("region-result-updated", translated)
+          if (!current() || lastObservedCaptionRef.current !== fingerprint) return
           setResult(translated)
           setNotice("字幕翻译完成")
         })
         .catch((err) => {
-          if (active && generation === liveGenerationRef.current) {
+          if (current() && lastObservedCaptionRef.current === fingerprint) {
+            setCanRetry(true)
             setNotice(`字幕翻译失败：${errorMessage(err)}`)
           }
         })
         .finally(() => {
-          translationInFlightRef.current = false
+          translating = false
           const latestCaption = lastObservedCaptionRef.current
           if (
             active &&
@@ -881,6 +892,12 @@ export function RegionPanelWindow() {
             translateCaption(latestCaption)
           }
         })
+    }
+
+    retryLive.current = () => {
+      if (!current() || translating || !lastObservedCaptionRef.current) return
+      lastRequestedCaptionRef.current = ""
+      translateCaption(lastObservedCaptionRef.current)
     }
 
     const poll = async () => {
@@ -897,6 +914,7 @@ export function RegionPanelWindow() {
         if (!fingerprint) {
           emptySamplesRef.current += 1
           if (lastObservedCaptionRef.current && emptySamplesRef.current >= 2) {
+            setCanRetry(false)
             lastObservedCaptionRef.current = ""
             lastObservedTextRef.current = ""
             lastRequestedCaptionRef.current = ""
@@ -914,6 +932,7 @@ export function RegionPanelWindow() {
         } else {
           emptySamplesRef.current = 0
           if (fingerprint !== lastObservedCaptionRef.current) {
+            setCanRetry(false)
             lastObservedCaptionRef.current = fingerprint
             lastObservedTextRef.current = caption
             const pendingResult: OcrFlowResult = {
@@ -944,6 +963,11 @@ export function RegionPanelWindow() {
     void poll()
     return () => {
       active = false
+      retryLive.current = null
+      cache.clear()
+      lastObservedTextRef.current = ""
+      lastObservedCaptionRef.current = ""
+      lastRequestedCaptionRef.current = ""
       if (timer) window.clearTimeout(timer)
     }
   }, [liveMonitoring, mangaMode])
@@ -951,10 +975,12 @@ export function RegionPanelWindow() {
   useEffect(() => {
     const restore = () => { void emit("region-original", false) }
     const down = (e: KeyboardEvent) => {
-      if (!e.altKey || e.repeat) return
+      if (!e.altKey || e.repeat || setup) return
       if (e.code === "KeyO") void emit("region-original", true)
-      else if (!busy && e.code === "KeyM" && mode !== "normal") void toggleLiveMonitoring()
-      else if (!busy && !liveMonitoring && e.code === "KeyT") void runTranslate()
+      else if (!busy && e.code === "KeyM" && mode !== "normal") {
+        if (liveMonitoring) void stopLiveMonitoring()
+        else void startRegion("live")
+      } else if (!busy && !liveMonitoring && e.code === "KeyT") void startRegion("once")
       else if (!busy && !liveMonitoring && e.code === "KeyP") void togglePassthrough()
       else if (!busy && !liveMonitoring && e.code === "KeyR" && configRef.current.passThrough) void togglePassthrough()
       else return
@@ -1085,16 +1111,16 @@ export function RegionPanelWindow() {
         </select>
         <Button
           className="h-8"
-          onClick={liveMonitoring ? () => retryPage.current?.() : () => void startRegion("once")}
-          disabled={busy !== null || (liveMonitoring && !(mangaMode && canRetry))}>
+          onClick={liveMonitoring ? () => retryLive.current?.() : () => void startRegion("once")}
+          disabled={busy !== null || (liveMonitoring && !canRetry)}>
           <Languages className={`h-4 w-4 ${busy === "translate" ? "animate-pulse" : ""}`} />
-          {liveMonitoring && mangaMode ? "重译本页" : busy === "translate" ? "翻译中" : "翻译"}
+          {liveMonitoring && mangaMode ? "重译本页" : liveMonitoring && canRetry ? "重试翻译" : busy === "translate" ? "翻译中" : "翻译"}
         </Button>
         {mode !== "normal" && (
         <Button
           className="h-8"
           variant={liveMonitoring ? "primary" : "ghost"}
-          onClick={liveMonitoring ? toggleLiveMonitoring : () => void startRegion("live")}
+          onClick={liveMonitoring ? stopLiveMonitoring : () => void startRegion("live")}
           disabled={busy !== null}
           aria-pressed={liveMonitoring}
           title="内容变化后自动翻译">
@@ -1106,7 +1132,7 @@ export function RegionPanelWindow() {
           className="h-8"
           variant="ghost"
           onClick={togglePassthrough}
-          disabled={liveMonitoring}>
+          disabled={liveMonitoring || !!busy}>
           <MousePointer2 className="h-4 w-4" />
           {config.passThrough ? "编辑" : "穿透"}
         </Button>
@@ -1115,8 +1141,7 @@ export function RegionPanelWindow() {
       {setup && <Dialog open title="文字识别" onClose={() => setSetup(null)}>
         <OcrComponents only={mangaMode ? "manga" : "paddle"} onReady={() => {
           setSetup(null)
-          if (setup === "live") void toggleLiveMonitoring()
-          else void runTranslate()
+          void startRegion(setup, true)
         }} />
       </Dialog>}
       {mangaMode && <div className="mt-1 text-xs text-slate-600">
@@ -1154,8 +1179,7 @@ export function RegionPanelWindow() {
 }
 
 export function SelectionPanelWindow() {
-  const [result, setResult] = useState<SelectionTranslateResult | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const { result, notice, setNotice, copy } = useWindowResult("selection-result-updated", getLatestSelectionTranslateResult)
 
   useEffect(() => {
     const previousHtmlBg = document.documentElement.style.background
@@ -1175,40 +1199,6 @@ export function SelectionPanelWindow() {
       root?.classList.remove("tk-region-panel-window-root")
     }
   }, [])
-
-  useEffect(() => {
-    let unlistenResult: (() => void) | undefined
-    getLatestSelectionTranslateResult()
-      .then((value) => {
-        if (value) {
-          setResult(value)
-          setNotice(value.message ?? null)
-        }
-      })
-      .catch((err) => setNotice(errorMessage(err)))
-    listen<SelectionTranslateResult>("selection-result-updated", (event) => {
-      setResult(event.payload)
-      setNotice(
-        event.payload.message ??
-          (event.payload.ok ? "完成" : event.payload.error ?? "未完成"),
-      )
-    }).then((value) => {
-      unlistenResult = value
-    })
-    return () => {
-      unlistenResult?.()
-    }
-  }, [])
-
-  const copy = async (value?: string | null) => {
-    if (!value) return
-    try {
-      await navigator.clipboard.writeText(value)
-      setNotice("已复制")
-    } catch (err) {
-      setNotice(`复制失败: ${errorMessage(err)}`)
-    }
-  }
 
   const close = async () => {
     try {

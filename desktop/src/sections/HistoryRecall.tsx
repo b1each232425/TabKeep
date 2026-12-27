@@ -19,6 +19,7 @@ type Props = {
 }
 type Feature = "rewrite" | "vector" | "rerank"
 type Settings = {
+  revision: number
   grants: Record<Feature, string> & { collections: boolean }
   services: Record<Feature, { token: string; endpoint: string; model: string } | null>
 }
@@ -88,6 +89,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
   const [result, setResult] = useState<Result>()
   const [updated, setUpdated] = useState<Result>()
   const [settings, setSettings] = useState<Settings>()
+  const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState<Status>()
   const [error, setError] = useState("")
   const [busy, setBusy] = useState("")
@@ -98,6 +100,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
   const [feedback, setFeedback] = useState("")
   const serial = useRef(0)
   const detail = useRef(0)
+  const grantsRequest = useRef({ id: 0, writing: false })
   const touched = useRef(false)
   const c = result?.conditions
   const sites = c?.sites && !query?.domainOnly
@@ -105,11 +108,19 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
 
   useEffect(() => {
     let active = true
-    void backendRequest<Settings>("GET", path + "settings")
-      .then((s) => {
-        if (active) setSettings(s)
-      })
-      .catch((e) => setError(message(e)))
+    function refreshSettings() {
+      if (grantsRequest.current.writing) return
+      const id = ++grantsRequest.current.id
+      void backendRequest<Settings>("GET", path + "settings")
+        .then((s) => {
+          if (id === grantsRequest.current.id) setSettings(s)
+        })
+        .catch((e) => {
+          if (id === grantsRequest.current.id) setError(message(e))
+        })
+    }
+    refreshSettings()
+    window.addEventListener("focus", refreshSettings)
     let timer: number | undefined
     function refreshStatus() {
       void backendRequest<Status>("GET", path + "status")
@@ -123,6 +134,8 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
     refreshStatus()
     return () => {
       active = false
+      grantsRequest.current.id++
+      window.removeEventListener("focus", refreshSettings)
       window.clearTimeout(timer)
       serial.current++
       detail.current++
@@ -135,6 +148,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
     setContext(undefined)
   }
   async function find(next: Query, more = false) {
+    if (grantsRequest.current.writing) return
     const id = ++serial.current
     setError("")
     setFeedback("")
@@ -183,6 +197,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
     if (query) void find(query)
   }, [query, browser])
   function submit(q: string) {
+    if (grantsRequest.current.writing) return
     setInput(q)
     setQuery({ q: q.trim(), sort: "auto" })
   }
@@ -233,7 +248,11 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
     }
   }
   async function grant(patch: Partial<Settings["grants"]>) {
-    if (!settings) return
+    if (!settings || grantsRequest.current.writing) return
+    // 保存期间阻止重复操作，晚到的旧窗口快照也不能覆盖本次结果。
+    const id = ++grantsRequest.current.id
+    grantsRequest.current.writing = true
+    setSaving(true)
     serial.current++
     setBusy("")
     setUpdated(undefined)
@@ -243,9 +262,24 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
     setQuery(undefined)
     setError("")
     try {
-      setSettings(await backendRequest<Settings>("POST", path + "settings", { ...settings.grants, ...patch }))
+      const next = await backendRequest<Settings>("PUT", path + "settings?revision=" + settings.revision, patch)
+      if (id === grantsRequest.current.id) setSettings(next)
     } catch (e) {
+      if (id !== grantsRequest.current.id) return
       setError(message(e))
+      // 冲突或响应丢失后只回读，不自动重放授权。
+      try {
+        const latest = await backendRequest<Settings>("GET", path + "settings")
+        if (id === grantsRequest.current.id) setSettings(latest)
+      } catch {
+        if (id === grantsRequest.current.id) {
+          setSettings(undefined)
+          setError("无法确认搜索设置，请重新打开智能回溯后检查。")
+        }
+      }
+    } finally {
+      grantsRequest.current.writing = false
+      if (id === grantsRequest.current.id) setSaving(false)
     }
   }
 
@@ -270,7 +304,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
           onChange={setInput}
           maxLength={512}
         />
-        <Button type="submit">搜索</Button>
+        <Button type="submit" disabled={saving}>搜索</Button>
       </form>
       {error && <Notice tone="warning">{error}</Notice>}
       <Toast message={feedback} onClose={() => setFeedback("")} />
@@ -279,6 +313,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
           <div>
             <Switch
               label="同时检索已建立索引的网页收藏"
+              disabled={saving}
               checked={settings.grants.collections}
               onChange={(collections) => void grant({ collections })}
             />
@@ -292,7 +327,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
               <div key={key}>
                 <Switch
                   label={label}
-                  disabled={!svc}
+                  disabled={saving || !svc}
                   checked={!!settings.grants[key]}
                   onChange={(enabled) => void grant({ [key]: enabled ? svc?.token : "" })}
                   description={
@@ -310,7 +345,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
         </Disclosure>
       )}
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" aria-live="polite">
-        {busy ||
+        {(saving && "正在保存搜索设置…") || busy ||
           (status &&
             status.pages +
               " 个历史网页" +
@@ -333,7 +368,7 @@ export function HistoryRecall({ browser, client, clients, setClient, open, resto
         <div className="space-y-2 py-4">
           <h2 className="font-medium">可以试试</h2>
           {examples.map((x) => (
-            <button key={x} className="block py-1 text-left hover:text-blue-700" onClick={() => submit(x)}>
+            <button key={x} disabled={saving} className="block py-1 text-left hover:text-blue-700" onClick={() => submit(x)}>
               {x}
             </button>
           ))}

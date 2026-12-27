@@ -1,3 +1,4 @@
+import { NoteArchive } from "./stickyNotes/NoteArchive"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog"
 import { listen } from "@tauri-apps/api/event"
@@ -38,7 +39,7 @@ import {
 import { listStickyNoteTiles, toggleStickyNoteTile } from "../api/stickyNotes"
 import { Button, ConfirmDialog, Notice, SplitPane, ContextMenu, EditableText } from "../components"
 import type { StickyNote } from "../types"
-import { StickyNoteEditor } from "./stickyNotes/StickyNoteEditor"
+import { requestStickyEditorFlush, StickyNoteEditor } from "./stickyNotes/StickyNoteEditor"
 import {
   formatStickyNoteTime,
   formatStickyReminderTime,
@@ -53,6 +54,27 @@ const REMINDER_FILTER = "__reminders__"
 export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?: number }) {
   const [notes, setNotes] = useState<StickyNote[]>([])
   const [selectedId, setSelectedId] = useState("")
+  const [trash, setTrash] = useState(false)
+  const [order, setOrder] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem("tk-note-order") ?? "[]") }
+    catch { return [] }
+  })
+  const [located, setLocated] = useState<string>()
+  function reorder(from: string, target: StickyNote) {
+    const before = notes.find(n => n.id === from)
+    if (!before || before.pinned !== target.pinned || from === target.id) return
+    const ids = ordered.map(n => n.id)
+    const destination = ids.indexOf(target.id)
+    ids.splice(ids.indexOf(from), 1)
+    ids.splice(destination, 0, from)
+    localStorage.setItem("tk-note-order", JSON.stringify(ids))
+    setOrder(ids)
+  }
+  const ordered = useMemo(() => {
+    const rank = new Map(order.map((id, index) => [id, index]))
+    return order.length ? [...notes].sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
+      (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1)) : notes
+  }, [notes, order])
   const [query, setQuery] = useState("")
   const [categories, setCategories] = useState<string[]>([])
   const [activeCategory, setActiveCategory] = useState("all")
@@ -68,6 +90,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
 
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState("")
+  const exporting = useRef(new Set<string>())
   const [poetryRefreshing, setPoetryRefreshing] = useState(false)
   const [openTileIds, setOpenTileIds] = useState<Set<string>>(() => new Set())
 
@@ -174,7 +197,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
 
   const filteredNotes = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    return notes.filter((note) => {
+    return ordered.filter((note) => {
       const categoryMatched =
         activeCategory === "all" ||
         (activeCategory === REMINDER_FILTER
@@ -184,7 +207,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
       if (!categoryMatched || (pinnedOnly && !note.pinned)) return false
       return !needle || searchableStickyText(note).includes(needle)
     })
-  }, [activeCategory, notes, query, pinnedOnly])
+  }, [activeCategory, ordered, query, pinnedOnly])
 
   const selectedNote = filteredNotes.find((note) => note.id === selectedId) ?? filteredNotes[0] ?? null
 
@@ -286,9 +309,20 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
     }
   }
 
+  const prepareNote = async (note: StickyNote, action: string) => {
+    const active = selectedNote?.id === note.id
+    const saved = await requestStickyEditorFlush(note.id, active ? undefined : note)
+    if (!saved) {
+      const hint = active ? "请先处理编辑区的保存提示。" : "请打开这条便签，确认并保存修改。"
+      throw new Error(`便签尚未保存，未${action}。${hint}`)
+    }
+    return saved
+  }
+
   const openNoteWindow = async (note: StickyNote) => {
     try {
-      await openStickyNoteWindow(note.id)
+      const saved = await prepareNote(note, "打开小窗")
+      await openStickyNoteWindow(saved.id)
       setStatus("已打开便签小窗")
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
@@ -297,7 +331,8 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
 
   const toggleTile = async (note: StickyNote) => {
     try {
-      const isOpen = await toggleStickyNoteTile(note.id)
+      const saved = await prepareNote(note, "切换磁贴")
+      const isOpen = await toggleStickyNoteTile(saved.id)
       setOpenTileIds((current) => {
         const next = new Set(current)
         if (isOpen) next.add(note.id)
@@ -349,17 +384,23 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
   }
 
   const exportMarkdown = async (note: StickyNote) => {
+    if (exporting.current.has(note.id)) return
+    exporting.current.add(note.id)
     try {
+      setStatus("")
+      const saved = await prepareNote(note, "导出")
       const path = await saveDialog({
-        defaultPath: `${suggestMarkdownFileName(note)}.md`,
+        defaultPath: `${suggestMarkdownFileName(saved)}.md`,
         filters: [{ name: "Markdown", extensions: ["md"] }],
       })
       if (!path) return
 
-      await exportStickyNoteMarkdown(note.id, path)
+      await exportStickyNoteMarkdown(saved.id, path, saved.revision)
       setStatus("便签及图片附件已导出")
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err))
+    } finally {
+      exporting.current.delete(note.id)
     }
   }
 
@@ -384,6 +425,8 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1">
+          <Button variant="ghost" onClick={() => setTrash(true)}>回收站</Button>
+          {order.length > 0 && <Button variant="ghost" onClick={() => { localStorage.removeItem("tk-note-order"); setOrder([]) }}>按时间排序</Button>}
           <Button variant="ghost" onClick={importMarkdown} title="导入 Markdown 文件">
             <FileUp className="h-4 w-4" />
             导入
@@ -451,6 +494,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
               <input
                 type="search"
                 value={query}
+                onInput={() => setLocated(undefined)}
                 aria-label="搜索便签标题、正文或分类"
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
@@ -598,13 +642,15 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
             </div>
             <div className="tk-sticky-list">
               {filteredNotes.map((note) => (
+                <div key={note.id} draggable onDragStart={e => e.dataTransfer.setData("application/x-tabkeep-note", note.id)}
+                  onDragOver={e => { if (e.dataTransfer.types.includes("application/x-tabkeep-note")) e.preventDefault() }}
+                  onDrop={e => { e.preventDefault(); reorder(e.dataTransfer.getData("application/x-tabkeep-note"), note) }}>
                 <ContextMenu
-                  key={note.id}
                   className="tk-sticky-list-item"
                   label={stickyNoteTitle(note)}
                   accent={note.color}
                   current={selectedNote?.id === note.id}
-                  onActivate={() => setSelectedId(note.id)}
+                  onActivate={() => { setSelectedId(note.id); setLocated(query.trim()) }}
                   items={[
                     { label: "打开小窗", onSelect: () => void openNoteWindow(note) },
                     {
@@ -625,7 +671,7 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
                     </span>
                   </span>
                   <span className="tk-sticky-list-preview">
-                    {stickyNotePreview(note.content).replace(/^>\s+/, "")}
+                    {snippet(note.content, query.trim())}
                   </span>
                   <span className="tk-sticky-list-meta">
                     <time dateTime={note.updatedAt}>{formatStickyNoteTime(note.updatedAt)}</time>
@@ -649,12 +695,18 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
                       </span>
                     )}
                   </span>
-                </ContextMenu>
+                </ContextMenu></div>
               ))}
             </div>
           </aside>
         }
       >
+        {trash && <NoteArchive close={() => setTrash(false)} restore={item => {
+          setActiveCategory("all")
+          setPinnedOnly(false)
+          setQuery("")
+          void refresh().then(() => setSelectedId(item.id))
+        }}/>}
         <ConfirmDialog
           open={categoryToDelete !== null}
           title="删除分类？"
@@ -683,6 +735,8 @@ export function StickyNotesSection({ reminderFocusKey = 0 }: { reminderFocusKey?
                 </div>
               )}
               <StickyNoteEditor
+                key={selectedNote.id}
+                locate={selectedId === selectedNote.id ? located : undefined}
                 note={selectedNote}
                 categories={categories}
                 onSaved={updateNote}
@@ -753,4 +807,10 @@ function suggestMarkdownFileName(note: StickyNote): string {
     .replace(/\s+/g, " ")
     .trim()
   return name || "sticky-note"
+}
+
+function snippet(content: string, query: string) {
+  const i = query ? content.toLowerCase().indexOf(query.toLowerCase()) : -1
+  if (i < 0) return stickyNotePreview(content).replace(/^>\s+/, "")
+  return <>{i > 14 && "…"}{content.slice(Math.max(0, i - 14), i)}<mark>{content.slice(i, i + query.length)}</mark>{content.slice(i + query.length, i + query.length + 72)}</>
 }

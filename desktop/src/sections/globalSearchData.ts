@@ -66,20 +66,34 @@ function rank(rows: Result[], q: string) {
   }).sort((a, b) => b.score - a.score)
 }
 
-// Cache only within one open dialog. The other sources search their local indexes per query.
+// 同一个弹窗内合并并发请求、复用成功的列表。失败后允许下次输入重新获取。
+function cachedList<T>(path: string) {
+  let pending: Promise<T[]> | undefined
+  return () => pending ??= backendRequest<T[]>("GET", path).then(rows => {
+    if (!Array.isArray(rows)) throw new Error("未能读取列表")
+    return rows
+  }).catch(error => {
+    pending = undefined
+    throw error
+  })
+}
+
 export function createSearch() {
-  let tabs: Promise<Tab[]> | undefined
-  let later: Promise<LaterPage[]> | undefined
-  let spaces: Promise<WorkspaceVersion[]> | undefined
+  const tabs = cachedList<Tab>("/tab-groups/open-tabs")
+  const later = cachedList<LaterPage>("/read-later")
+  const spaces = cachedList<WorkspaceVersion>("/workspaces")
   return async (scope: Scope, q: string) => {
     const terms = q.toLowerCase().split(/\s+/)
-    const matches = (value: string) => terms.every(t => value.toLowerCase().includes(t))
+    const matches = (value: string) => {
+      const text = value.toLowerCase()
+      return terms.every(t => text.includes(t))
+    }
     const sources: Source[] = scope !== "全部" ? [scope] : q
       ? ["标签", "工作空间", "笔记", "稍后再看", "历史", "资讯"]
       : ["工作空间", "历史", "稍后再看"]
     async function load(source: Source): Promise<Result[]> {
       if (source === "工作空间") {
-        const versions = await (spaces ??= backendRequest<WorkspaceVersion[]>("GET", "/workspaces"))
+        const versions = await spaces()
         const seen = new Set<string>()
         return versions.flatMap(v => {
           if (seen.has(v.id)) return []
@@ -88,7 +102,7 @@ export function createSearch() {
         })
       }
       if (source === "标签") {
-        const list = await (tabs ??= backendRequest<Tab[]>("GET", "/tab-groups/open-tabs"))
+        const list = await tabs()
         return list.filter(t => host(t.url) && matches(t.title + " " + t.url))
           .map(tab => ({ source, tab, address: tab.url, label: tab.title || tab.url, detail: tab.browser + " · " + host(tab.url) }))
       }
@@ -108,7 +122,7 @@ export function createSearch() {
         })
       }
       const pages: Page[] = source === "历史" ? (await backendRequest<{ rows: Page[] }>("POST", "/history/query?grouped=true", { q })).rows
-        : source === "稍后再看" ? (await (later ??= backendRequest<LaterPage[]>("GET", "/read-later")))
+        : source === "稍后再看" ? (await later())
           .filter(p => matches(p.title + " " + p.url))
         : q ? await backendRequest<Page[]>("POST", "/news/local-search", { q }) : []
       const seen = new Set<string>()

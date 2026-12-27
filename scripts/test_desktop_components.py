@@ -128,12 +128,184 @@ def mock(route: Route) -> None:
                                    "Access-Control-Allow-Methods":"GET,POST,PUT,OPTIONS"})
 
 
+def sticky_exports(page: Page, root: str) -> None:
+    """隔离桌面命令，验证导出时的版本、目标和保存顺序。"""
+    page.add_init_script("""const test = window.notesTest = {
+      dialogs: [], exports: [], saves: [], notes: ["甲", "乙"].map((title, i) => ({
+        id: String(i), title, content: i ? "正文 乙" : "", category: "", color: "#eaf4ff",
+        revision: 1, pinned: false, viewMode: "edit", updatedAt: "2026-01-01T00:00:00Z",
+      }))
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener: () => {}}
+    window.__TAURI_INTERNALS__ = {
+      metadata: {currentWindow: {label: "main"}, currentWebview: {label: "main"}},
+      transformCallback: () => 1, invoke: async (cmd, args) => {
+        if (cmd === "get_desktop_status") return {ok:true}
+        if (cmd === "backend_request") {
+          const data = {"/tabs":[], "/tabs/summary":{total:0, hosts:{}}, "/history/recent":[],
+            "/read-later/preview":{total:0,items:[]}, "/connections":{pending:[], browsers:[]}}
+          return {ok:true, status:200, data:data[args.path] ?? {}}
+        }
+        if (cmd === "sticky_notes_list") return structuredClone(test.notes)
+        if (cmd === "sticky_notes_list_categories" || cmd === "list_sticky_note_tiles") return []
+        if (cmd === "sticky_notes_get") return structuredClone(test.notes[args.id])
+        if (cmd === "sticky_notes_save_image") {
+          await new Promise(done => { test.releaseImage = done })
+          return {fileName:"figure.png", markdownUrl:"sticky-asset://figure.png"}
+        }
+        if (cmd === "sticky_notes_load_image") return "data:image/png;base64,"
+        if (cmd === "plugin:window|destroy") test.destroyed = true
+        if (cmd === "sticky_notes_save") {
+          const draft = args.draft
+          test.saves.push(draft)
+          if (test.hold) await new Promise(done => { test.release = () => { test.hold = false; done() } })
+          if (test.failure) throw new Error(test.failure)
+          const old = test.notes[draft.id]
+          if (old.revision !== draft.revision) throw new Error("STICKY_NOTE_CONFLICT:便签已更新")
+          test.notes[draft.id] = {...old, ...draft, revision: old.revision + 1}
+          return structuredClone(test.notes[draft.id])
+        }
+        if (cmd === "plugin:dialog|save") {
+          test.dialogs.push(args.options.defaultPath)
+          if (test.changeDuringDialog) test.notes[0].revision++
+          return test.cancel ? null : args.options.defaultPath
+        }
+        if (cmd === "sticky_notes_export_markdown") {
+          const note = test.notes[args.id]
+          if (args.revision !== note.revision) throw new Error("便签版本不一致")
+          test.exports.push({...args, content:note.content})
+        }
+        if (cmd.includes("listen")) return 1
+        return null
+      }
+    }""")
+    page.goto(root + "/?reminders=1")
+
+    def button(name: str) -> Locator:
+        return page.get_by_role("button", name=name, exact=True)
+
+    def export_from_list(name: str) -> None:
+        button(name).click(button="right")
+        page.get_by_role("menuitem", name="导出 Markdown").click()
+
+    button("全部").click()
+    title = page.get_by_role("textbox", name="便签标题")
+    body = page.get_by_role("textbox", name="便签正文")
+    expect(title).to_have_value("甲")
+    page.evaluate("notesTest.hold = true")
+    title.fill("中间稿")
+    button("导出").click()
+    page.wait_for_function("() => !!notesTest.release")
+    button("导出").click()
+    assert page.evaluate("notesTest.dialogs") == []
+    title.fill("最后一稿")
+    body.fill("最后的内容")
+    page.evaluate("notesTest.release()")
+    page.wait_for_function("() => notesTest.exports.length === 1")
+    assert page.evaluate("notesTest.exports[0]") == {
+        "id": "0", "path": "最后一稿.md", "revision": 3, "content": "最后的内容",
+    }
+
+    # 保存失败后只阻止对应便签的导出。手工撤销后不能恢复出已放弃的旧稿。
+    page.evaluate("notesTest.failure = '存储空间不足'")
+    title.fill("放弃的修改")
+    export_from_list("最后一稿")
+    expect(page.get_by_text("存储空间不足", exact=True)).to_be_visible()
+    expect(page.get_by_text(re.compile("未能导出|未导出"))).to_be_visible()
+    assert page.evaluate("notesTest.dialogs.length") == 1
+    export_from_list("乙")
+    page.wait_for_function("() => notesTest.exports.length === 2")
+    assert page.evaluate("notesTest.exports[1]") == {
+        "id": "1", "path": "乙.md", "revision": 1, "content": "正文 乙",
+    }
+    expect(title).to_have_value("放弃的修改")
+    title.fill("最后一稿")
+    page.evaluate("notesTest.failure = ''")
+    button("乙").click()
+    button("最后一稿").click()
+    expect(title).to_have_value("最后一稿")
+    expect(page.get_by_text("已找回未保存的修改")).to_have_count(0)
+
+    page.evaluate("notesTest.cancel = true")
+    button("导出").click()
+    page.wait_for_function("() => notesTest.dialogs.length === 3")
+    assert page.evaluate("notesTest.exports.length") == 2
+
+    # 点击另一条便签时，原编辑器会卸载。此时右键原条目也应等待之前的保存。
+    page.evaluate("notesTest.cancel = false; notesTest.hold = true; notesTest.release = null")
+    title.fill("切换前改名")
+    button("乙").click()
+    page.wait_for_function("() => !!notesTest.release")
+    export_from_list("最后一稿")
+    assert page.evaluate("notesTest.dialogs.length") == 3
+    page.evaluate("notesTest.release()")
+    page.wait_for_function("() => notesTest.exports.length === 3")
+    assert page.evaluate("notesTest.exports[2]") == {
+        "id": "0", "path": "切换前改名.md", "revision": 4, "content": "最后的内容",
+    }
+    expect(title).to_have_value("乙")
+
+    # 图片尚未写入时不能导出没有这张图的版本。
+    page.locator('.tk-sticky-editor input[type="file"]').evaluate("""input => {
+      const files = new DataTransfer()
+      files.items.add(new File(["sample"], "figure.png", {type:"image/png"}))
+      input.files = files.files
+      input.dispatchEvent(new Event("change", {bubbles:true}))
+    }""")
+    page.wait_for_function("() => !!notesTest.releaseImage")
+    button("导出").click()
+    assert page.evaluate("notesTest.dialogs.length") == 4
+    page.evaluate("notesTest.releaseImage()")
+    page.wait_for_function("() => notesTest.exports.length === 4")
+    assert "sticky-asset://figure.png" in page.evaluate("notesTest.exports[3].content")
+
+    button("切换前改名").click()
+    page.evaluate("notesTest.hold = true; notesTest.release = null")
+    title.fill("快速切回")
+    button("乙").click()
+    page.wait_for_function("() => !!notesTest.release")
+    button("切换前改名").click()
+    button("导出").click()
+    assert page.evaluate("notesTest.dialogs.length") == 5
+    page.evaluate("notesTest.release()")
+    page.wait_for_function("() => notesTest.exports.length === 5")
+    assert page.evaluate("notesTest.exports[4].path") == "快速切回.md"
+    expect(title).to_have_value("快速切回")
+
+    # 选择保存路径期间若其他窗口更新内容，旧版本请求必须被拒绝。
+    page.evaluate("notesTest.changeDuringDialog = true")
+    button("导出").click()
+    expect(page.get_by_text("便签版本不一致", exact=True)).to_be_visible()
+    assert page.evaluate("notesTest.exports.length") == 5
+    title.fill("冲突时保留")
+    button("导出").click()
+    expect(button("载入最新内容")).to_be_visible()
+    expect(page.get_by_text(re.compile("未能导出|未导出"))).to_be_visible()
+    expect(title).to_have_value("冲突时保留")
+    assert page.evaluate("notesTest.dialogs.length") == 7
+
+    # 小窗关闭失败后仍允许明确重试保存，不会丢掉草稿。
+    page.goto(root + "/?view=sticky-note&noteId=0")
+    page.evaluate("notesTest.failure = '存储空间不足'")
+    title.fill("保留在小窗")
+    button("关闭便签窗口").click()
+    expect(button("重试保存")).to_be_visible()
+    assert not page.evaluate("!!notesTest.destroyed")
+    expect(title).to_have_value("保留在小窗")
+    page.evaluate("notesTest.failure = ''")
+    button("重试保存").click()
+    page.wait_for_function("() => notesTest.notes[0].title === '保留在小窗'")
+    button("关闭便签窗口").click()
+    page.wait_for_function("() => notesTest.destroyed === true")
+
+
 def desktop(page:Page,root:str)->None:
     page.add_init_script("""window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:"main"},currentWebview:{label:"main"}},
       transformCallback:()=>1,invoke:async(cmd,args)=>{
         if(cmd==="get_sticky_note_shortcut_config")return {newNoteHotkey:"Ctrl+Alt+N", toggleWindowHotkey:"Ctrl+Alt+M"}
         if(cmd==="get_desktop_status")return {ok:true}
         if(cmd==="backend_request" && ["/","/config","/notes/config"].includes(args.path))return {ok:true,status:200,data:{}}
+        if(cmd==="backend_request" && args.path==="/tabs/summary")return {ok:true,status:200,data:{total:12,hosts:{"example.test":12}}}
         if(cmd==="backend_request" && args.path==="/tabs")return {ok:true,status:200,data:Array.from({length:12},(_,i)=>({id:i,title:"示例",url:"https://docs"+i%4+".example.test/guide",domain:"docs"+i%4+".example.test"}))}
         if(cmd==="sticky_notes_list")return Array.from({length:24},(_,i)=>({
           id:String(i),title:"项目记录 "+i,content:"便签内容 "+i,category:"工作",color:"#eaf4ff",
@@ -388,6 +560,16 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CHROMIUM_PATH"))
         try:
             root = os.getenv("TABKEEP_UI_URL", "http://localhost:38474")
+            page = browser.new_page(viewport={"width": 1120, "height": 850})
+            page.set_default_timeout(4500)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.route("http://127.0.0.1:38471/**", mock)
+            page.route("http://127.0.0.1:38472/**", lambda route: route.abort())
+            sticky_exports(page, root)
+            assert not errors, errors
+            page.close()
+            print("sticky exports OK", flush=True)
             for scale in (1, 1.25, 1.5):
                 page = browser.new_page(viewport={"width":1120,"height":850}, device_scale_factor=scale)
                 page.set_default_timeout(4500)

@@ -206,6 +206,9 @@ mod tests {
         ]
         .concat();
         assert!(read_pair(frame.as_slice(), &origin()).is_some());
+        let edge = "chrome-extension://fenaegemljekolljlbldjflpnmafmijh/";
+        assert_eq!(read_pair(frame.as_slice(), edge).is_some(), !cfg!(debug_assertions));
+        assert!(read_pair(frame.as_slice(), &format!("{edge}extra")).is_none());
         assert!(read_pair(frame.as_slice(), "chrome-extension://other/").is_none());
         assert!(read_pair(&frame[0..9], &origin()).is_none());
         assert!(read_pair(&[255u8; 4][..], &origin()).is_none());

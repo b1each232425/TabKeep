@@ -1,6 +1,7 @@
 """隔离桌面端和浏览器用户目录，使用真实 Chromium 窗口、标签组与临时数据库。"""
 import json
 import os
+import re
 import shutil
 import threading
 import socket
@@ -52,18 +53,24 @@ def build_fixture(tmp: Path) -> Path:
     shutil.copytree(DIST.parents[1] / "extension/build/chrome-mv3-prod/tabs", ext / "tabs")
     for asset in (DIST.parents[1] / "extension/build/chrome-mv3-prod").glob("popup.*"):
         shutil.copy2(asset, ext)
-    # 只替换外部服务，保留标签组、历史和稍后再看的真实扩展执行路径。
+    # 保留实际的分组快照、恢复、历史和稍后再看逻辑，不连接外部平台。
     subprocess.run(["node", "-e", """
         const ts = require("typescript"), fs = require("fs")
-        for(const name of ["browserClose", "workspaceSession", "tabTools", "topicTool", "tabGroupArchive"]) {
+        for(const name of ["browserClose", "workspaceSession", "tabTools", "tabSync", "tabGroupArchive"]) {
           let src = fs.readFileSync("src/services/"+name+".ts","utf8")
-          if (name==="tabGroupArchive") src += "\\nexport {restoreGroup,collectGroups}"
+          if (name==="tabGroupArchive") src += "\\nexport {executeCommandOnce,collectGroups}"
           const js = ts.transpileModule(src,{compilerOptions:{target:ts.ScriptTarget.ES2022,
             module:ts.ModuleKind.ESNext}}).outputText
           fs.writeFileSync(process.argv[1]+"/"+name+".js",
             js.replaceAll("../config/api","./api").replace(/from "(\\.\\/\\w+)"/g,'from "$1.js"'))
         }
     """, str(ext)], cwd=DIST.parents[1] / "extension", check=True)
+    for module_name, function in (("topicTool", "topicTool"), ("steamForum", "steamForum"),
+                                  ("tabGrouping", "groupingTool")):
+        (ext / f"{module_name}.js").write_text(
+            f"export async function {function}() {{ throw Error('Unexpected {function} in workspace test') }}",
+            encoding="utf8",
+        )
     (ext / "api.js").write_text("""
       export const FASTAPI_URL="", ensureApiToken=async()=>null, upgradeLegacyToken=async()=>false
       export async function apiFetch(path, init={}) {
@@ -86,6 +93,13 @@ def build_fixture(tmp: Path) -> Path:
       import {registerWorkspaceEvents} from "./workspaceSession.js"
       Object.assign(globalThis, {ws,archives,runTabTool,registerWorkspaceEvents,registerTabTools})
     """)
+    # 导入缺失时 Chromium 可能已上报工作线程，但首次求值会无限等待。
+    for script in ext.glob("*.js"):
+        if script.name.startswith("popup."):
+            continue
+        for dependency in re.findall(r"""\bfrom\s+['"]([^'"]+)['"]""", script.read_text(encoding="utf8")):
+            if not dependency.startswith("./") or not (ext / dependency).is_file():
+                raise RuntimeError(f"缺少工作空间测试依赖 {script.name} → {dependency}")
     return ext
 
 
@@ -281,7 +295,7 @@ def check() -> None:
             page.get_by_role("button", name="设置", exact=True).click()
             page.get_by_role("tab", name="标签页恢复").click()
             expect(page.get_by_text("按需加载", exact=True)).to_be_visible()
-            page.get_by_role("switch", name="立即加载工作空间中的固定标签页").click()
+            page.get_by_role("switch", name="立即加载工作空间的固定标签页").click()
             click("保存设置")
             expect(page.get_by_text("已保存", exact=True)).to_be_visible()
             assert worker.evaluate("runTabTool({action:'restore-options'})")["loadPinned"]
@@ -299,10 +313,14 @@ def check() -> None:
             assert not status.get("active") and status["previous"] == resume_id, status
             worker.evaluate("registerTabTools()")
             popup = ctx.new_page()
+            workspace_reads: list[str] = []
+            popup_errors: list[str] = []
+            popup.on("pageerror", lambda error: popup_errors.append(str(error)))
 
             def popup_request(route: Route) -> None:
                 path = urlsplit(route.request.url).path
                 if path == "/workspaces":
+                    workspace_reads.append(path)
                     route.fulfill(json=api.get(path).json())
                 elif path == "/history/collection":
                     route.fulfill(json={"history": "off"})
@@ -311,11 +329,27 @@ def check() -> None:
 
             popup.route("http://**/*", popup_request)
             popup.goto(worker.url.replace("/worker.js", "/popup.html"))
-            popup.get_by_text("工作空间 · 选择工作空间", exact=True).click(timeout=6000)
+            menu = popup.get_by_text("工作空间 · 选择工作空间", exact=True)
+            expect(menu).to_be_visible(timeout=6000)
+            assert not workspace_reads, workspace_reads
+            menu.click()
+            resume = popup.get_by_role("button", name="继续工作", exact=True)
+            expect(resume).to_be_enabled()
+            assert len(workspace_reads) == 1
+            # 另一个窗口写入新版本时，旧列表不能直接切回历史版本。
+            latest = next(v for v in api.get("/workspaces").json() if v["id"] == resume_id)
+            path = f"/workspaces/{resume_id}/{latest['revision']}"
+            assert api.post(path, json=api.get(path).json()).is_success
+            resume.click()
+            expect(popup.get_by_text("工作空间已有更新，请刷新后再切换。")).to_be_visible()
+            assert not worker.evaluate("runTabTool({action:'workspace-status'})").get("active")
+            popup.get_by_role("button", name="刷新工作空间", exact=True).click()
             popup.get_by_role("button", name="继续工作", exact=True).click(timeout=6000)
             expect(popup.get_by_text("工作空间 · 阅读项目", exact=True)).to_be_visible(timeout=8000)
             assert worker.evaluate("runTabTool({action:'workspace-status'})")["active"]["id"] == resume_id
+            assert not popup_errors, popup_errors
             ctx.close()
+            print("PASS 弹窗按需读取工作空间，旧快照拒绝切换后可刷新重试")
             print("PASS 重启后继续上次工作空间，不沿用旧窗口编号")
             print("PASS 工作空间保存、恢复、更新、旧版保护与删除")
     finally:
@@ -348,7 +382,8 @@ def check_restore_paths(ctx: "BrowserContext", worker: "Worker") -> None:
 
 def run_cases(ctx: BrowserContext, worker: Worker, requests: list[str], urls: list[str]) -> None:
     tabs = [dict(index=i, url=url, active=i == 1, title=f"Saved {i}") for i, url in enumerate(urls[:3])]
-    worker.evaluate("""tabs => archives.restoreGroup({id:'cmd',kind:'restore',archiveId:'sample',target:'new',
+    # 走完整命令，包含完成记录及清理恢复进度。进行中的归档按协议不提供成员快照。
+    worker.evaluate("""tabs => archives.executeCommandOnce({id:'cmd',kind:'restore',archiveId:'sample',target:'new',
         payload:{title:'Archive',color:'blue',tabs}},'session')""", tabs)
     anchor = ctx.pages[0]
     anchor.wait_for_timeout(600)
@@ -413,7 +448,7 @@ def check_isolation(anchor: Page, worker: Worker, urls: list[str]) -> None:
     result = worker.evaluate("""async ([source,target,url])=>{
         await chrome.windows.update(target,{focused:true})
         const before = await chrome.tabs.query({windowId:source})
-        await archives.restoreGroup({id:'isolation',archiveId:'independent',target:'current',kind:'restore',
+        await archives.executeCommandOnce({id:'isolation',archiveId:'independent',target:'current',kind:'restore',
             payload:{title:'Independent',color:'green',collapsed:false,tabs:[{title:'Tab 3',url,index:0,active:false}]}},'session')
         const after = await chrome.tabs.query({windowId:source})
         const groups = await chrome.tabGroups.query({windowId:target})

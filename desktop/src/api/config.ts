@@ -8,20 +8,19 @@ import type {
 import { BackendRequestError, backendRequest } from "./client"
 import { DEFAULT_MODEL_CONFIG, DEFAULT_NOTE_ADAPTER } from "./defaults"
 
-export async function loadBackendConfig(): Promise<{
-  modelConfig: ModelConfig
-  tabCategories: TabCategory[]
-  noteAdapter: NoteAdapterConfig
-  noteConfigured: boolean
-}> {
+export async function loadModelConfig(): Promise<ModelConfig> {
   const config = await backendRequest<BackendConfigResponse>("GET", "/config")
-  const noteAdapter = await backendRequest<NoteAdapterConfig | null>("GET", "/notes/config")
-  return {
-    modelConfig: { ...DEFAULT_MODEL_CONFIG, ...(config.modelConfig ?? {}) },
-    tabCategories: Array.isArray(config.tabCategories) ? config.tabCategories : [],
-    noteConfigured: Boolean(noteAdapter),
-    noteAdapter: { ...DEFAULT_NOTE_ADAPTER, ...(noteAdapter ?? {}) },
-  }
+  return { ...DEFAULT_MODEL_CONFIG, ...(config.modelConfig ?? {}) }
+}
+
+export async function loadTabCategories(): Promise<TabCategory[]> {
+  const config = await backendRequest<BackendConfigResponse>("GET", "/config")
+  return Array.isArray(config.tabCategories) ? config.tabCategories : []
+}
+
+export async function loadNoteSettings(): Promise<{ configured: boolean; adapter: NoteAdapterConfig }> {
+  const adapter = await backendRequest<NoteAdapterConfig | null>("GET", "/notes/config")
+  return { configured: Boolean(adapter), adapter: { ...DEFAULT_NOTE_ADAPTER, ...(adapter ?? {}) } }
 }
 
 export async function syncConfigToBackend(partial: {

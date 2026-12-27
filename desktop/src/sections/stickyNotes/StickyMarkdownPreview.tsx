@@ -1,22 +1,33 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { memo, useRef, useEffect, useState, type ReactNode } from "react"
 import { Check, Copy } from "lucide-react"
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 
-import { loadStickyNoteImage } from "../../api/stickyNotes"
+import { watchStickyImage } from "./stickyImages"
 
 interface StickyMarkdownPreviewProps {
+  onEdit?: (content: string) => void
   content: string
   noteId: string
 }
 
-const imageCache = new Map<string, Promise<string>>()
+export function StickyMarkdownPreview({ content, noteId, onEdit }: StickyMarkdownPreviewProps) {
+  const callback = useRef(onEdit)
+  callback.current = onEdit
+  return <Preview content={content} noteId={noteId} editable={!!onEdit} callback={callback} />
+}
 
-export function StickyMarkdownPreview({ content, noteId }: StickyMarkdownPreviewProps) {
+const Preview = memo(function Preview({ content, noteId, editable, callback }: {
+  content: string
+  noteId: string
+  editable: boolean
+  callback: { current: StickyMarkdownPreviewProps["onEdit"] }
+}) {
   if (!content.trim()) {
     return <div className="tk-sticky-markdown-empty">暂无预览内容</div>
   }
 
+  const lines = content.split("\n")
   const components: Components = {
     pre: ({ children }) => <StickyCodeBlock>{children}</StickyCodeBlock>,
     a: ({ href, children }) => (
@@ -24,8 +35,21 @@ export function StickyMarkdownPreview({ content, noteId }: StickyMarkdownPreview
         {children}
       </a>
     ),
-    img: ({ src, alt }) => <StickyMarkdownImage noteId={noteId} src={src} alt={alt} />,
-    input: (props) => <input {...props} disabled />,
+    img: ({ src, alt }) => <StickyMarkdownImage key={src} noteId={noteId} src={src} alt={alt} />,
+    li: ({ node, children, className }) => {
+      const index = (node?.position?.start.line ?? 0) - 1
+      const task = className?.includes("task-list-item") && lines[index]?.match(/^(\s*(?:[-+*]|\d+[.)])\s+\[)([ xX])\]/)
+      if (!task) return <li className={className}>{children}</li>
+      return <li className={className} data-done={task[2] !== " "}>
+        <input type="checkbox" checked={task[2] !== " "} disabled={!editable} aria-label={lines[index].slice(task[0].length).trim() || "待办"}
+          onChange={() => {
+            const updated = lines.slice()
+            updated[index] = task[1] + (task[2] === " " ? "x" : " ") + "]" + lines[index].slice(task[0].length)
+            callback.current?.(updated.join("\n"))
+          }} />{children}
+      </li>
+    },
+    input: () => null,
   }
 
   return (
@@ -40,7 +64,7 @@ export function StickyMarkdownPreview({ content, noteId }: StickyMarkdownPreview
       </Markdown>
     </div>
   )
-}
+})
 
 function StickyCodeBlock({ children }: { children?: ReactNode }) {
   const [copied, setCopied] = useState(false)
@@ -92,25 +116,8 @@ function StickyMarkdownImage({
       return
     }
 
-    const fileName = src.slice("sticky-asset://".length)
-    const cacheKey = `${noteId}:${fileName}`
-    let request = imageCache.get(cacheKey)
-    if (!request) {
-      request = loadStickyNoteImage(noteId, fileName)
-      imageCache.set(cacheKey, request)
-    }
-    let active = true
-    void request
-      .then((dataUrl) => {
-        if (active) setResolvedSrc(dataUrl)
-      })
-      .catch(() => {
-        imageCache.delete(cacheKey)
-        if (active) setFailed(true)
-      })
-    return () => {
-      active = false
-    }
+    setResolvedSrc("")
+    return watchStickyImage(noteId, src.slice("sticky-asset://".length), setResolvedSrc, () => setFailed(true))
   }, [noteId, src])
 
   if (failed) {

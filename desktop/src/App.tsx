@@ -4,6 +4,7 @@ import { DESKTOP_URL } from "./api/client"
 import { Skeleton } from "./components"
 import { GlobalSearch } from "./sections/GlobalSearch"
 import type { MouseEvent } from "react"
+import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow"
 import { getCurrentWindow } from "@tauri-apps/api/window"
@@ -25,25 +26,19 @@ import {
 } from "lucide-react"
 import {
   BackendRequestError,
-  DEFAULT_MODEL_CONFIG,
-  DEFAULT_NOTE_ADAPTER,
-  backendRequest,
-  checkBackendHealth,
   createNewsBrowserSession,
+  preferredReader,
+  isTauriRuntime,
+  openNewsWindow,
   createStickyNoteWindow,
-  getDesktopStatus,
   listStickyNotes,
-  loadBackendConfig,
+  loadNoteSettings,
   openStickyNoteWindow,
   openExternalTarget,
 } from "./api"
-import type {
-  DesktopStatus,
-  ModelConfig,
-  NoteAdapterConfig,
-  TabCategory,
-  TabData,
-} from "./types"
+import { useDesktopConnection } from "./lib/useDesktopConnection"
+import { useTrayQuit } from "./lib/useTrayQuit"
+import { useSettingsData } from "./lib/useSettingsData"
 import { Button } from "./components/primitives"
 import { errorMessage } from "./lib/errors"
 import { OcrDebugSection } from "./sections/OcrDebugSection"
@@ -56,14 +51,20 @@ import {
 } from "./sections/OcrWindows"
 import { OverviewSection } from "./sections/OverviewSection"
 import { NewsLauncherSection } from "./sections/NewsLauncherSection"
-import { SettingsSection, TabGroupingSettings } from "./sections/SettingsSections"
+import { canReleaseStickyDrafts } from "./sections/stickyNotes/stickyDrafts"
 import { useUpdates } from "./sections/Updates"
-import { StickyNotesSection } from "./sections/StickyNotesSection"
-import { TabManagement, type TabView } from "./sections/TabManagement"
-import { StickyNoteWindow } from "./sections/stickyNotes/StickyNoteWindow"
-import { TranslateSection, type TranslationEntry } from "./sections/TranslateSection"
+import type { TabView } from "./sections/TabManagement"
+import type { TranslationEntry } from "./sections/TranslateSection"
 import { VectorDebugSection } from "./sections/VectorDebugSection"
 import tabkeepIcon from "./assets/tabkeep-icon.png"
+
+// 概览、截图和取词窗口无需加载富文本编辑器或管理面板。
+const StickyNotesSection = lazy(() => import("./sections/StickyNotesSection").then(m => ({ default: m.StickyNotesSection })))
+const StickyNoteWindow = lazy(() => import("./sections/stickyNotes/StickyNoteWindow").then(m => ({ default: m.StickyNoteWindow })))
+const TabManagement = lazy(() => import("./sections/TabManagement").then(m => ({ default: m.TabManagement })))
+const TranslateSection = lazy(() => import("./sections/TranslateSection").then(m => ({ default: m.TranslateSection })))
+const SettingsSection = lazy(() => import("./sections/SettingsSections").then(m => ({ default: m.SettingsSection })))
+const TabGroupingSettings = lazy(() => import("./sections/SettingsSections").then(m => ({ default: m.TabGroupingSettings })))
 
 type Section =
   | "overview"
@@ -94,6 +95,7 @@ const ModelDebug = import.meta.env.DEV ? lazy(() => import("./sections/ModelDebu
 
 function App() {
   const view = new URLSearchParams(window.location.search).get("view")
+  useTrayQuit()
   if (view==="components" && ComponentPreview) return <main className="tk-main h-screen">
     <Suspense fallback={<Skeleton/>}><ComponentPreview/></Suspense>
   </main>
@@ -102,8 +104,11 @@ function App() {
   if (view === "region-box") return <RegionBoxWindow />
   if (view === "region-panel") return <RegionPanelWindow />
   if (view === "selection-panel") return <SelectionPanelWindow />
-  if (view === "sticky-note") return <StickyNoteWindow />
-  if (view === "sticky-note-tile") return <StickyNoteWindow initialSurfaceMode="tile" />
+  if (view === "sticky-note" || view === "sticky-note-tile") {
+    return <Suspense fallback={<Skeleton rows={1} label="正在打开便签" />}>
+      <StickyNoteWindow initialSurfaceMode={view === "sticky-note-tile" ? "tile" : "editor"} />
+    </Suspense>
+  }
   return <DesktopApp />
 }
 
@@ -121,22 +126,35 @@ function DesktopApp() {
     return ()=>window.removeEventListener("keydown",handleCommand)
   },[])
   const [translations, setTranslations] = useState<TranslationEntry[]>([])
-  const [section, setSection] = useState<Section>("overview")
-  const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null)
-  const [backendReady, setBackendReady] = useState<boolean | null>(null)
-  const [connectionError, setConnectionError] = useState<string | null>(null)
-  const [refreshing, setRefreshing] = useState(false)
-  const [tabs, setTabs] = useState<TabData[]>([])
-  const [modelConfig, setModelConfig] = useState<ModelConfig>(DEFAULT_MODEL_CONFIG)
-  const [tabCategories, setTabCategories] = useState<TabCategory[]>([])
-  const [noteConfigured, setNoteConfigured] = useState(false)
-  const [noteAdapter, setNoteAdapter] = useState<NoteAdapterConfig>(DEFAULT_NOTE_ADAPTER)
-  const [stickyReminderFocusKey, setStickyReminderFocusKey] = useState(0)
+  const reminders = new URLSearchParams(window.location.search).get("reminders") === "1"
+  const [section, setSection] = useState<Section>(reminders ? "stickyNotes" : "overview")
+  const { desktopStatus, backendReady, connectionError, refreshing, refreshAll, revision } = useDesktopConnection()
+  const settingsRevision = backendReady ? revision : 0
+  const graphNotes = useSettingsData(loadNoteSettings, section === "graph" ? settingsRevision : 0)
+  const [stickyReminderFocusKey, setStickyReminderFocusKey] = useState(reminders ? 1 : 0)
   const [openingNewsReader, setOpeningNewsReader] = useState(false)
   const [newsReaderMessage, setNewsReaderMessage] = useState("")
   const [newsReaderError, setNewsReaderError] = useState("")
 
-  const openNewsReader = async (daily = false) => {
+  useEffect(() => {
+    if (!isTauriRuntime() || section !== "overview" || palette || refreshing || openingNewsReader ||
+        updates.busy || translations.length || backendReady !== true) return
+    let active = true
+    const listener = listen<number>("tray-sleep-request", async ({ payload }) => {
+      if (!(await canReleaseStickyDrafts())) return
+      if (!active || document.querySelector('dialog[open], [role="dialog"], input, textarea, [contenteditable=true], [aria-busy=true]')) return
+      void invoke("sleep_main", { generation: payload }).catch(console.warn)
+    })
+    return () => {
+      active = false
+      void listener.then(stop => stop())
+    }
+  }, [section, palette, refreshing, openingNewsReader, updates.busy, translations.length, backendReady])
+
+  const openNewsReader = async (daily = false, target = preferredReader()) => {
+    if (openingNewsReader) return
+    const desktop = isTauriRuntime()
+    if (!desktop) target = "browser"
     if (!daily) setSection("news")
     setOpeningNewsReader(true)
     setNewsReaderError("")
@@ -145,15 +163,24 @@ function DesktopApp() {
     try {
       const { ticket } = await createNewsBrowserSession()
       ticketCreated = true
+      if (target === "window") {
+        await openNewsWindow(ticket, daily)
+        localStorage.setItem("news.lastTarget", target)
+        setNewsReaderMessage("已打开独立资讯窗口。")
+        return
+      }
       const readerBaseUrl =
         importMetaEnv?.DEV === true
           ? new URL("/news-reader/", window.location.origin).href
           : "http://127.0.0.1:38471/reader/"
-      await openExternalTarget(`${readerBaseUrl}${daily ? "?view=daily" : ""}#ticket=${encodeURIComponent(ticket)}`)
+      const url = `${readerBaseUrl}${daily ? "?view=daily" : ""}#ticket=${encodeURIComponent(ticket)}`
+      if (desktop) await openExternalTarget(url)
+      else window.open(url, "_blank", "noopener,noreferrer")
+      localStorage.setItem("news.lastTarget", target)
       setNewsReaderMessage("资讯阅读页已在浏览器中打开。")
     } catch (error) {
       const recovery = ticketCreated
-        ? "请检查系统默认浏览器设置后重试。"
+        ? target === "window" ? "请重试或选择在浏览器中打开。" : "请检查系统默认浏览器设置后重试。"
         : error instanceof BackendRequestError && error.status === 401
           ? "请刷新概览，确认本机服务连接后重试。"
           : "请确认本机后端正在运行后重试。"
@@ -162,77 +189,6 @@ function DesktopApp() {
       setOpeningNewsReader(false)
     }
   }
-
-  const refreshAll = async () => {
-    setRefreshing(true)
-    setConnectionError(null)
-    try {
-      const status = await getDesktopStatus()
-      setDesktopStatus(status)
-      if (status.startup_issue) {
-        setBackendReady(false)
-        setConnectionError(status.startup_issue)
-        return
-      }
-      const backendOk = await checkBackendHealth()
-      setBackendReady(backendOk)
-      if (!backendOk) {
-        setConnectionError("服务正在启动，请稍候")
-        return
-      }
-
-      try {
-        const config = await loadBackendConfig()
-        setModelConfig(config.modelConfig)
-        setTabCategories(config.tabCategories)
-        setNoteAdapter(config.noteAdapter)
-        setNoteConfigured(config.noteConfigured)
-      } catch (err) {
-        setConnectionError(errorMessage(err))
-      }
-
-      try {
-        const data = await backendRequest<TabData[]>("GET", "/tabs")
-        setTabs(Array.isArray(data) ? data : [])
-      } catch {
-        setTabs([])
-      }
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
-  useEffect(() => {
-    refreshAll()
-  }, [])
-
-  useEffect(() => {
-    if (backendReady !== false || desktopStatus?.startup_issue) return
-
-    let checking = false
-    const started = Date.now()
-    const timer = window.setInterval(async () => {
-      if (checking) return
-      checking = true
-      try {
-        if (await checkBackendHealth()) {
-          await refreshAll()
-        } else {
-          const status = await getDesktopStatus()
-          if (status.startup_issue) {
-            setDesktopStatus(status)
-            setConnectionError(status.startup_issue)
-          } else if (Date.now() - started > 30000) {
-            setConnectionError("本机服务仍未连接，请检查启动日志和 Windows 凭据管理器，或刷新重试。")
-          }
-        }
-      } finally {
-        checking = false
-      }
-    }, 2000)
-
-    return () => window.clearInterval(timer)
-  }, [backendReady, desktopStatus?.startup_issue])
 
   useEffect(() => {
     let disposed = false
@@ -428,7 +384,6 @@ function DesktopApp() {
             onDaily={() => void openNewsReader(true)}
             openingNews={openingNewsReader}
             newsError={newsReaderError}
-            tabs={tabs}
             backendReady={backendReady}
             desktopStatus={desktopStatus}
             connectionError={connectionError}
@@ -441,37 +396,48 @@ function DesktopApp() {
             opening={openingNewsReader}
             message={newsReaderMessage}
             error={newsReaderError}
-            onOpen={() => void openNewsReader()}
+            onOpen={target => void openNewsReader(false, target)}
           />
         )}
         {section === "tabArchives" && (
-          <TabManagement
-            key={tabTarget.request}
-            initialView={tabTarget.view}
-            workspaceId={tabTarget.workspaceId}
-            grouping={<TabGroupingSettings categories={tabCategories} setCategories={setTabCategories} />}
-          />
+          <Suspense fallback={<Skeleton />}>
+            <TabManagement
+              key={tabTarget.request}
+              initialView={tabTarget.view}
+              workspaceId={tabTarget.workspaceId}
+              grouping={<Suspense fallback={<Skeleton />}>
+                <TabGroupingSettings revision={settingsRevision} />
+              </Suspense>}
+            />
+          </Suspense>
         )}
         {section === "stickyNotes" && (
-          <StickyNotesSection reminderFocusKey={stickyReminderFocusKey} />
+          <Suspense fallback={<Skeleton />}>
+            <StickyNotesSection reminderFocusKey={stickyReminderFocusKey} />
+          </Suspense>
         )}
-        {section === "translate" && <TranslateSection entries={translations} onHistory={setTranslations} />}
+        {section === "translate" && (
+          <Suspense fallback={<Skeleton />}>
+            <TranslateSection entries={translations} onHistory={setTranslations} />
+          </Suspense>
+        )}
         {section === "knowledge" && KnowledgeSection && (
           <Suspense fallback={<Skeleton />}><KnowledgeSection onSettings={() => openSettings("note-settings")} /></Suspense>
         )}
         {section === "graph" && KnowledgeGraphSection && (
-          <Suspense fallback={<Skeleton />}><KnowledgeGraphSection noteAdapter={noteAdapter} /></Suspense>
+          <Suspense fallback={<Skeleton />}>
+            {graphNotes.message}
+            {graphNotes.value && <KnowledgeGraphSection noteAdapter={graphNotes.value.adapter} />}
+          </Suspense>
         )}
         {section === "settings" && (
-          <SettingsSection
-            updates={updates}
-            noteConfigured={noteConfigured}
-            initialTarget={settingsTarget}
-            modelConfig={modelConfig}
-            setModelConfig={setModelConfig}
-            noteAdapter={noteAdapter}
-            setNoteAdapter={(value) => { setNoteAdapter(value); setNoteConfigured(true) }}
-          />
+          <Suspense fallback={<Skeleton />}>
+            <SettingsSection
+              updates={updates}
+              revision={settingsRevision}
+              initialTarget={settingsTarget}
+            />
+          </Suspense>
         )}
         {SHOW_DEVELOPMENT_TOOLS && section === "vectorDebug" && <VectorDebugSection />}
         {section === "modelDebug" && ModelDebug && (

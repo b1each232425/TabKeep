@@ -146,7 +146,13 @@ try {
   }
 
   $Installed = Get-InstalledTabKeep
-  $Extension = Join-Path (Split-Path -Parent $Installed.Executable) "browser-extension"
+  $InstallRoot = Split-Path -Parent $Installed.Executable
+  foreach ($File in @("tabkeep-backend.exe", "backend-runtime\base_library.zip", "backend-runtime\web_static\index.html", "backend-runtime\ocr-components\manifest.json", "backend-runtime\package.json")) {
+    if (!(Test-Path -LiteralPath (Join-Path $InstallRoot $File) -PathType Leaf)) {
+      throw "Missing installed backend file: $File"
+    }
+  }
+  $Extension = Join-Path $InstallRoot "browser-extension"
   $Manifest = Get-Content -LiteralPath (Join-Path $Extension "manifest.json") -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
   if ($Manifest.version -ne $ExpectedVersion -or !$Manifest.key -or $Manifest.manifest_version -ne 3) {
     throw "Unexpected bundled browser extension version, key or manifest."

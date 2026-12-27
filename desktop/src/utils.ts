@@ -1,44 +1,24 @@
-import type { GroupedTab, TabData } from "./types"
+export function groupTabsByDomain(summary: { total: number; hosts: Record<string, number> }) {
+  const domains = new Map<string, number>()
+  for (const [host, count] of Object.entries(summary.hosts)) {
+    const domain = extractBaseDomain(host)
+    domains.set(domain, (domains.get(domain) ?? 0) + count)
+  }
 
-export function groupTabsByDomain(tabs: TabData[]): GroupedTab[] {
-  const grouped = new Map<string, TabData[]>()
-  const singleTabs: TabData[] = []
-
-  for (const tab of tabs) {
-    if (!tab.url) continue
-    const domain = extractBaseDomain(tab.url)
-    const existing = grouped.get(domain)
-    if (existing) {
-      existing.push(tab)
-    } else {
-      grouped.set(domain, [tab])
+  // 单页站点合并展示，但域名总数仍按合并前统计。
+  let singles = 0
+  let shared = 0
+  const groups: { domain: string; count: number }[] = []
+  for (const [domain, count] of domains) {
+    if (count === 1) singles++
+    else {
+      shared += count
+      groups.push({ domain, count })
     }
   }
-
-  const result: GroupedTab[] = []
-  for (const [domain, domainTabs] of grouped) {
-    if (domainTabs.length === 1) {
-      singleTabs.push(...domainTabs)
-      continue
-    }
-    result.push({
-      domain,
-      count: domainTabs.length,
-      tabs: domainTabs,
-      favIconUrl: domainTabs.find((tab) => tab.favIconUrl)?.favIconUrl,
-    })
-  }
-
-  if (singleTabs.length > 0) {
-    result.push({
-      domain: "其他",
-      count: singleTabs.length,
-      tabs: singleTabs,
-      isOther: true,
-    })
-  }
-
-  return result.sort((a, b) => a.domain.localeCompare(b.domain))
+  groups.sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain))
+  if (singles) groups.push({ domain: "单页网站", count: singles })
+  return { total: summary.total, domains: domains.size, shared, groups }
 }
 
 export function generateToken(): string {
@@ -47,21 +27,13 @@ export function generateToken(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
-function extractBaseDomain(url: string): string {
-  try {
-    const urlObj = new URL(url)
-    const parts = urlObj.hostname.split(".")
-    if (
-      parts.length >= 3 &&
-      (parts.at(-2) === "co" || parts.at(-1) === "io" || parts.at(-1) === "gov")
-    ) {
-      return parts.slice(-3).join(".")
-    }
-    if (parts.length >= 2) {
-      return parts.slice(-2).join(".")
-    }
-    return urlObj.hostname
-  } catch {
-    return url
-  }
+function extractBaseDomain(host: string): string {
+  // IP 地址保留完整主机名，避免把不同网段合到一起。
+  if (host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return host
+  const parts = host.split(".")
+  if (parts.length < 3) return host
+  const suffix = parts[parts.length - 1]
+  const second = parts[parts.length - 2]
+  const compound = suffix.length === 2 && ["co", "com", "org", "net", "gov", "edu", "ac"].includes(second)
+  return parts.slice(compound || suffix === "io" || suffix === "gov" ? -3 : -2).join(".")
 }

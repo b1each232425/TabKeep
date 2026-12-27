@@ -5,8 +5,8 @@ import type { ClassifyResponse, TabCategory, TabData } from "../types"
 import { loadTabGroupStyle } from "./BrowserPreferences"
 
 type Client = { id: string; browser: string }
-type Snapshot = { windowId: number; tabs: TabData[] }
-type Preview = Snapshot & { result: Record<string, string> }
+type Snapshot = { windowId: number; tabs: TabData[]; domainGroups?: Record<string, string> }
+type Preview = Snapshot & { result: Record<string, string>; mode: "topic" | "domain" }
 type Outcome = { createdGroups: number; skipped: number; failedGroups: number }
 
 async function tool<T>(client: string, body: object) {
@@ -44,13 +44,23 @@ export function GroupPreview({ categories, disabled }: { categories: TabCategory
         id = list[0].id
       }
       setTarget(id)
-      const { tabs, windowId } = await tool<Snapshot>(id, { action: "group-preview" })
+      const { tabs, windowId, domainGroups } = await tool<Snapshot>(id, { action: "group-preview" })
       if (!tabs?.length) throw new Error("当前窗口没有可整理的标签页。")
       setPending(`正在为 ${tabs.length} 个标签页分组…`)
-      const { result, error } = await backendRequest<ClassifyResponse>("POST", "/classify", { tabs, categories })
+      const { mode = "topic", result, error } = await backendRequest<ClassifyResponse>(
+        "POST", "/classify", { tabs, categories, domainFallback: true },
+      )
+      if (mode === "domain" && !error) {
+        if (!domainGroups) throw new Error("请更新 TabKeep 浏览器扩展后再预览域名分组。")
+        // 只将预览里能组成同站分组的标签发回扩展，单页和已有分组保持原状。
+        const grouped = tabs.filter(tab => !!domainGroups[tab.id])
+        if (!grouped.length) throw new Error("当前窗口没有同一网站的多个标签页。")
+        setPreview({ tabs: grouped, windowId, result: domainGroups, mode })
+        return
+      }
       if (error || !result) throw new Error(error || "未收到分组结果。")
       if (tabs.some(tab => !result[tab.id])) throw new Error("分组结果不完整，请重新预览。")
-      setPreview({ tabs, windowId, result })
+      setPreview({ tabs, windowId, result, mode })
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "无法生成预览，请重试。")
     } finally {
@@ -105,7 +115,9 @@ export function GroupPreview({ categories, disabled }: { categories: TabCategory
           {message && <Notice>{message}</Notice>}
           {preview && !done && <>
             <p className="font-medium">{clients.find(c => c.id === target)?.browser === "edge" ? "Edge" : "Chrome"} · {preview.tabs.length} 个标签页 · {groups.size} 个分组</p>
-            <p className="text-sm text-muted-foreground">应用后会重新整理下列标签页，不会保存分组设置。</p>
+            <p className="text-sm text-muted-foreground">{preview.mode === "domain"
+              ? "按域名整理下列标签页。只有一页的网站保留原位。"
+              : "应用后会重新整理下列标签页，不会保存分组设置。"}</p>
             {[...groups].map(([name, tabs], i) => (
               <details key={name} open={i === 0} className="rounded-md border border-border">
                 <summary className="cursor-pointer px-3 py-2 font-medium">{name} · {tabs.length} 页</summary>

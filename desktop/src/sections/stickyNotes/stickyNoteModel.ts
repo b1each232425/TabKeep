@@ -47,11 +47,21 @@ export function formatStickyReminderTime(value: string): string {
 }
 
 export function stickyTaskProgress(content: string): { completed: number; total: number } {
-  const tasks = Array.from(content.matchAll(/^\s*[-*+]\s+\[([ xX])\]\s+/gm))
-  return {
-    completed: tasks.filter((match) => match[1].toLowerCase() === "x").length,
-    total: tasks.length,
+  let completed = 0, total = 0, fence = ""
+  for (const line of content.split("\n")) {
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/)
+    if (marker) {
+      if (!fence) fence = marker[1]
+      else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = ""
+    }
+    if (fence) continue
+    const task = line.match(/^\s*(?:[-*+]|\d{1,9}[.)])\s+\[([ xX])\]\s+\S/)
+    if (task) {
+      total++
+      if (task[1] !== " ") completed++
+    }
   }
+  return { completed, total }
 }
 
 export function stickyReminderIsOverdue(
